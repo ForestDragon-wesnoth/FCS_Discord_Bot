@@ -54,10 +54,11 @@ import re
 import contextvars
 from typing import Callable, Any, Dict, List, Optional, Set, Tuple, TYPE_CHECKING
 
-from logic import (typed_data, say_plain_text, EVERY_ACTION_WORDS, DataProxy, Lines, VTTError, soft_breaks, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
+from logic import (SHARE_HITS, typed_data, say_plain_text, EVERY_ACTION_WORDS, DataProxy, Lines, VTTError, soft_breaks, held_arrivals, NotFound, FACING_VECTORS, CARDINAL_DIRECTIONS, same_value, CROSS_MATCH_GUARD, VAR_READER, normalize_tags, caller_capabilities, MATCH_CAPABILITIES,
                    ACTIONS_USED_MAX,
                    check_tag_filter, tag_filter_matches, tag_filter_empty,
                    RULES_REGISTRY)
+import action_changes as _changes
 
 # The other-matches guards of the action levels running now, outermost
 # first (each a run_action's `cross`): a level that changes another match
@@ -258,32 +259,248 @@ class ActionValidationError(VTTError):
     pass
 
 
-class ChoiceNeeded(Exception):
-    """Raised by the choose() / choose_number() bindings when an action
-    body needs an interactive pick that hasn't been pre-supplied. The
-    TOP-LEVEL run_action catches it, rolls back the attempt, obtains an
-    answer (interactively, or fails cleanly if the surface can't prompt),
-    appends it to the answer queue, and re-runs the body from the top —
-    the replay model. Not an ActionFail (the action isn't aborting) and
-    not a FormulaError (the formula engine must let it pass through to the
-    runner — it's in eval_program's unwrapped-exception set).
-
-    `options` is the candidate list for choose(); None for choose_number(),
-    which carries an integer range in `lo`/`hi` instead."""
-    def __init__(self, prompt: str, options: Optional[List[Any]] = None, *,
-                 lo: Optional[int] = None, hi: Optional[int] = None):
-        super().__init__(prompt)
-        self.prompt = prompt
-        self.options = options
-        self.lo = lo
-        self.hi = hi
-
-
 # Answer tokens (any case) that mean "abort this action" at a prompt.
 CHOICE_CANCEL_TOKENS = frozenset({"cancel", "__cancel__"})
 
 # Sentinel for "the supplied answer matched no option".
 _CHOICE_MISS = object()
+# A choice function given no `default=`.
+_NO_DEFAULT = object()
+
+
+class ChoiceNeeded(Exception):
+    """A choice an action body asks for (choose() / choose_number() /
+    choose_many() / choose_split()), and how an answer to it reads.
+
+    Raised by those bindings when no answer was supplied. The TOP-LEVEL
+    run_action catches it, rolls back the attempt, obtains an answer
+    (interactively, or fails cleanly if the surface can't prompt), appends
+    it to the answer queue, and re-runs the body from the top: the replay
+    model. Not an ActionFail (the action isn't aborting) and not a
+    FormulaError (the formula engine must let it pass through to the
+    runner: it's in eval_program's unwrapped-exception set).
+
+    `kind`: "one" (an option of the list), "number" (`lo`..`hi`), "many"
+    (#692: `count` options of the list, `up_to` fewer, an option again with
+    `repeat`) or "split" (#719: `count` shared out over the options, all of
+    it unless `up_to`, `each_max` at most per option)."""
+
+    def __init__(self, prompt: str, options: Optional[List[Any]] = None, *,
+                 lo: Optional[int] = None, hi: Optional[int] = None,
+                 kind: Optional[str] = None, count: int = 0,
+                 up_to: bool = False, repeat: bool = False,
+                 each_max: Optional[List[Optional[int]]] = None):
+        super().__init__(prompt)
+        self.prompt = prompt
+        self.options = options
+        self.lo = lo
+        self.hi = hi
+        self.kind = kind or ("number" if options is None else "one")
+        self.count = count
+        self.up_to = up_to
+        self.repeat = repeat
+        # One entry per option (None: no limit of its own).
+        self.each_max = each_max
+        # Why the last answer typed at a prompt didn't do; the surface
+        # shows it as it asks again.
+        self.problem = ""
+
+    # -- how the question reads ----------------------------------------
+
+    def _names(self, mark: str = "") -> List[str]:
+        """The options as listed, a split's own limits beside them."""
+        out = []
+        for i, o in enumerate(self.options or []):
+            top = self.each_max[i] if self.each_max else None
+            out.append(f"{mark}{o}{mark}"
+                       + (f" (at most {top})" if top is not None else ""))
+        return out
+
+    def how_many(self) -> str:
+        """What a "many" or "split" choice takes, in words ("" for the
+        others)."""
+        if self.kind == "many":
+            return ((f"pick up to {self.count}" if self.up_to else
+                     f"pick {self.count}")
+                    + (", an option again if you like"
+                       if self.repeat else ""))
+        if self.kind == "split":
+            return (f"share out up to {self.count}" if self.up_to else
+                    f"share out {self.count}")
+        return ""
+
+    def asks(self, mark: str = "", sep: str = ", ") -> str:
+        """What may be answered, for a refusal or a printed menu."""
+        if self.kind == "number":
+            return f"a number from {self.lo} to {self.hi}"
+        names = sep.join(self._names(mark))
+        more = self.how_many()
+        return f"{more}: {names}" if more else names
+
+    def example(self) -> str:
+        """The `answer=` word's form."""
+        opts = [str(o) for o in self.options or []]
+        if self.kind == "many":
+            picks = (opts * max(1, self.count) if self.repeat
+                     else opts)[:max(1, min(self.count, 3))]
+            return "answer=" + ",".join(picks)
+        if self.kind == "split":
+            left, parts = self.count, []
+            for i, o in enumerate(opts[:3]):
+                top = self.each_max[i] if self.each_max else None
+                last = i == min(len(opts), 3) - 1
+                n = left if last else max(1, left // 2)
+                n = min(n, left, top if top is not None else n)
+                if n > 0:
+                    parts.append(f"{o}:{n}")
+                    left -= n
+            return "answer=" + ",".join(parts)
+        return "answer=<value>"
+
+    # -- reading an answer ---------------------------------------------
+
+    def _pieces(self, raw: str) -> List[Tuple[int, int]]:
+        """An `a,b,c` / `a:3,b:2` answer as (option index, amount) pairs.
+        The options' own texts are looked for, the longest first, so one
+        holding a comma or a colon reads as itself."""
+        opts = [str(o) for o in self.options or []]
+        order = sorted(range(len(opts)), key=lambda i: -len(opts[i]))
+        tail = (re.compile(r"\s*:\s*(\d+)\s*(?:,|$)")
+                if self.kind == "split" else re.compile(r"\s*(?:,|$)"))
+        out: List[Tuple[int, int]] = []
+        taken: Dict[int, int] = {}
+        pos = 0
+        while pos < len(raw):
+            if raw[pos].isspace():
+                pos += 1
+                continue
+            hit = None
+            for i in order:
+                if opts[i] and raw.startswith(opts[i], pos):
+                    mo = tail.match(raw, pos + len(opts[i]))
+                    if mo is not None and (hit is None or
+                                           (opts[i] == opts[hit[0]]
+                                            and taken.get(hit[0]))):
+                        # Of options that read alike, the next one not
+                        # taken yet.
+                        hit = (i, mo)
+            if hit is None:
+                word = raw[pos:].split(",", 1)[0].strip()
+                name, _, n = word.rpartition(":")
+                if self.kind == "split" and (
+                        word in opts or name.strip() in opts):
+                    raise ValueError(
+                        f"`{word}` needs a whole number after the colon "
+                        f"(`{(name.strip() if name.strip() in opts else word)}"
+                        f":2`)")
+                raise ValueError(f"`{word}` is no option")
+            i, mo = hit
+            taken[i] = taken.get(i, 0) + 1
+            out.append((i, int(mo.group(1)) if self.kind == "split" else 1))
+            pos = mo.end()
+        return out
+
+    def _read_many(self, raw: Any) -> List[Any]:
+        opts = self.options or []
+        if isinstance(raw, (list, tuple)):
+            pairs = []
+            left = list(range(len(opts)))
+            for v in raw:
+                hit = _match_option(v, opts)
+                if hit is _CHOICE_MISS:
+                    raise ValueError(f"`{v}` is no option")
+                same = [i for i in range(len(opts))
+                        if str(opts[i]) == str(hit)]
+                i = next((i for i in same if i in left), same[0])
+                if i in left:
+                    left.remove(i)
+                pairs.append((i, 1))
+        else:
+            pairs = self._pieces(str(raw))
+        if not self.repeat:
+            seen = set()
+            for i, _n in pairs:
+                if i in seen:
+                    raise ValueError(f"`{opts[i]}` is picked twice")
+                seen.add(i)
+        n = len(pairs)
+        if n > self.count or (n < self.count and not self.up_to):
+            raise ValueError(f"{n} picked; {self.how_many()}")
+        return [opts[i] for i, _n in pairs]
+
+    def _read_split(self, raw: Any) -> Dict[str, int]:
+        opts = self.options or []
+        if isinstance(raw, dict):
+            pairs = []
+            for k, v in raw.items():
+                i = next((i for i, o in enumerate(opts)
+                          if str(o) == str(k)), None)
+                if i is None:
+                    raise ValueError(f"`{k}` is no option")
+                if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+                    raise ValueError(f"`{k}` needs a whole number")
+                pairs.append((i, v))
+        else:
+            pairs = self._pieces(str(raw))
+        out: Dict[str, int] = {}
+        for i, n in pairs:
+            top = self.each_max[i] if self.each_max else None
+            name = str(opts[i])
+            if name in out:
+                raise ValueError(f"`{name}` is named twice")
+            if top is not None and n > top:
+                raise ValueError(f"`{name}` takes at most {top}, got {n}")
+            out[name] = n
+        total = sum(out.values())
+        if total > self.count or (total < self.count and not self.up_to):
+            raise ValueError(f"the amounts come to {total}; "
+                             f"{self.how_many()}")
+        return {k: n for k, n in out.items() if n}
+
+    def read_amounts(self, nums: List[int]) -> Any:
+        """The value a form with a number per option gives: a "split"'s
+        amounts, or how often each option is picked where one may be
+        picked again."""
+        pairs = [(str(o), n) for o, n in zip(self.options or [], nums) if n]
+        if self.kind == "split":
+            return self._read_split(dict(pairs))
+        if sum(n for _o, n in pairs) > self.count:
+            raise ValueError(f"{sum(n for _o, n in pairs)} picked; "
+                             f"{self.how_many()}")
+        return self._read_many([o for o, n in zip(self.options or [], nums)
+                                for _ in range(n)])
+
+    def read(self, raw: Any) -> Any:
+        """The value answer `raw` gives the body. ValueError says why it
+        doesn't do."""
+        if self.kind == "number":
+            try:
+                n = int(raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"`{raw}` is no whole number")
+            if not (self.lo <= n <= self.hi):
+                raise ValueError(f"{n} is out of range "
+                                 f"[{self.lo},{self.hi}]")
+            return n
+        if self.kind == "one":
+            got = _match_option(raw, self.options)
+            if got is _CHOICE_MISS:
+                raise ValueError(f"`{raw}` is no option")
+            return got
+        if isinstance(raw, str) and raw.strip().lower() in ("", "none") \
+                and _match_option(raw.strip(), self.options) is _CHOICE_MISS:
+            raw = [] if self.kind == "many" else {}
+        return self._read_many(raw) if self.kind == "many" \
+            else self._read_split(raw)
+
+    def text(self, value: Any) -> str:
+        """A picked value as the answer word that gives it again."""
+        if self.kind == "many":
+            return ",".join(str(v) for v in value) if value else "none"
+        if self.kind == "split":
+            return (",".join(f"{k}:{n}" for k, n in value.items())
+                    if value else "none")
+        return str(value)
 
 
 def _match_option(raw: Any, options: List[Any]) -> Any:
@@ -341,14 +558,25 @@ INTERACTIVE_ANSWERS: "contextvars.ContextVar[Optional[list]]" = \
     contextvars.ContextVar("vtt_interactive_answers", default=None)
 
 
+def choice_unasked_text(nc: "ChoiceNeeded", private: bool = False) -> str:
+    """The refusal of a choice nobody could be asked: what it asks and the
+    word that answers it. L121: the options are listed, so the first try
+    names them; a private choice's stay out of what others read."""
+    what = (f"'{nc.prompt}'" if private
+            else f"'{nc.prompt}': {nc.asks()}")
+    how = "answer=<value>" if private else nc.example()
+    return (f"it needs a choice ({what}) but no answer was supplied — pass "
+            f"it as an `{how}` token, or run on a surface that can prompt.")
+
+
 async def _obtain_answer(ctx: Any, nc: "ChoiceNeeded") -> Any:
-    """Get one interactive answer for a ChoiceNeeded. Uses the surface's
-    `prompt_choice(prompt, options, lo, hi)` coroutine if it has one (the
-    CLI); otherwise there's no way to ask, so raise ActionFail telling the
-    GM to pre-supply `answer=` tokens (the harness / a menu-less surface
-    path). Re-prompts on an invalid pick; a None / "cancel" reply aborts
-    the action (ActionFail). Returns a value choose()/choose_number() will
-    accept on replay."""
+    """Get one interactive answer for a ChoiceNeeded, as the text an
+    `answer=` word would hold. Uses the surface's `prompt_choice(prompt,
+    options, lo, hi, need)` coroutine if it has one (the CLI, the GUI);
+    otherwise there's no way to ask, so raise ActionFail telling the GM to
+    pre-supply `answer=` tokens (the harness / a menu-less surface path).
+    Asks again on an answer that doesn't do, `nc.problem` saying why; a
+    None / "cancel" reply aborts the action (ActionFail)."""
     prompter = getattr(ctx, "prompt_choice", None)
     if not callable(prompter):
         # #633: the command layer offers a menu for it where the surface
@@ -357,35 +585,17 @@ async def _obtain_answer(ctx: Any, nc: "ChoiceNeeded") -> Any:
             ctx.choice_needed = nc
         except Exception:
             pass
-        # L121: the options are listed, so the first try names them.
-        if nc.options is not None:
-            what = (f"'{nc.prompt}': "
-                    + ", ".join(str(o) for o in nc.options))
-        elif nc.lo is not None or nc.hi is not None:
-            what = f"'{nc.prompt}': a number from {nc.lo} to {nc.hi}"
-        else:
-            what = f"'{nc.prompt}'"
-        raise ActionFail(
-            f"this action needs a choice ({what}) but no answer was "
-            f"supplied — pass it as an `answer=<value>` token, or run on a "
-            f"surface that can prompt.",
-            reason="needs_choice",
-        )
+        raise ActionFail(choice_unasked_text(nc), reason="needs_choice")
     while True:
-        raw = await prompter(nc.prompt, nc.options, nc.lo, nc.hi)
+        raw = await prompter(nc.prompt, nc.options, nc.lo, nc.hi, nc)
         if raw is None or _cancels(raw, nc.options):
             raise ActionFail("choice cancelled.", reason="cancelled")
-        if nc.options is not None:
-            if _match_option(raw, nc.options) is not _CHOICE_MISS:
-                return raw
-        else:
-            try:
-                n = int(raw)
-            except (TypeError, ValueError):
-                continue
-            if nc.lo <= n <= nc.hi:
-                return n
-        # invalid -> loop and ask again
+        try:
+            got = nc.read(raw)
+        except ValueError as ex:
+            nc.problem = str(ex)        # ask again, saying why
+            continue
+        return nc.text(got)
 
 
 def fire_action_hook(fire: Callable[..., List[str]], **bindings: Any
@@ -732,6 +942,20 @@ class Action:
     # Set when the action is a reaction (it holds a `before` and / or
     # `after` half).
     reaction: Optional["ReactionSpec"] = None
+    # What it was built from, for building it again with an effect's changes
+    # (#702): its dict (shared with the store: read only), what its
+    # containers handed down and the cooldown rule's tags.
+    raw: Dict[str, Any] = field(default_factory=dict, repr=False)
+    inherited: List[Tuple[str, str]] = field(default_factory=list,
+                                             repr=False)
+    inherited_problems: List[str] = field(default_factory=list, repr=False)
+    cooldown_tags: List[str] = field(default_factory=list, repr=False)
+    # The effects that changed it (action_changes.Applied) and their changed
+    # values: of its own dict (`this_action` reads them) and of its
+    # container (`source` does).
+    changes: List[Any] = field(default_factory=list, repr=False)
+    own_changes: Tuple[Any, ...] = ()
+    source_changes: Tuple[Any, ...] = ()
 
     @staticmethod
     def from_dict(
@@ -920,6 +1144,8 @@ class Action:
             target_condition_message=target_condition_message,
             list_note=list_note, cooldown=cooldown,
             faces_target=faces_target,
+            raw=raw, inherited=list(inherited or []),
+            inherited_problems=list(inherited_problems or []),
         )
 
 
@@ -1149,8 +1375,11 @@ def _top_container_allowed(top_key: str, rules: Dict[str, Any]) -> bool:
 
 def discover_actions(
     entity: "Entity", rules: Dict[str, Any],
+    rider: Optional["Entity"] = None,
 ) -> Dict[str, List[Action]]:
-    """Walk `entity.vars` and return every action keyed by name.
+    """Walk `entity.vars` and return every action keyed by name, as the
+    effects on the unit change them (#702, action_changes.py; `rider`: the
+    unit using them from a seat, whose effects count too).
 
     Result shape: `{action_name: [Action, ...]}` — the list is per-
     name because two containers can both declare an action of the
@@ -1236,26 +1465,72 @@ def discover_actions(
                            if v is not None}
             chain = _inherit_tags([], holder_dict, base, probs)
             _add_actions(acts, base, chain, probs, out)
+    finish, reach_changes = action_finisher(entity, rules, rider)
+    for acts in out.values():
+        acts[:] = [finish(a) for a in acts]
     # Actions the zones in reach offer (#338).
     if m is not None:
-        for n, acts in zone_actions_offered(m, entity).items():
+        for n, acts in zone_actions_offered(m, entity, finish,
+                                            reach_changes).items():
             out.setdefault(n, []).extend(acts)
-    holder = getattr(entity, "id", None)
-    cd_tags = cooldown_tags(rules)
-    for acts in out.values():
-        for act in acts:
-            act.holder = holder
-            if cd_tags and act.cooldown not in (None, 0):
-                # #22: the action_cooldown_tags rule's tags, after its own
-                # and inherited ones; ordinary tag words.
-                for t in cd_tags:
-                    if t not in act.tag_sources:
-                        act.tags.append(t)
-                        act.tag_sources[t] = COOLDOWN_TAGS_SOURCE
     return out
 
 
+def action_finisher(entity: "Entity", rules: Dict[str, Any],
+                    rider: Optional["Entity"] = None
+                    ) -> Tuple[Callable[[Action], Action], bool]:
+    """(what makes an action read from a store the one `entity` has: its
+    holder, the cooldown rule's tags and the effects reaching it (#702),
+    whether one of those effects changes a `reach`)."""
+    m = getattr(entity, "_match", None)
+    holder = getattr(entity, "id", None)
+    cd_tags = cooldown_tags(rules)
+    effects: List[Any] = []
+    seen: Dict[Tuple[str, str], Any] = {}
+    actor, extra = entity, None
+    if m is not None and not _changes.working():
+        effects = _changes.gather(m, m.action_forbid_units(
+            entity.id, None, rider.id if rider is not None else None))
+        if rider is not None and effects:
+            extra = {"vehicle": entity.id, "rider": rider.id,
+                     "slot": rider.mount_slot}
+            mode = entity.vars.get("mount_action_actor") \
+                or rules.get("mount_action_actor", "rider")
+            actor = entity if str(mode) == "vehicle" else rider
+
+    def finish(act: Action) -> Action:
+        act.holder = holder
+        add_cooldown_tags(act, cd_tags)
+        if effects:
+            who = act
+            if rider is not None and actor is rider:
+                # A seat action the rider itself acts with reads its own
+                # vars as `source`, as the run does.
+                who = copy.copy(act)
+                who.container_path = ""
+            got = _changes.changed(m, who, effects, actor.id, extra, seen)
+            if got is not who:
+                got.container_path = act.container_path
+                return got
+        return act
+    return finish, any(
+        leaf.segs[0] == "reach" for c in effects
+        for leaf in _changes.record_leaves(c.rec))
+
+
 COOLDOWN_TAGS_SOURCE = "rule action_cooldown_tags"
+
+
+def add_cooldown_tags(act: Action, cd_tags: List[str]) -> None:
+    """#22: the action_cooldown_tags rule's tags on an action with a
+    cooldown, after its own and inherited ones; ordinary tag words."""
+    act.cooldown_tags = cd_tags
+    if act.cooldown in (None, 0):
+        return
+    for t in cd_tags:
+        if t not in act.tag_sources:
+            act.tags.append(t)
+            act.tag_sources[t] = COOLDOWN_TAGS_SOURCE
 
 
 def zone_action_list(match: "Match", zname: str) -> Dict[str, List[Action]]:
@@ -1317,18 +1592,21 @@ def zone_reach_distance(match: "Match", e: "Entity", zname: str,
 def zone_action_reach(match: "Match", zname: str, action: "Action") -> int:
     """How far from zone `zname` its action may be used: the action's own
     `reach`, else the zone's (or its definition's) `action_reach`."""
-    raw = match.zone_actions(zname).get(action.name) or {}
-    v = raw.get("reach")
+    v = action.raw.get("reach")
     if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
         return v
     return match.zone_action_setting(zname, "action_reach")
 
 
-def zone_actions_offered(match: "Match", e: "Entity"
+def zone_actions_offered(match: "Match", e: "Entity",
+                         finish: Callable[[Action], Action] = lambda a: a,
+                         reach_changes: bool = False
                          ) -> Dict[str, List[Action]]:
     """The actions the zones on `e`'s map offer it (#338): each zone its
     body team's view sees, whose action's reach takes in `e`'s body. A
-    dead unit, a glued part and a hidden rider are offered none."""
+    dead unit, a glued part and a hidden rider are offered none. `finish`
+    makes each action the one `e` has (#702): with `reach_changes` before
+    the reach is judged, else only those in reach."""
     out: Dict[str, List[Action]] = {}
     if not e.is_alive or e.is_glued_part or e.is_hidden_rider \
             or e.id not in match.entities:
@@ -1343,6 +1621,9 @@ def zone_actions_offered(match: "Match", e: "Entity"
                 zn, str(team), mp):
             continue
         listed = zone_action_list(match, zn)
+        if reach_changes:
+            listed = {n: [finish(a) for a in acts]
+                      for n, acts in listed.items()}
         reach = max((zone_action_reach(match, zn, a)
                      for acts in listed.values() for a in acts), default=0)
         dist = zone_reach_distance(match, e, zn, within=reach)
@@ -1351,7 +1632,8 @@ def zone_actions_offered(match: "Match", e: "Entity"
         for n, acts in listed.items():
             for a in acts:
                 if dist <= zone_action_reach(match, zn, a):
-                    out.setdefault(n, []).append(a)
+                    out.setdefault(n, []).append(
+                        a if reach_changes else finish(a))
     return out
 
 
@@ -1447,7 +1729,7 @@ def discover_mount_actions(
     slot = rider.mount_slot
     slot_container = f"slots.{slot}"
     out: Dict[str, List[Action]] = {}
-    for name, acts in discover_actions(veh, rules).items():
+    for name, acts in discover_actions(veh, rules, rider).items():
         for act in acts:
             cp = act.container_path
             if cp == slot_container or cp.startswith(slot_container + "."):
@@ -1514,7 +1796,46 @@ def action_menu_path(act: Action, via: Optional[str],
 _MISS = object()
 
 
-class SourceProxy(DataProxy):
+class _ActionSource(DataProxy):
+    """What an action reads as `source`. `_changes` holds the values an
+    effect changes there (#702, action_changes.Leaf): a read gives the
+    changed one, while a write, `source.ammo -= 1` and a copy stored in a
+    var work on what the container holds (`stored()`)."""
+
+    __slots__ = ("_changes",)
+
+    def _stored_top(self, key: str) -> Any:
+        """The container's own value at `key`, or _MISS."""
+        raise NotImplementedError
+
+    def _changed(self, key: str) -> Tuple[bool, Any]:
+        """(whether an effect touches the dotted `key`, its value there or
+        _MISS)."""
+        if not self._changes:
+            return False, _MISS
+        hit, v = _changes.read(
+            self._changes, key,
+            lambda k: _changes.MISSING if self._stored_top(k) is _MISS
+            else self._stored_top(k))
+        return hit, _MISS if v is _changes.MISSING else v
+
+    def _changed_attr(self, attr: str) -> Any:
+        """The changed value `source.<attr>` reads; _MISS where no effect
+        touches it (or nothing is there to change)."""
+        hit, got = self._changed(attr)
+        if hit and got is _MISS and self._stored_top(attr) is not _MISS:
+            raise AttributeError(f"an effect on the action removed "
+                                 f"'{attr}' (via source).")
+        return got
+
+    def _with(self, d: Dict[str, Any]) -> Dict[str, Any]:
+        return _changes.apply_leaves(d, self._changes)
+
+    def store_value(self) -> Dict[str, Any]:
+        return self.stored().whole()
+
+
+class SourceProxy(_ActionSource):
     """Body-language binding that mirrors `entity[self]` reads/writes
     but rooted at a fixed sub-path of the entity's vars.
 
@@ -1539,9 +1860,17 @@ class SourceProxy(DataProxy):
 
     __slots__ = ("_entity", "_base_path")
 
-    def __init__(self, entity: "Entity", base_path: str):
+    def __init__(self, entity: "Entity", base_path: str,
+                 changes: Tuple[Any, ...] = ()):
         object.__setattr__(self, "_entity", entity)
         object.__setattr__(self, "_base_path", base_path)
+        object.__setattr__(self, "_changes", changes)
+
+    def stored(self) -> "SourceProxy":
+        return SourceProxy(self._entity, self._base_path)
+
+    def _stored_top(self, key: str) -> Any:
+        return _dig(self._entity.vars, self._full(key))
 
     def _full(self, attr: str) -> str:
         if self._base_path:
@@ -1554,6 +1883,9 @@ class SourceProxy(DataProxy):
         if attr.startswith("_"):
             raise AttributeError(attr)
         path = self._full(attr)
+        got = self._changed_attr(attr)
+        if got is not _MISS:
+            return got
         cur: Any = self._entity.vars
         for seg in path.split("."):
             if not isinstance(cur, dict) or seg not in cur:
@@ -1570,12 +1902,16 @@ class SourceProxy(DataProxy):
     def whole(self) -> Dict[str, Any]:
         cur = _dig(self._entity.vars, self._base_path) if self._base_path \
             else self._entity.vars
-        return copy.deepcopy(cur) if isinstance(cur, dict) else {}
+        return self._with(copy.deepcopy(cur) if isinstance(cur, dict)
+                          else {})
 
     def proxy_get(self, key: Any, default: Any = None) -> Any:
         """get(source, 'a.b', default): a dotted path under the container,
         any key name (one starting with `_` too, which attribute syntax
         refuses, F25)."""
+        hit, got = self._changed(str(key))
+        if hit:
+            return default if got is _MISS else got
         cur: Any = self._entity.vars
         for seg in self._full(str(key)).split("."):
             if not isinstance(cur, dict) or seg not in cur:
@@ -1596,7 +1932,7 @@ class SourceProxy(DataProxy):
             m.surface_log(log)
 
 
-class StatusSourceProxy(DataProxy):
+class StatusSourceProxy(_ActionSource):
     """`source` of an action a status grants (#412): its status instance
     on the holder. `source.charges` reads the instance's field, else the
     definition's at its level (as status_get); `source.charges -= 1`
@@ -1605,9 +1941,17 @@ class StatusSourceProxy(DataProxy):
 
     __slots__ = ("_entity", "_status")
 
-    def __init__(self, entity: "Entity", sname: str):
+    def __init__(self, entity: "Entity", sname: str,
+                 changes: Tuple[Any, ...] = ()):
         object.__setattr__(self, "_entity", entity)
         object.__setattr__(self, "_status", sname)
+        object.__setattr__(self, "_changes", changes)
+
+    def stored(self) -> "StatusSourceProxy":
+        return StatusSourceProxy(self._entity, self._status)
+
+    def _stored_top(self, key: str) -> Any:
+        return self.stored().proxy_get(key, _MISS)
 
     def _inst(self) -> Dict[str, Any]:
         inst = self._entity.status.get(self._status)
@@ -1621,6 +1965,9 @@ class StatusSourceProxy(DataProxy):
         if attr.startswith("_"):
             raise AttributeError(attr)
         inst = self._inst()
+        got = self._changed_attr(attr)
+        if got is not _MISS:
+            return got
         if attr in inst:
             return copy.deepcopy(inst[attr])
         m = self._entity._match
@@ -1639,8 +1986,9 @@ class StatusSourceProxy(DataProxy):
         m = self._entity._match
         view = m.status_level_data(self._status, m.status_level(inst))[0] \
             if m is not None else {}
-        return {k: copy.deepcopy(v) for k, v in {**view, **inst}.items()
-                if not str(k).startswith("__")}
+        return self._with({
+            k: copy.deepcopy(v) for k, v in {**view, **inst}.items()
+            if not str(k).startswith("__")})
 
     def proxy_get(self, key: Any, default: Any = None) -> Any:
         """get(source, key, default): a field of the status instance, else
@@ -1649,6 +1997,9 @@ class StatusSourceProxy(DataProxy):
             inst = self._inst()
         except AttributeError:
             return default
+        hit, got = self._changed(str(key))
+        if hit:
+            return default if got is _MISS else got
         segs = str(key).split(".")
         m = self._entity._match
         top = inst if segs[0] in inst else (
@@ -1685,20 +2036,31 @@ class StatusSourceProxy(DataProxy):
             written=attr in ("level", "duration")))
 
 
-class ZoneSourceProxy(DataProxy):
+class ZoneSourceProxy(_ActionSource):
     """`source` of an action a zone grants (#338): the zone's data.
     `source.open` reads it; `source.open = true` writes through the zone
     store (its clamps, #364)."""
 
     __slots__ = ("_m", "_zone")
 
-    def __init__(self, match: "Match", zname: str):
+    def __init__(self, match: "Match", zname: str,
+                 changes: Tuple[Any, ...] = ()):
         object.__setattr__(self, "_m", match)
         object.__setattr__(self, "_zone", zname)
+        object.__setattr__(self, "_changes", changes)
+
+    def stored(self) -> "ZoneSourceProxy":
+        return ZoneSourceProxy(self._m, self._zone)
+
+    def _stored_top(self, key: str) -> Any:
+        return self.stored().proxy_get(key, _MISS)
 
     def __getattr__(self, attr: str) -> Any:
         if attr.startswith("_"):
             raise AttributeError(attr)
+        got = self._changed_attr(attr)
+        if got is not _MISS:
+            return got
         try:
             found, v = self._m.store_read("zone", self._zone, attr)
         except VTTError as ex:
@@ -1709,10 +2071,13 @@ class ZoneSourceProxy(DataProxy):
         return copy.deepcopy(v)
 
     def whole(self) -> Dict[str, Any]:
-        return _store_dict(self._m, "zone", self._zone, "")
+        return self._with(_store_dict(self._m, "zone", self._zone, ""))
 
     def proxy_get(self, key: Any, default: Any = None) -> Any:
         """get(source, key, default): a path of the zone's data."""
+        hit, got = self._changed(str(key))
+        if hit:
+            return default if got is _MISS else got
         try:
             found, v = self._m.store_read("zone", self._zone, str(key))
         except VTTError:
@@ -1726,7 +2091,7 @@ class ZoneSourceProxy(DataProxy):
         self._m.store_write("zone", self._zone, attr, value)
 
 
-class StoreSourceProxy(DataProxy):
+class StoreSourceProxy(_ActionSource):
     """`source` of a formula kept in a store's data (#656): a container of
     team data, a zone's data, a map's vars or the match vars. Reads and
     writes go through the store's own reader and writer (its clamps,
@@ -1735,10 +2100,17 @@ class StoreSourceProxy(DataProxy):
     __slots__ = ("_m", "_ref", "_base_path")
 
     def __init__(self, match: "Match", ref: Tuple[str, str],
-                 base_path: str = ""):
+                 base_path: str = "", changes: Tuple[Any, ...] = ()):
         object.__setattr__(self, "_m", match)
         object.__setattr__(self, "_ref", ref)
         object.__setattr__(self, "_base_path", base_path)
+        object.__setattr__(self, "_changes", changes)
+
+    def stored(self) -> "StoreSourceProxy":
+        return StoreSourceProxy(self._m, self._ref, self._base_path)
+
+    def _stored_top(self, key: str) -> Any:
+        return self.stored().proxy_get(key, _MISS)
 
     def _full(self, attr: str) -> str:
         return f"{self._base_path}.{attr}" if self._base_path else attr
@@ -1757,10 +2129,14 @@ class StoreSourceProxy(DataProxy):
         return got
 
     def whole(self) -> Dict[str, Any]:
-        return _store_dict(self._m, *self._ref, self._base_path)
+        return self._with(_store_dict(self._m, *self._ref,
+                                      self._base_path))
 
     def proxy_get(self, key: Any, default: Any = None) -> Any:
         """get(source, key, default): a dotted path under the container."""
+        hit, got = self._changed(str(key))
+        if hit:
+            return default if got is _MISS else got
         try:
             found, v = self._m.store_read(*self._ref, self._full(str(key)))
         except VTTError:
@@ -1784,18 +2160,20 @@ def _store_dict(m: "Match", kind: str, name: str, path: str
     return copy.deepcopy(v) if isinstance(v, dict) else {}
 
 
-def make_source(entity: "Entity", container_path: str) -> Any:
-    """`source` for an action at `container_path` on `entity`: its var
-    container (SourceProxy), its status instance for an action a status
-    grants (#412), or the zone's data for a zone's action (#338)."""
-    if container_path.startswith(ZONE_SOURCE_PREFIX) \
+def make_source(entity: "Entity", action: "Action") -> Any:
+    """`source` for `action` used by `entity`: its var container
+    (SourceProxy), its status instance for an action a status grants
+    (#412), or the zone's data for a zone's action (#338), with what the
+    effects on the action change there (#702)."""
+    path, changes = action.container_path, action.source_changes
+    if path.startswith(ZONE_SOURCE_PREFIX) \
             and getattr(entity, "_match", None) is not None:
         return ZoneSourceProxy(entity._match,
-                               container_path[len(ZONE_SOURCE_PREFIX):])
-    if container_path.startswith(STATUS_SOURCE_PREFIX):
-        return StatusSourceProxy(entity,
-                                 container_path[len(STATUS_SOURCE_PREFIX):])
-    return SourceProxy(entity, container_path)
+                               path[len(ZONE_SOURCE_PREFIX):], changes)
+    if path.startswith(STATUS_SOURCE_PREFIX):
+        return StatusSourceProxy(entity, path[len(STATUS_SOURCE_PREFIX):],
+                                 changes)
+    return SourceProxy(entity, path, changes)
 
 
 def sub_source(proxy: Any, cont: str) -> Any:
@@ -1805,11 +2183,14 @@ def sub_source(proxy: Any, cont: str) -> Any:
     if not cont:
         return proxy
     if isinstance(proxy, SourceProxy):
-        return SourceProxy(proxy._entity, proxy._full(cont))
+        return SourceProxy(proxy._entity, proxy._full(cont),
+                           _changes.under(proxy._changes, cont))
     if isinstance(proxy, StoreSourceProxy):
-        return StoreSourceProxy(proxy._m, proxy._ref, proxy._full(cont))
+        return StoreSourceProxy(proxy._m, proxy._ref, proxy._full(cont),
+                                _changes.under(proxy._changes, cont))
     if isinstance(proxy, ZoneSourceProxy):
-        return StoreSourceProxy(proxy._m, ("zone", proxy._zone), cont)
+        return StoreSourceProxy(proxy._m, ("zone", proxy._zone), cont,
+                                _changes.under(proxy._changes, cont))
     return None
 
 
@@ -1862,7 +2243,22 @@ def action_holder(match: "Match", action: "Action") -> Optional["Entity"]:
 
 def action_value(match: "Match", action: "Action", key: str,
                  default: Any = _MISS) -> Any:
-    """The value at `key` (a dotted path) in the action's own dict, read
+    """The value at `key` (a dotted path) in the action's own dict, as the
+    effects on it change it (#702); `default` (else _MISS) when it holds
+    nothing there."""
+    if action.own_changes:
+        def stored(k: str) -> Any:
+            v = stored_action_value(match, action, k)
+            return _changes.MISSING if v is _MISS else v
+        hit, got = _changes.read(action.own_changes, key, stored, True)
+        if hit:
+            return default if got is _changes.MISSING else got
+    return stored_action_value(match, action, key, default)
+
+
+def stored_action_value(match: "Match", action: "Action", key: str,
+                        default: Any = _MISS) -> Any:
+    """The value at `key` (a dotted path) the action's own dict holds, read
     live; for a status's action the instance's action_data first, then
     the definition's action (at the instance's level). `default` (else
     _MISS) when it holds nothing there."""
@@ -1941,7 +2337,7 @@ def action_write(match: "Match", action: "Action", key: str,
         # nested write starts from what the definition gives, or
         # `cfg.n = 1` took `cfg.m` away.
         top = key.split(".")[0]
-        whole = action_value(match, action, top)
+        whole = stored_action_value(match, action, top)
         if isinstance(whole, dict) and value is not None:
             box = {top: copy.deepcopy(whole)}
             _set_in(box, key, value, f"action `{action.name}`'s data")
@@ -2003,6 +2399,17 @@ class ActionDataProxy(DataProxy):
         object.__setattr__(self, "_match", match)
         object.__setattr__(self, "_action", action)
 
+    def stored(self) -> "ActionDataProxy":
+        """The dict as it is held, without the effects on it (#702)."""
+        if not self._action.own_changes:
+            return self
+        act = copy.copy(self._action)
+        act.own_changes = ()
+        return ActionDataProxy(self._match, act)
+
+    def store_value(self) -> Dict[str, Any]:
+        return self.stored().whole()
+
     def __getattr__(self, attr: str) -> Any:
         if attr.startswith("_"):
             raise AttributeError(attr)
@@ -2021,8 +2428,10 @@ class ActionDataProxy(DataProxy):
                                              attr, value))
 
     def whole(self) -> Dict[str, Any]:
-        """The action's fields with what was written over them."""
-        return _action_dict(self._match, self._action)
+        """The action's fields with what was written over them, as the
+        effects on the action change them (#702)."""
+        return _changes.apply_leaves(_action_dict(self._match, self._action),
+                                     self._action.own_changes, True)
 
     def proxy_get(self, key: str, default: Any = None) -> Any:
         """get(this_action, key, default)."""
@@ -2440,7 +2849,8 @@ def template_args_filled(match: Any, t: Any, args: Optional[Dict[str, Any]],
 
 async def template_give(match: Any, mgr: Any, ctx: Any, e: Any, name: str,
                         path: Optional[str], args: Dict[str, Any],
-                        giver: Optional[str] = None, add: bool = False
+                        giver: Optional[str] = None, add: bool = False,
+                        answers: Optional[List[Any]] = None
                         ) -> Tuple[bool, Optional[Any], List[str], str]:
     """Give partial `name` to unit `e` (user design): (ok, why, log, path).
     A template holding `on_give` hands the give to that program, run like
@@ -2450,7 +2860,8 @@ async def template_give(match: Any, mgr: Any, ctx: Any, e: Any, name: str,
     template_path, template_name); a give of the same template from
     inside its own code, and a template without one, builds it plainly
     (Match.give_partial). `add` lays it on the container there as a layer
-    (#673); the code reads it as `template_add`."""
+    (#673); the code reads it as `template_add`. `answers`: those typed
+    for the choices the code asks (#726)."""
     from logic import TEMPLATE_ON_GIVE_KEY
     if name in GIVING_TEMPLATES.get():
         # Its own code building the container: plainly, args unread.
@@ -2460,6 +2871,8 @@ async def template_give(match: Any, mgr: Any, ctx: Any, e: Any, name: str,
     t, path, filled = template_give_prepare(match, name, path, args,
                                             add=add)
     code = t.get(TEMPLATE_ON_GIVE_KEY) if isinstance(t, dict) else None
+    if answers and not code:
+        raise VTTError(_no_questions(name, "on_give"))
     if not code:
         return True, None, match.give_partial(e, path, name, add), path
     act = Action(name=f"{name}.on_give", body=code, description="",
@@ -2468,18 +2881,35 @@ async def template_give(match: Any, mgr: Any, ctx: Any, e: Any, name: str,
     token = GIVING_TEMPLATES.set(GIVING_TEMPLATES.get() | {name})
     gtoken = GIVE_GIVER.set(giver)
     htoken = _code_text_hidden(t)
+    tout: Dict[str, Any] = {}
     try:
         ok, why = await run_action(
             act, actor_id=e.id, target=None, args=filled, match=match,
             mgr=mgr, ctx=ctx, finish=False, skip_checks=True,
-            quiet_fail=True,
+            quiet_fail=True, answers=answers, target_out=tout,
             extra_bindings={"template_path": path, "template_name": name,
                             "template_add": add, "giver": giver})
     finally:
         _code_text_restore(htoken)
         GIVE_GIVER.reset(gtoken)
         GIVING_TEMPLATES.reset(token)
-    return ok, why, [], path
+    left = list(answers or [])[int(tout.get("answers_used", 0)):]
+    return ok, why, _unused_answers(name, left) if ok else [], path
+
+
+def _no_questions(name: str, key: str) -> str:
+    return (f"`{name}` asks no questions (it has no {key} code), so it "
+            f"takes no `answer=`.")
+
+
+def _unused_answers(name: str, left: List[Any]) -> List[str]:
+    """The warning about `answer=` words a template's code never asked for
+    (as an action's: a typo'd count, or a branch the caller didn't
+    expect)."""
+    if not left:
+        return []
+    return [f"⚠️ `{name}` asked for fewer answers; unused: "
+            + ", ".join(f"`{a}`" for a in left) + "."]
 
 
 def _code_text_hidden(tpl: Any) -> Any:
@@ -2501,8 +2931,9 @@ def _code_text_restore(token: Any) -> None:
 
 async def template_spawn(match: Any, mgr: Any, ctx: Any, name: str,
                          tpl: Dict[str, Any], args: Dict[str, Any],
-                         place: Any) -> Tuple[bool, Optional[Any], List[str],
-                                              List[str]]:
+                         place: Any, answers: Optional[List[Any]] = None
+                         ) -> Tuple[bool, Optional[Any], List[str],
+                                    List[str]]:
     """Spawn entity template `name` (#627): (ok, why, ids, log). The args
     are checked against the template's `args` first (undeclared,
     mistyped or missing refused, before anything spawns); `place()` makes
@@ -2510,13 +2941,19 @@ async def template_spawn(match: Any, mgr: Any, ctx: Any, name: str,
     holding `on_spawn` then runs it on each new unit in turn, like an
     action body (self = the unit; bindings args, template_name), all in
     one transaction with the spawn: a fail() or an error takes every unit
-    of the spawn back and the match is as it was. Without code, the spawn
-    is `place()` alone."""
+    of the spawn back and the match is as it was, its dice too when the
+    spawn is no part of an action. Without code, the spawn is `place()`
+    alone. The code may ask (#726, choose() and its family): each unit
+    in turn takes its answers from `answers`, then at a prompt; inside an
+    action the questions join the action's own."""
     from logic import TEMPLATE_ON_SPAWN_KEY
     filled = template_args_filled(match, tpl, args, name)
     code = tpl.get(TEMPLATE_ON_SPAWN_KEY) if isinstance(tpl, dict) else None
+    if answers and not code:
+        raise VTTError(_no_questions(name, "on_spawn"))
     pre = match.to_dict(include_history=False) if code else None
     hist = match.history.mark() if code else None
+    rng = _snapshot_rng(match) if code and match._action_depth == 0 else None
     # What the spawn's hooks surface (an on_entity_spawned passive's say())
     # goes to the command's sink or the action buffer at once; a spawn taken
     # back (its code refused it, or a copy didn't fit and the placement
@@ -2534,17 +2971,22 @@ async def template_spawn(match: Any, mgr: Any, ctx: Any, name: str,
     arrived: List[str] = []
     with held_arrivals(arrived):
         res = await _template_spawn_code(match, mgr, ctx, name, tpl, filled,
-                                         code, pre, hist, mark, place)
+                                         code, pre, hist, mark, place,
+                                         list(answers or []))
     if res[0]:
         res[3].extend(arrived)
+    elif rng is not None:
+        # L121, as an action's: the same command again draws the same.
+        _restore_rng(match, rng)
     return res
 
 
 async def _template_spawn_code(match: Any, mgr: Any, ctx: Any, name: str,
                                tpl: Dict[str, Any], filled: Dict[str, Any],
                                code: str, pre: Any, hist: Any, mark: Any,
-                               place: Any) -> Tuple[bool, Optional[Any],
-                                                    List[str], List[str]]:
+                               place: Any, answers: List[Any]
+                               ) -> Tuple[bool, Optional[Any], List[str],
+                                          List[str]]:
     """template_spawn's place() and on_spawn runs."""
     try:
         ids, log = place()
@@ -2558,11 +3000,13 @@ async def _template_spawn_code(match: Any, mgr: Any, ctx: Any, name: str,
         if eid not in match.entities:
             continue
         htoken = _code_text_hidden(tpl)
+        tout: Dict[str, Any] = {}
         try:
             ok, why = await run_action(
                 act, actor_id=eid, target=None, args=dict(filled),
                 match=match, mgr=mgr, ctx=ctx, finish=False,
-                skip_checks=True, quiet_fail=True,
+                skip_checks=True, quiet_fail=True, answers=answers,
+                target_out=tout,
                 extra_bindings={"template_name": name})
         except BaseException:
             _code_text_restore(htoken)
@@ -2580,7 +3024,8 @@ async def _template_spawn_code(match: Any, mgr: Any, ctx: Any, name: str,
             match.history.rewind(hist)
             match._take_surfaced(mark)
             return False, why, [], []
-    return True, None, ids, log
+        answers = answers[int(tout.get("answers_used", 0)):]
+    return True, None, ids, log + _unused_answers(name, answers)
 
 
 def _count_word(tok: str) -> bool:
@@ -3418,7 +3863,7 @@ async def _run_action_impl(
     # Build the action's eval bindings. SourceProxy/ArgsProxy
     # implement the body-side magic; cmd/fail are closure-built so
     # they can see this runner's match + buffer + allowlist.
-    source = make_source(actor, action.container_path)
+    source = make_source(actor, action)
     source_before = source_fields(match, action, actor_id, action.say_format)
     args_proxy = ArgsProxy(args)
     cmd_allowlist = parse_cmd_allowlist(match.rules)
@@ -3471,6 +3916,9 @@ async def _run_action_impl(
             raise ActionFail(f"cmd(): cannot parse `{line}`: {ex}")
         if not tokens:
             raise ActionFail("cmd(): line is empty after parsing.")
+        # `!ent hp ...`, as typed in chat, is the same line.
+        if tokens[0][:1] == "!" and len(tokens[0]) > 1:
+            tokens[0] = tokens[0][1:]
         name = tokens[0]
         if name not in cmd_allowlist:
             allowed = ", ".join(sorted(cmd_allowlist)) or "(none)"
@@ -3577,43 +4025,76 @@ async def _run_action_impl(
                 f"loop).")
         return cur, match._choice_answers
 
-    def _choose(prompt: Any, options: Any) -> Any:
-        """choose(prompt, options): present `options` (a list) and return
-        the chosen element. Consumes the next pre-supplied answer if any,
-        else raises ChoiceNeeded so the top-level runner prompts and
-        replays. A pre-supplied answer that matches no option (or the
-        reserved 'cancel' token) aborts the action."""
-        if not isinstance(options, (list, tuple)):
-            raise ActionFail(
-                "choose(prompt, options): options must be a list.",
-                reason="usage")
-        opts = list(options)
-        if not opts:
-            raise ActionFail(
-                f"choose('{prompt}', ...): the options list is empty.",
-                reason="usage")
+    def _answered(nc: "ChoiceNeeded", default: Any) -> Any:
+        """The value of choice `nc`: the next answer given so far, read
+        against it; with none left, `default` where nobody can be asked
+        (the action started from a hook, a schedule, a watcher or a typed
+        formula), else ChoiceNeeded, so the top-level runner prompts and
+        replays. An answer that doesn't do (or the reserved 'cancel'
+        token) aborts the action."""
         cur, ans = _next_choice()
-        if cur < len(ans):
-            raw = ans[cur]
+        if cur >= len(ans):
+            if default is _NO_DEFAULT or not match._choice_unasked:
+                raise nc
+            from logic import _own_value
+            ans.append(default)
             match._choice_cursor = cur + 1
-            if _cancels(raw, opts):
-                raise ActionFail("choice cancelled.", reason="cancelled")
-            picked = _match_option(raw, opts)
-            if picked is _CHOICE_MISS:
-                # A private choice's options stay out of the refusal, the
-                # failure hook and the log, which others read.
-                raise ActionFail(
-                    f"invalid choice for '{prompt}' (this action's options "
-                    f"are private)." if _private_choices() else
-                    f"invalid choice {raw!r} for '{prompt}' (options: "
-                    + ", ".join(f"`{o}`" for o in opts) + ").",
-                    reason="invalid_choice")
-            return picked
-        raise ChoiceNeeded(str(prompt), options=opts)
+            return _own_value(default)
+        raw = ans[cur]
+        match._choice_cursor = cur + 1
+        if _cancels(raw, nc.options):
+            raise ActionFail("choice cancelled.", reason="cancelled")
+        try:
+            return nc.read(raw)
+        except ValueError as ex:
+            # A private choice's options stay out of the refusal, the
+            # failure hook and the log, which others read.
+            if nc.kind == "number":
+                msg = (f"the number for '{nc.prompt}' is out of range or no "
+                       f"number (this action's choices are private)."
+                       if _private_choices() else
+                       f"{ex} for '{nc.prompt}'.")
+            elif _private_choices():
+                msg = (f"invalid choice for '{nc.prompt}' (this action's "
+                       f"options are private).")
+            elif nc.kind == "one":
+                msg = (f"invalid choice {raw!r} for '{nc.prompt}' (options: "
+                       + ", ".join(f"`{o}`" for o in nc.options) + ").")
+            else:
+                msg = (f"invalid choice {raw!r} for '{nc.prompt}': {ex} "
+                       f"(options: {', '.join(nc._names('`'))}; "
+                       f"`{nc.example()}`).")
+            raise ActionFail(msg, reason="invalid_choice")
 
-    def _choose_number(prompt: Any, lo: Any, hi: Any) -> int:
-        """choose_number(prompt, lo, hi): return a chosen integer in
-        [lo, hi]. Same answer/replay model as choose()."""
+    def _option_list(fn: str, prompt: Any, options: Any,
+                     may_be_empty: bool = False) -> List[Any]:
+        if not isinstance(options, (list, tuple)):
+            raise ActionFail(f"{fn}: options must be a list.",
+                             reason="usage")
+        opts = list(options)
+        if not opts and not may_be_empty:
+            raise ActionFail(f"{fn.split('(')[0]}('{prompt}', ...): the "
+                             f"options list is empty.", reason="usage")
+        return opts
+
+    def _whole(fn: str, what: str, v: Any) -> int:
+        if isinstance(v, float) and v.is_integer():
+            v = int(v)
+        if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+            raise ActionFail(f"{fn}: {what} must be a whole number, 0 or "
+                             f"more.", reason="usage")
+        return v
+
+    def _choose(prompt: Any, options: Any, default: Any = _NO_DEFAULT) -> Any:
+        """choose(prompt, options, default=...): present `options` (a list)
+        and return the chosen element."""
+        opts = _option_list("choose(prompt, options)", prompt, options)
+        return _answered(ChoiceNeeded(str(prompt), options=opts), default)
+
+    def _choose_number(prompt: Any, lo: Any, hi: Any,
+                       default: Any = _NO_DEFAULT) -> int:
+        """choose_number(prompt, lo, hi, default=...): return a chosen
+        integer in [lo, hi]. Same answer/replay model as choose()."""
         try:
             lo_i = int(lo); hi_i = int(hi)
         except (TypeError, ValueError):
@@ -3624,27 +4105,74 @@ async def _run_action_impl(
             raise ActionFail(
                 f"choose_number('{prompt}', {lo_i}, {hi_i}): lo > hi.",
                 reason="usage")
-        cur, ans = _next_choice()
-        if cur < len(ans):
-            raw = ans[cur]
-            match._choice_cursor = cur + 1
-            if isinstance(raw, str) and raw.strip().lower() in CHOICE_CANCEL_TOKENS:
-                raise ActionFail("choice cancelled.", reason="cancelled")
-            try:
-                n = int(raw)
-            except (TypeError, ValueError):
+        return _answered(ChoiceNeeded(str(prompt), options=None, lo=lo_i,
+                                      hi=hi_i), default)
+
+    def _choose_many(prompt: Any, options: Any, n: Any, up_to: Any = False,
+                     repeat: Any = False,
+                     default: Any = _NO_DEFAULT) -> List[Any]:
+        """choose_many(prompt, options, n, up_to=False, repeat=False,
+        default=...): return a list of `n` chosen options (#692)."""
+        fn = "choose_many(prompt, options, n)"
+        opts = _option_list(fn, prompt, options, may_be_empty=True)
+        n = _whole(fn, "n", n)
+        if n == 0 or (not opts and up_to):
+            return []
+        if not opts:
+            raise ActionFail(f"choose_many('{prompt}', ...): the options "
+                             f"list is empty.", reason="usage")
+        if n > len(opts) and not repeat:
+            if not up_to:
                 raise ActionFail(
-                    f"invalid number {raw!r} for '{prompt}'.",
-                    reason="invalid_choice")
-            if not (lo_i <= n <= hi_i):
-                raise ActionFail(
-                    f"the number for '{prompt}' is out of range (this "
-                    f"action's choices are private)."
-                    if _private_choices() else
-                    f"{n} out of range [{lo_i},{hi_i}] for '{prompt}'.",
-                    reason="invalid_choice")
-            return n
-        raise ChoiceNeeded(str(prompt), options=None, lo=lo_i, hi=hi_i)
+                    f"choose_many('{prompt}', ...): {n} picks out of "
+                    f"{len(opts)} option(s); ask for min(n, length(options))"
+                    f", or pass up_to=True or repeat=True.", reason="usage")
+            n = len(opts)
+        return _answered(ChoiceNeeded(
+            str(prompt), options=opts, kind="many", count=n,
+            up_to=bool(up_to), repeat=bool(repeat)), default)
+
+    def _choose_split(prompt: Any, options: Any, total: Any,
+                      each_max: Any = None, exact: Any = True,
+                      default: Any = _NO_DEFAULT) -> Dict[str, int]:
+        """choose_split(prompt, options, total, each_max=None, exact=True,
+        default=...): return {option: amount} sharing `total` out over the
+        options (#719)."""
+        fn = "choose_split(prompt, options, total)"
+        opts = _option_list(fn, prompt, options, may_be_empty=True)
+        total = _whole(fn, "total", total)
+        if total == 0 or (not opts and not exact):
+            return {}
+        if not opts:
+            raise ActionFail(f"choose_split('{prompt}', ...): the options "
+                             f"list is empty.", reason="usage")
+        names = [str(o) for o in opts]
+        twice = next((o for i, o in enumerate(names) if o in names[:i]),
+                     None)
+        if twice is not None:
+            raise ActionFail(f"choose_split('{prompt}', ...): the option "
+                             f"`{twice}` is listed twice.", reason="usage")
+        tops: Optional[List[Optional[int]]] = None
+        if isinstance(each_max, dict):
+            strange = [str(k) for k in each_max if str(k) not in names]
+            if strange:
+                raise ActionFail(f"choose_split('{prompt}', ...): each_max "
+                                 f"names `{strange[0]}`, which is no "
+                                 f"option.", reason="usage")
+            by = {str(k): _whole(fn, "each_max", v)
+                  for k, v in each_max.items()}
+            tops = [by.get(o) for o in names]
+        elif each_max is not None:
+            tops = [_whole(fn, "each_max", each_max)] * len(names)
+        if exact and tops is not None and None not in tops \
+                and sum(tops) < total:
+            raise ActionFail(
+                f"choose_split('{prompt}', ...): {total} can't be shared out "
+                f"over options that take {sum(tops)} together; pass a "
+                f"smaller total or exact=False.", reason="usage")
+        return _answered(ChoiceNeeded(
+            str(prompt), options=opts, kind="split", count=total,
+            up_to=not exact, each_max=tops), default)
 
     def _no_window(*_a: Any, **_k: Any) -> Any:
         raise ActionFail("incoming_of() / redirect() work only while an "
@@ -3658,6 +4186,8 @@ async def _run_action_impl(
         "fail": _fail,
         "choose": _choose,
         "choose_number": _choose_number,
+        "choose_many": _choose_many,
+        "choose_split": _choose_split,
         "refund": REFUND,
         "reaction_target": None,
         "reaction_args": ArgsProxy({}),
@@ -3836,6 +4366,9 @@ async def _run_action_impl(
         if is_top_level:
             match._choice_answers = list(answers or [])
             match._choice_private = bool(action.private_choice)
+            # Nobody typed what started this run (a hook, a schedule, a
+            # formula at the console): its choices take their `default=`.
+            match._choice_unasked = isinstance(ctx, _BufferCtx)
             rng_state = _snapshot_rng(match)
             # The run a resolving step started owns its react point counter
             # (#36); a later top-level run in the same step (a passive's
@@ -3896,6 +4429,8 @@ async def _run_action_impl(
                 import damage as _damage_mod
                 group = _damage_mod.group_begin(match, actor_id, action.name)
                 group_token = _damage_mod.GROUP_FRAME.set(group)
+                # #706: what its hits took from each shared pool.
+                hits_token = SHARE_HITS.set([])
                 # The dice this attempt rolls (#520); a replayed or failed
                 # attempt's go with it.
                 dice_rolls = []
@@ -3944,6 +4479,7 @@ async def _run_action_impl(
                     if death_scope:
                         match._death_hold_all -= 1
                     _damage_mod.GROUP_FRAME.reset(group_token)
+                    SHARE_HITS.reset(hits_token)
                     _damage_mod.group_end(match, group)
                     ACTION_USE_STATE.reset(use_token)
                     DICE_LOG.reset(dice_token)
@@ -4055,6 +4591,7 @@ async def _run_action_impl(
             match._choice_answers = []
             match._choice_cursor = 0
             match._choice_private = False
+            match._choice_unasked = False
             # #649: deal_damage(hold=True) holds to the end of the
             # top-level action.
             if match._death_hold_targets and match._death_hold_all == 0:
@@ -4487,7 +5024,7 @@ def expression_bindings(action: Action, actor_id: str, match: "Match",
                            "source_zone": zone_of_action(action)}
     actor = match.entities.get(actor_id)
     if actor is not None:
-        out["source"] = make_source(actor, action.container_path)
+        out["source"] = make_source(actor, action)
     return out
 
 
@@ -4503,7 +5040,7 @@ def source_field(match: "Match", action: Action, actor_id: str,
     actor = match.entities.get(actor_id)
     if actor is None:
         return False, None
-    src = make_source(actor, action.container_path)
+    src = make_source(actor, action)
     reader = VAR_READER.get()
     if reader is not None:
         hidden = False
@@ -4979,6 +5516,10 @@ _ROLLBACK_FIELDS_CHECKED = False
 _SERIALIZED_FLAGS = {"_atb_last_skipped": "atb_turn_skipped",
                      "_turn_order_dirty": "turn_order_dirty",
                      "_watcher_backlog": "watcher_backlog"}
+# A list saved only while it holds something, which Match.from_dict leaves
+# out (a copy of a match, a restored snapshot has none): the rollback puts
+# it back from the pre-state itself.
+_ROLLED_BACK_LISTS = ("player_writes",)
 
 
 def _check_rollback_fields(preserved_attrs) -> None:
@@ -4998,9 +5539,12 @@ def _check_rollback_fields(preserved_attrs) -> None:
     # (a round wrap inside one cleared a deferred re-sort for good).
     for attr in _SERIALIZED_FLAGS:
         setattr(probe, attr, True)
+    for attr in _ROLLED_BACK_LISTS:
+        setattr(probe, attr, [[0]])
     carried = probe.to_dict(include_history=False)
     unsaved = [a for a, key in _SERIALIZED_FLAGS.items()
                if carried.get(key) is not True or a in preserved_attrs]
+    unsaved += [a for a in _ROLLED_BACK_LISTS if carried.get(a) != [[0]]]
     if unsaved:
         raise RuntimeError(
             f"action._rollback_match: flag(s) {unsaved} are listed as "
@@ -5008,7 +5552,8 @@ def _check_rollback_fields(preserved_attrs) -> None:
             f"them, or preserved_attrs keeps them across a rollback.")
     missing = [f.name for f in dataclasses.fields(Match)
                if f.name not in carried and f.name not in preserved_attrs
-               and f.name not in _SERIALIZED_FLAGS]
+               and f.name not in _SERIALIZED_FLAGS
+               and f.name not in _ROLLED_BACK_LISTS]
     if missing:
         raise RuntimeError(
             f"action._rollback_match: Match field(s) {missing} are neither "
@@ -5027,7 +5572,60 @@ def _snapshot_other_matches(mgr: Any, match: "Match") -> Dict[str, Any]:
                      if m is not match},
             "hist": {mid: m.history.mark() for mid, m in mgr.matches.items()
                      if m is not match},
-            "active": dict(mgr.active_by_channel)}
+            "active": dict(mgr.active_by_channel),
+            "event_posts": len(mgr._event_posts)}
+
+
+class Undoable:
+    """What a formula changes from here on, put back by `undo()` while the
+    program goes on (attempt(), #694): the match with its death holds, undo
+    history, surfaced lines and the damage group of the running action, and
+    the other matches once a call inside changes one (transfer_entity).
+    A `with` block: the guard for the other matches lasts as long."""
+
+    def __init__(self, match: "Match", mgr: Any) -> None:
+        import damage as _damage_mod
+        self.m, self.mgr = match, mgr
+        self.pre = match.to_dict(include_history=False)
+        self.holds, self.hist = match.hold_mark(), match.history.mark()
+        self.lines = match._surface_mark()
+        self.cross: Dict[str, Any] = {"snap": None}
+        self.group = _damage_mod.GROUP_FRAME.get()
+        self.kinds = None if self.group is None else {
+            k: dict(g, targets=copy.deepcopy(g["targets"]))
+            for k, g in self.group["kinds"].items()}
+        self.hits = copy.deepcopy(SHARE_HITS.get())
+
+    def _guard(self) -> None:
+        levels = [lvl for lvl in _CROSS_LEVELS.get() + (self.cross,)
+                  if lvl["snap"] is None]
+        if levels and self.mgr is not None:
+            snap = _snapshot_other_matches(self.mgr, self.m)
+            for lvl in levels:
+                lvl["snap"] = snap
+
+    def __enter__(self) -> "Undoable":
+        self._tokens = (CROSS_MATCH_GUARD.set(self._guard),
+                        _CROSS_LEVELS.set(_CROSS_LEVELS.get()
+                                          + (self.cross,)))
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        CROSS_MATCH_GUARD.reset(self._tokens[0])
+        _CROSS_LEVELS.reset(self._tokens[1])
+
+    def undo(self) -> None:
+        _rollback_match(self.m, self.mgr, self.pre)
+        self.m.hold_rewind(self.holds)
+        self.m.history.rewind(self.hist)
+        self.m._take_surfaced(self.lines)
+        if self.group is not None:
+            self.group["kinds"] = self.kinds
+        if self.hits is not None:
+            SHARE_HITS.get()[:] = self.hits
+        if self.cross["snap"] is not None:
+            _restore_other_matches(self.mgr, self.m, self.cross["snap"])
+            self.cross["snap"] = None
 
 
 def _restore_other_matches(mgr: Any, match: "Match",
@@ -5055,6 +5653,7 @@ def _restore_other_matches(mgr: Any, match: "Match",
             mgr.apply_system_rules(m)
     mgr.active_by_channel.clear()
     mgr.active_by_channel.update(snap["active"])
+    del mgr._event_posts[snap["event_posts"]:]
 
 
 def _actor_alive(e: Any) -> bool:
@@ -5113,8 +5712,10 @@ def _rollback_match(match: "Match", mgr: Any, pre_state: Dict[str, Any]) -> None
         # The mid-body choice queue + cursor must survive an action's
         # rollback-and-retry (the whole point of replay).
         "_choice_answers", "_choice_cursor", "_choice_private",
+        "_choice_unasked",
         # In-flight operation guards/state that span a nested rollback.
         "_summon_count", "_death_processing", "_death_check_suppressed_ids",
+        "_removals", "_emptied",
         "_dying_ids", "_death_recheck", "_death_depth", "_death_draining",
         "_death_check_deferred_ids", "_deleting_maps",
         "_death_hold_all", "_death_hold_targets", "_death_hold_queue",
@@ -5151,6 +5752,8 @@ def _rollback_match(match: "Match", mgr: Any, pre_state: Dict[str, Any]) -> None
     # Restore runtime-only state.
     for a, v in preserved.items():
         setattr(match, a, v)
+    for a in _ROLLED_BACK_LISTS:
+        setattr(match, a, list(pre_state.get(a) or []))
     # A unit or a map that stands on both sides keeps its OBJECT, holding
     # the restored state. A rollback can run in the middle of an engine
     # operation that goes on afterwards (damage_forecast or a failing

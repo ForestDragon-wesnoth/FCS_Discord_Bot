@@ -7,7 +7,7 @@ from logic import LOCAL_WORKSPACE
 from storage import open_workspaces, load_local_settings, local_persistence_note
 from vtt_commands import (registry, split_command_line, import_unfinished,
                           quote_unclosed, fence_unclosed)
-from completion import picked_option
+from completion import picked_answer, answer_hint
 
 
 def _enable_terminal_color() -> bool:
@@ -87,14 +87,18 @@ class CLICtx:
             if ans == label:
                 self.queued = (name, args)
 
-    async def prompt_choice(self, prompt, options, lo, hi):
-        """Interactive mid-action choice prompt (choose / choose_number).
-        Returns the typed answer as a string, or None to cancel. Blocking
+    async def prompt_choice(self, prompt, options, lo, hi, need=None):
+        """Interactive mid-action choice prompt (choose() and its family;
+        `need`, the ChoiceNeeded, for what several picks or a shared amount
+        take). Returns the typed answer as a string, or None to cancel. Blocking
         input() is fine here: the CLI's main loop is already awaiting this
         command, and the engine is single-threaded."""
+        if need is not None and need.problem:
+            print(f"  {need.problem}.")
         if options is not None:
             shown = ", ".join(f"{i + 1}) {o}" for i, o in enumerate(options))
-            print(f"? {prompt}\n  {shown}\n  (type a value, or 'cancel')")
+            print(f"? {prompt}\n  {shown}\n  ({answer_hint(need)}, or "
+                  f"'cancel')")
         else:
             print(f"? {prompt} (enter a number {lo}-{hi}, or 'cancel')")
         try:
@@ -105,7 +109,8 @@ class CLICtx:
         if not line:
             return None
         # Allow picking an option by its 1-based number, too.
-        return picked_option(line, options) if options is not None else line
+        return picked_answer(line, options, need) if options is not None \
+            else line
 
 def _install_readline(workspaces, ctx) -> bool:
     """Line editing for the prompt where the terminal has readline (Linux,

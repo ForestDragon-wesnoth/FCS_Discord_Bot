@@ -13,6 +13,12 @@ The agreed design is docs/zones_prefabs_design.md §5-§9. A prefab holds:
                                             their saved ids, vars in the
                                             partial-template FILE form
    "groups": {group: [saved id, ...]},
+   "group_data": {group: {...}}, "group_passives": {group: {id: passive}},
+                                            what those groups hold (#701; only
+                                            when one does)
+   "shares": [{"path": var path, "units": [saved id, ...]}],
+                                            the vars its units hold as one
+                                            (#706; only when some do)
    "voids": [[dx, dy], ...],                the rectangle's void cells (only
                                             when it has some)
    "definitions": {library: {name: entry}}, the match-level definitions the
@@ -34,10 +40,10 @@ from __future__ import annotations
 import ast
 import copy
 import re
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import logic
-from logic import (by_name, ZONE_STATUS_AURA_KEY, STATUS_AURA_FIELD, status_aura_spec, VTTError, Entity, Match, Map, check_id,
+from logic import (by_name, ZONE_STATUS_AURA_KEY, STATUS_AURA_FIELD, status_aura_spec, VTTError, Entity, Match, Map, Passive, check_id,
                    normalize_zone_def, rotate_direction)
 
 PREFAB_KINDS: Tuple[str, ...] = ("units", "tiles", "zones", "corpses")
@@ -61,7 +67,7 @@ _FOOTPRINT_RULES = ("footprint_width_var", "footprint_height_var")
 _PREFAB_KEYS = ("kind", "width", "height", "system", "definitions_all",
                 "var_names", "tiles", "corpses", "zones", "units", "groups",
                 "definitions", "saved_by", "saved_by_name", "tags", "voids",
-                "maps")
+                "maps", "group_data", "group_passives", "shares")
 
 
 def check_prefab_name(name: Any) -> str:
@@ -182,6 +188,15 @@ def capture_prefab(mgr: Any, m: Match, mp: Map, x1: int, y1: int, x2: int,
         kept = [i for i in members if i in saved_ids]
         if kept:
             data["groups"][g] = kept
+            if m.group_data.get(g):
+                data.setdefault("group_data", {})[g] = copy.deepcopy(
+                    m.group_data[g])
+            if m.group_passives.get(g):
+                data.setdefault("group_passives", {})[g] = {
+                    pid: p.to_dict() for pid, p in m.group_passives[g].items()}
+    shared = m.shares_among(saved_ids)          # #706
+    if shared:
+        data["shares"] = shared
     data["definitions"] = collect_definitions(mgr, m, data, definitions_all)
     # One note each: two units built on one lost partial say the same.
     return data, list(dict.fromkeys(notes))
@@ -742,6 +757,23 @@ def check_prefab(raw: Any, name: str) -> Dict[str, Any]:
                                                 for i in members):
             raise VTTError(f"{who}: group `{g}` must list units "
                            f"of the prefab.")
+    if "shares" in d:
+        d["shares"] = logic.checked_share_records(d["shares"], who, ids)
+        if not d["shares"]:
+            del d["shares"]
+    for key in ("group_data", "group_passives"):
+        held = d.get(key, {})
+        if not isinstance(held, dict) or not all(
+                g in d["groups"] and isinstance(v, dict)
+                for g, v in held.items()):
+            raise VTTError(f"{who}: `{key}` must map groups of the prefab to "
+                           f"objects.")
+    for g, ps in (d.get("group_passives") or {}).items():
+        for pid, rec in ps.items():
+            if not isinstance(rec, dict):
+                raise VTTError(f"{who}: group `{g}` passive `{pid}` must be "
+                               f"an object.")
+            Passive.from_dict({"id": pid, **rec})
     d["definitions"] = check_definitions(d["definitions"], who)
     return d
 
@@ -1486,6 +1518,20 @@ class NeedsConfirm(VTTError):
     """A replace stamp that would delete things, run without `confirm`."""
 
 
+def edge_filler(mgr: Any, m: Match, mp: Map, name: str, pf: Dict[str, Any]
+                ) -> Callable[[int, int, int, int], Dict[str, Any]]:
+    """The `fill` of Match.shift_map (#730): prefab `name` stamped at the top
+    left of the edge a scroll freed, which it has to fit."""
+    def fill(x: int, y: int, w: int, h: int) -> Dict[str, Any]:
+        pw, ph = int(pf["width"]), int(pf["height"])
+        if pw > w or ph > h:
+            raise VTTError(f"Prefab `{name}` is {pw}x{ph}, and the scroll "
+                           f"frees {w}x{h} cells: scroll further, or save a "
+                           f"smaller one.")
+        return stamp_prefab(mgr, m, name, pf, x, y, mp)
+    return fill
+
+
 def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
                  y: int, mp: Map, mode: Optional[str] = None,
                  rotate: int = 0, flip: Optional[str] = None,
@@ -1675,9 +1721,26 @@ def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,
                 new_zones += build_record(m, pf, rec, new, idmap, team, log,
                                           notes)
             for g, members in (pf.get("groups") or {}).items():
+                # A group that already holds data or passives keeps its own.
+                if members and not m.group_data.get(g) \
+                        and not m.group_passives.get(g):
+                    new_data = (pf.get("group_data") or {}).get(g)
+                    if new_data:
+                        m.group_data[g] = copy.deepcopy(new_data)
+                    recs = (pf.get("group_passives") or {}).get(g)
+                    if recs:
+                        m.group_passives[g] = {
+                            pid: Passive.from_dict(rec)
+                            for pid, rec in recs.items()}
                 for oid in members:
                     if idmap.get(oid) in m.entities:
                         m.add_to_group(g, idmap[oid])
+            saved_as = {u.get("id"): u.get("var_names")
+                        for u in pf.get("units") or ()}
+            for r in pf.get("shares") or ():
+                log += m.restore_shares([r], idmap, next(
+                    (saved_as[u] for u in r["units"] if saved_as.get(u)),
+                    None))
             for zn in new_zones:
                 log += m.zone_made(zn, surface=False)
         all_units = [idmap[u["id"]] for lv in [{"units": units}]

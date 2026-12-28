@@ -259,7 +259,8 @@ code. How the harness works (`run_scenarios.py`, scenarios in
   (a new modification time) or move a file or folder as an operator
   would (1203-1204); `?file write <path> <text>` writes a file (`\n` a
   line break: a `!run` file, a hand-made system file, 1221, 1224), and
-  `?file set` reads a number as a list index.
+  `?file set` reads a number as a list index; `?file picture <path>`
+  draws a small PNG (1813).
 - **Tab completion** is tested in scenarios too: `?tab "<text>"` replies with
   what Tab does at the end of the text (`→ '<line>'` and `candidates: ...`)
   in the scenario's workspace; check it with `??` / `?!` (738-739).
@@ -274,6 +275,8 @@ code. How the harness works (`run_scenarios.py`, scenarios in
   the last menu a choose() refusal offered (the command runs again with
   `answer=<option>` added), or presses an `!action list` button;
   `?choose cancel` drops it (1470).
+- **Edit forms** (#735): `?save <text>` submits the form the last `!edit`
+  offered (`\n` a line break, 1808).
 - **Roster boards** (Discord-only in play): `?board list|state
   [reserve=<n>]` prints the messages a `!list` / `!state` autoupdate board
   in the scenario's channel would show now, `[message i/n, <chars>]`
@@ -295,7 +298,8 @@ adapter and discord.py's own views (about a minute; needs `pip install
 discord.py`, connects to nothing): boards on every match compared with a
 fresh drawing after each command, random clicks (some too late, some
 double), buttons that run out, posts the channel refuses, commands from two
-channels at once. A finding comes back with `run_discord.py <number> --seed
+channels at once, lines sent through `/vtt` and its offers at a random
+point of a line. A finding comes back with `run_discord.py <number> --seed
 <seed>`; `--images` draws image boards (Pillow, slow). It checks no reply
 wording. `!as` lines and `?file` / `?pick` / `?choose` lines are played; a
 view (`!as view`) becomes the channel's binding. When a fix can't show in a
@@ -336,6 +340,16 @@ one root's commands, `-v` prints every reply. Try a few seeds. It reaches a
 new command by itself through its usage string; a new part of the board goes
 into its `BOARD`, a name the engine reserves into `FREE_KEYS` (the keys it
 tries in a `[key=value ...]` slot).
+
+**The help pages** (`docs/help/`: commands, gamerules, functions; #700) are
+written from the `!help` texts. After a change to a usage, a description, a
+rule's `desc` or a formula function's docstring, run
+
+```bash
+python tools/make_reference.py
+```
+
+and commit the pages; `run_scenarios.py` fails while one is out of date.
 
 ### Don't trust your own scenario expected-text
 
@@ -481,6 +495,7 @@ Each of these was learned from a shipped bug.
   the access tables read the words, so a table names the canonical
   word); one that makes a thing: its word in `_CREATORS` / `_creating`; a
   last slot that is a formula: `_FORMULA_HEADS`, a sentence: `_SENTENCES`
+  or a placeholder in `_TEXT_SLOTS` (elsewhere a ` # ` begins a reason)
   (§7.7); player-available reads
   in `READ_ONLY_SUBCOMMANDS[root]` (a two-word read form of a gated
   subcommand in `_READ_ONLY_FORMS`); a host-only READ in `_HOST_READS` (or a
@@ -608,6 +623,8 @@ back, load the schema with `ToolSearch` before calling
 - **`journal.py`**: the per-match command journal (segments, entries, the
   state hash, the export bundle); recorded from `CommandRegistry._run`,
   replayed by `!match replay` (§7.16).
+- **`player_data.py`**: player data (#710, §7.1): the `player:<name>`
+  stores, a command's writes waiting on its match, `settle`, `take_back`.
 - **`prefab.py`**: prefabs (§7.19): `capture_prefab`, `check_prefab`, the
   `Turn` rotation / mirroring, `stamp_prefab` and its id / link remapping.
 - **`reactions.py`**: the reaction exchange (#36, §7.23): `begin` (a
@@ -615,6 +632,9 @@ back, load the schema with `ToolSearch` before calling
   (eligibility), `react_pick` / `react_pass` / `react_skip`, `resolve`
   (before halves, re-read, body, after window, after halves),
   `IncomingProxy`, `reactions_used`, `settle_expiry`.
+- **`action_changes.py`**: `action_changes` records (#702, §7.6): which
+  effects reach a unit's actions (`gather`), the changed action
+  (`changed`), what a record got wrong (`record_problems`).
 - **`damage.py`**: the damage pipeline (#25, §7.24): `run_packet`
   (steps in two phases, pool totals, writes, statuses that break, the
   line, the log entry, records, body-part shares, hooks, forecast), the
@@ -627,12 +647,20 @@ back, load the schema with `ToolSearch` before calling
   parameters), the queries (`find`, `data_matches`), the rewrites
   (`plan_rename`, `plan_var_rename`, `plan_replace`, `apply_plan`) and
   the lints (`lint_slot`, `arity_specs`, `var_typo_findings`).
-- **`completion.py`**: Tab completion for a typed line, shared by gui.py and
-  cli.py (readline). It walks the typed words through the command's usage
+- **`editor.py`**: `!edit` (#735, §7.25): which stored text the typed words
+  name, and the form a surface shows for it.
+- **`tryout.py`**: `!system tryout` (§7.16): plays the channel's match in
+  `!simulate`'s sandbox and reports the formulas that failed or never ran.
+- **`working.py`**: `!eval show`: notes the values a formula computes and
+  prints it worked out step by step (§7.7).
+- **`completion.py`**: Tab completion for a typed line, shared by gui.py,
+  cli.py (readline) and Discord's `/vtt`. It walks the typed words through the command's usage
   strings (`_usage_tails` / `_usage_tokens`, the stray-word check's
   tokenizer) and offers the literal words, `key=` options and names a
   placeholder takes (`_slot_names`: unit ids filtered by the channel's POV,
   templates, rules, var paths one segment at a time, ...). Read-only.
+- **`sprite_files.py`**: `!sprite` (#698, §7.15): the pictures a server
+  has, the ones its data asks for and lacks, the shared loaders.
 - **`sprite_render.py`**: the surface-agnostic Pillow renderer
   (`SpriteLoader`, `SceneRenderer`, `render_scene_png`, `fit_cell_size`).
 - **Surfaces:** `bot.py` + `discord_commands.py` (Discord: per-server
@@ -647,9 +675,12 @@ back, load the schema with `ToolSearch` before calling
   the fallback: `supports_color`, `viewport_capable`, `message_limit`,
   `auto_approve`, `post_scene_image`, `show_scene_view`, `set_autoupdate`,
   `set_roster_autoupdate`, `offer_resume`, `offer_confirm`, `prompt_choice`,
-  `offer_choice` / `offer_actions` (#633),
+  `offer_choice` / `offer_actions` (#633), `offer_editor` (`!edit`, #735),
+  `post_picture` (`!sprite show`, #698),
   `retire_server_boards`, `post_to_channel` (a post to another channel of
-  the server: a reaction window, §7.23). The Discord adapter also routes `!<alias>`
+  the server: a reaction window, §7.23), `send_approval` (a request with
+  its buttons, `channel_key=` in the GM channel, §7.14), `in_channel` (this
+  ctx posting elsewhere). The Discord adapter also routes `!<alias>`
   through `on_command_error`, never pings (`AllowedMentions.none()`),
   splits long replies fence-aware (`vtt_commands.split_message`, at
   `MESSAGE_LIMIT`), and retires a board whose channel was unbound. A button click is answered first
@@ -675,6 +706,11 @@ back, load the schema with `ToolSearch` before calling
   `_claim`, which gives the menu back when the click came too late): a
   double click ran an undo or an action twice.
 - **`test_sequences.txt`**: the scenarios (§2).
+- **`README.md`**, **`requirements.txt`**: what a newcomer and a host read.
+  A change to how the bot is started, invited, configured or stored goes
+  there too.
+- **`docs/help/`**: the reference pages `tools/make_reference.py` writes
+  (§2); never edited by hand.
 - **`docs/reference/`**: how each subsystem works, one file per section (§7).
 - **`docs/audit_history.md`**: the narratives of audit passes 2-76 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
@@ -1056,13 +1092,13 @@ from the user: **more gamerules, fewer hardcodes**.
 
 | Section | File in `docs/reference/` | Read it before touching |
 |---|---|---|
-| §7.1 | `7.1-units-vars-stores.md` | units, vars, `write_var`, var-name rules, ids, clamps, aliveness, var schemas, data warnings, stores (team / zone / map / match), container helpers, summons, clones, spatial indexes, shields |
+| §7.1 | `7.1-units-vars-stores.md` | units, vars, `write_var`, var-name rules, ids, clamps, aliveness, var schemas, data warnings, stores (team / zone / map / match / player), container helpers, summons, clones, spatial indexes, shields |
 | §7.2 | `7.2-passives-hooks-events.md` | passives (own, global, team, default, held), every hook and its bindings, hook chains and limits, template hooks, movement context, events, watchers, `say()` lines, schedules |
 | §7.3 | `7.3-turns-rounds-atb.md` | turn order, rounds, extra and group turns, forecast, cooldown and tick clocks, ATB, team turns, scratch vars, pause, reminders |
 | §7.4 | `7.4-statuses.md` | definitions and instances, stacking and layers, durations, ticks, resistance and immunity, team statuses, suppression, restrictions, taunt and fear, levels, looks, visibility |
 | §7.5 | `7.5-modifiers.md` | modifier records, the fold, team records, stack groups |
 | §7.6 | `7.6-actions-choices.md` | `run_action`, targets, conditions and refusals, tags, cooldowns, own-turn actions, choices and menus, dice lines, zone / status / rider actions |
-| §7.7 | `7.7-command-scripting.md` | how a typed line is read, `$()`, batches, macros, `!run`, sweeps, `!find` and selectors, aliases, `!dry`, `!simulate`, `!again`, forgiving forms, refusals and suggestions |
+| §7.7 | `7.7-command-scripting.md` | how a typed line is read, `$()`, batches, macros, `!run`, sweeps, `!find` and selectors, aliases, `!dry`, `!at`, `!simulate`, `!again`, reasons, forgiving forms, refusals and suggestions |
 | §7.8 | `7.8-maps-geometry-movement.md` | maps and `map=`, nested and carried maps, voids, movement verbs, blocking, facing, sides and flanking, distance metrics, shapes, lines, cones, coverage |
 | §7.9 | `7.9-multi-tile-bodies.md` | footprints and which cell counts for what |
 | §7.10 | `7.10-parts-segments-mounts.md` | body parts (glued, located, region), turning, damage to parts, snakes, mounts, riders, wrecks |

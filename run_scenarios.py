@@ -76,7 +76,7 @@ _FAILURE_MARKERS = ("Syntax error",)
 # lines. Game text may hold 💥 ("💥 Critical hit!"), so the emoji alone
 # isn't one (Y9).
 _CRASH_RE = re.compile(
-    r"💥 (?:Unexpected error|Uncaught|shlex parse error|\?file|\?pick|\?choose|Usage: \?file|Unmarked refusal)"
+    r"💥 (?:Unexpected error|Uncaught|shlex parse error|\?file|\?pick|\?choose|\?save|Usage: \?file|Unmarked refusal)"
     r"|💥[^\n]*CRASHED")
 
 # Substrings that mark a top-level command error (a caught VTTError/FormulaError
@@ -157,6 +157,17 @@ class _Ctx:
         team's channel), printed in the transcript with its channel."""
         self.out.append(f"📨 to `{channel_key}`:\n{text}")
 
+    async def post_alert(self, channel_key: str, text: str, earlier=None):
+        """#699: a crash line posted where nobody typed, or the line of an
+        earlier one edited."""
+        self.out.append(f"{'📨 to' if earlier is None else '📝 edited in'} "
+                        f"`{channel_key}`:\n{text}")
+        return True
+
+    def in_channel(self, channel_key: str):
+        """This identity answering in another channel (#708)."""
+        return _OtherChannel(self, channel_key)
+
     async def offer_suggestions(self, question: str, name: str,
                                 choices) -> None:
         """W20: a near-miss name's corrected commands; `?pick <name>` on a
@@ -165,8 +176,7 @@ class _Ctx:
         self.out.append(question + " (" + " / ".join(
             f"`?pick {label}`" for label, _a in choices) + " / `?pick no`)")
 
-    async def offer_choice(self, m, prompt: str, options, lo, hi,
-                           name: str, args, private: bool,
+    async def offer_choice(self, m, need, name: str, args, private: bool,
                            approval=None) -> None:
         """#633: the choice menu Discord posts under a refusal asking for a
         choice; `?choose <option>` on a later line runs the command again
@@ -174,16 +184,26 @@ class _Ctx:
         request's menu (L130) is the requester's, posted in their channel;
         its pick runs without asking again."""
         asker = str((approval or {}).get("user") or self.user_id)
-        self.choice_offer = ("choice", name, list(args), options, lo, hi,
-                             approval, asker, getattr(m, "id", None))
-        what = (" / ".join(f"`{o}`" for o in options) if options is not None
-                else f"a number from {lo} to {hi}")
+        self.choice_offer = ("choice", name, list(args), approval, asker,
+                             getattr(m, "id", None))
+        what = need.asks("`", " / ")
         whose = (f" for {approval.get('user_name') or approval.get('user')}"
                  f" in `{approval.get('channel_key')}`"
                  if approval else "")
         self.out.append(f"🔽 menu{' (private)' if private else ''}{whose}: "
-                        f"{prompt}: {what} (`?choose <option>` / "
+                        f"{need.prompt}: {what} (`?choose <option>` / "
                         f"`?choose cancel`)")
+
+    # Discord's form field limit, so scenarios meet it.
+    editor_limit = 4000
+
+    async def offer_editor(self, form) -> None:
+        """#735: the text a form would open with; `?save <text>` on a later
+        line submits it (`\\n` a line break)."""
+        self.editor_offer = form
+        self.out.append(f"✏️ form{' (your text kept)' if form.problem else ''}"
+                        f": {form.title}\n```\n{form.text}\n```\n"
+                        f"(`?save <text>`, or `{form.line()}`)")
 
     async def offer_actions(self, m, eid: str, names) -> None:
         """#633: `!action list`'s buttons for the actions that take no
@@ -191,6 +211,19 @@ class _Ctx:
         self.choice_offer = ("actions", eid, list(names),
                              getattr(m, "id", None))
         self.out.append("▶ buttons: " + " / ".join(f"`{n}`" for n in names))
+
+
+class _OtherChannel:
+    """`ctx` whose replies go to another channel, printed as posts there."""
+
+    def __init__(self, ctx: "_Ctx", channel_key: str) -> None:
+        self._ctx, self.channel_key = ctx, channel_key
+
+    async def send(self, message: str) -> None:
+        await self._ctx.post_to_channel(self.channel_key, message)
+
+    def __getattr__(self, name):
+        return getattr(self._ctx, name)
 
 
 def _interpret_escapes(raw: str) -> str:
@@ -238,7 +271,7 @@ def parse_scenarios(path: str) -> List[Tuple[int, str, List[str], "frozenset[str
             if ln.strip().lower().startswith("expected:"):
                 break
             if ln.startswith(("!", _TAB_PREFIX, _FILE_PREFIX, _BOARD_PREFIX,
-                              "?pick ", "?choose ", _MESSAGE_PREFIX)) \
+                              "?pick ", "?choose ", "?save ", _MESSAGE_PREFIX)) \
                     or ln.startswith(_EXPECT_PREFIXES):
                 cmds.append(ln)
         out.append((num, title, cmds, allows))
@@ -263,7 +296,7 @@ _FILE_PREFIX = "?file "
 _FILE_USAGE = ("💥 Usage: ?file corrupt|delete <path> | set <path> <a.b.c> "
                "<json> | replace <path> \"<old>\" \"<new>\" | list [<dir>] | "
                "show <path> | copy|move <path> <path> | write <path> <text> "
-               "(paths in the server folder)")
+               "| picture <path> (paths in the server folder)")
 
 
 def _file_action(line: str, workspaces, ctx) -> List[str]:
@@ -284,6 +317,25 @@ def _file_action(line: str, workspaces, ctx) -> List[str]:
             f.write(_interpret_escapes(text) + "\n")
         st.rescan()
         return [f"(wrote {rel})"]
+    if words[0] == "picture" and len(words) == 2:
+        # A small PNG, as an operator puts one in a sprites folder.
+        import struct
+        import zlib
+
+        def chunk(kind: bytes, data: bytes) -> bytes:
+            return (struct.pack(">I", len(data)) + kind + data
+                    + struct.pack(">I", zlib.crc32(kind + data)))
+        path = os.path.join(st.server_dir(ctx.guild_key), words[1])
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n"
+                    + chunk(b"IHDR", struct.pack(">IIBBBBB", 8, 8, 8, 2,
+                                                 0, 0, 0))
+                    + chunk(b"IDAT", zlib.compress(
+                        (b"\0" + b"\xc0\x40\x20" * 8) * 8))
+                    + chunk(b"IEND", b""))
+        st.rescan()
+        return [f"(drew {words[1]})"]
     if words[0] in ("copy", "move") and len(words) == 3:
         import shutil
         base = st.server_dir(ctx.guild_key)
@@ -462,6 +514,7 @@ async def _run_cmds(cmds: List[str], workspaces) -> List[Tuple[str, List[str]]]:
     from storage import reload_workspaces
     ctx = _Ctx()
     ctx.restart_workspaces = lambda: reload_workspaces(workspaces)
+    workspaces.alert_poster = ctx.post_alert
     transcript: List[Tuple[str, List[str]]] = []
     previous: List[str] = []
     for line in cmds:
@@ -480,6 +533,23 @@ async def _run_cmds(cmds: List[str], workspaces) -> List[Tuple[str, List[str]]]:
                 out = [f"💥 Uncaught: {type(e).__name__}: {e}"]
             transcript.append((line, out))
             previous = out
+            continue
+        if line.startswith("?save "):
+            # #735: submit the last `!edit` form with this text.
+            form, ctx.editor_offer = getattr(ctx, "editor_offer", None), None
+            ctx.out = []
+            if form is None:
+                ctx.out.append("💥 ?save: no form is open")
+            else:
+                try:
+                    await registry.run(
+                        "edit", form.save_args(_interpret_escapes(
+                            line[len("?save "):])), ctx,
+                        workspaces.get(ctx.guild_key))
+                except Exception as e:  # noqa: BLE001
+                    ctx.out.append(f"💥 Uncaught: {type(e).__name__}: {e}")
+            transcript.append((line, ctx.out))
+            previous = ctx.out
             continue
         if line.startswith("?choose "):
             # #633: answer the last choice menu or press an action button,
@@ -512,13 +582,13 @@ async def _run_cmds(cmds: List[str], workspaces) -> List[Tuple[str, List[str]]]:
             import vtt_commands
             mgr_ = workspaces.get(ctx.guild_key)
             mid = offer[-1]
-            approval = offer[6] if offer[0] == "choice" else None
+            approval = offer[3] if offer[0] == "choice" else None
             ma_token = vtt_commands.MENU_APPROVAL.set(
                 dict(approval, name=run[0], args=list(run[1]))
                 if approval else None)
             ab_token = (vtt_commands.APPROVED_BY.set(approval.get("by"))
                         if approval else None)
-            asker = offer[7] if offer[0] == "choice" else None
+            asker = offer[4] if offer[0] == "choice" else None
             m_ = mgr_.matches.get(mid) if mid else None
             try:
                 if asker is not None and asker != ctx.user_id and not (
@@ -754,6 +824,12 @@ async def main_async(args: argparse.Namespace) -> int:
     )
     if _bindings_check():
         total_fail += 1
+    from tools.make_reference import stale_pages
+    stale = stale_pages()
+    if stale:
+        total_fail += 1
+        print(f"❌ Out of date: {', '.join(stale)} (#700). Run python "
+              f"tools/make_reference.py.")
     return 1 if total_fail else 0
 
 

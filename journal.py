@@ -40,12 +40,14 @@ JOURNAL_VERSION = 1
 # them out. channel_views / channel_maps are each channel's camera and
 # `!map use` choice: display state (a player panning took undo steps).
 UNDO_IGNORED = ("paused", "rules", "rng_seed", "rng_pos", "channel_views",
-                "channel_maps", "unit_focus")
-# The journal records a `!map use` all the same: a later `map=view` or a
-# strict edit's channel map reads it, so a replay needs it.
+                "channel_maps", "channel_follow", "unit_focus")
+# The journal records a `!map use` (and a `!map follow`) all the same: a
+# later `map=view` or a strict edit's channel map reads it, so a replay
+# needs it.
 # `!ent focus` (#400) too: a later command's `me` reads it.
 JOURNAL_IGNORED = tuple(k for k in UNDO_IGNORED
-                        if k not in ("channel_maps", "unit_focus"))
+                        if k not in ("channel_maps", "channel_follow",
+                                     "unit_focus"))
 
 # Left out of the state hash too: say(private=True) lines waiting for a
 # host (#215). Where one goes follows the channel's view, which a CLI
@@ -292,8 +294,11 @@ def bundle(mgr: Any, m: Any) -> Dict[str, Any]:
             "segments": copy.deepcopy(j.segments) if j else []}
 
 
-def _short(tokens: Any) -> str:
-    text = " ".join(map(str, tokens or [])).replace("\n", "\\n")
+def _short(tokens: Any, why: Any = None) -> str:
+    words = list(map(str, tokens or []))
+    if why and words and words[-1] == f"# {why}":
+        words.pop()         # a batch's reason, its last line's: said apart
+    text = " ".join(words).replace("\n", "\\n")
     return text if len(text) <= 100 else text[:97] + "..."
 
 
@@ -304,14 +309,15 @@ def entry_text(e: Dict[str, Any]) -> str:
                                if e.get("approved_by") else "")
           if e.get("by") else "")
     head = f"#{e.get('n')} {e.get('at', '?')}{by}: "
+    why = f" 💭 {e['why']}" if e.get("why") else ""
     if kind == "cmd":
-        return head + "`!" + _short(e.get("cmd")) + "`"
+        return head + "`!" + _short(e.get("cmd"), e.get("why")) + "`" + why
     if kind == "state":
-        cmd = _short(e.get("cmd"))
+        cmd = _short(e.get("cmd"), e.get("why"))
         if cmd.startswith("("):
             # No command: what the load or the storage commit found.
             return head + "stored state " + cmd
-        return head + "stored state after `!" + cmd + "`"
+        return head + "stored state after `!" + cmd + "`" + why
     if kind == "systems":
         return head + "systems " + ", ".join(
             f"`{n}`" for n in (e.get("systems") or {})) + " changed"
@@ -360,6 +366,9 @@ def prefab_reads(j: Journal, reads: Dict[str, Any]) -> Dict[str, Any]:
         held.add(h)
     if data:
         out["data"] = data
+    if reads.get("players"):
+        # The player data it read (#710), as the command found it.
+        out["players"] = copy.deepcopy(reads["players"])
     return out
 
 
@@ -392,4 +401,6 @@ def replay_prefabs(e: Dict[str, Any], seen: Dict[str, Any]
             out["data"][name] = d["data"]
         elif isinstance(d, dict) and d.get("hash") in seen:
             out["data"][name] = seen[d["hash"]]
+    if isinstance(rec.get("players"), dict):
+        out["players"] = rec["players"]
     return out

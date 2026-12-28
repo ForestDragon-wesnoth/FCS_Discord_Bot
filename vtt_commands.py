@@ -2,22 +2,28 @@
 # vtt_commands.py
 from __future__ import annotations
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Protocol, Any, Sequence, Set, Tuple
-from logic import STATUS_AURA_FIELD, AURA_METRICS, AURA_FIELDS, checked_aura_shape, status_aura_spec, line_kind_problem, parse_los_spec, LOS_SIGHT_WORDS, ZONE_SHAPE_KEY, UNIT_HISTORY_KEYS, drop_zone_held, zone_draw_fields, zone_action_fields, checked_zone_shape, turn_zone_shape
+from logic import SHARE_HITS, STATUS_AURA_FIELD, AURA_METRICS, AURA_FIELDS, checked_aura_shape, status_aura_spec, line_kind_problem, parse_los_spec, LOS_SIGHT_WORDS, ZONE_SHAPE_KEY, UNIT_HISTORY_KEYS, drop_zone_held, zone_draw_fields, zone_action_fields, checked_zone_shape, turn_zone_shape
 from logic import (TEAM_WHILE_FIELD, TEAM_SOURCE_WORD, TEAM_PRIORITY_FIELD,
                    TEAM_LABEL_FIELD, TEAM_LABEL_MAX, TEAM_WRITE_FIELD,
                    TEAM_WRITE_MODES, STATUS_DEATH_FIELD, STATUS_DEATH_MODES,
                    HOME_TEAM_KEY, team_text)
-from logic import held_arrivals as logic_held_arrivals, ID_RE
+from logic import held_arrivals as logic_held_arrivals, ID_RE, numbered_name
+from logic import (CUSTOM_RULE_PREFIX, CUSTOM_RULE_TYPES, checked_custom_rule,
+                   custom_rule_schema, custom_rule_value, parse_func_params,
+                   _listed_words, system_data_path_problem, data_leaves,
+                   data_under, data_over, data_tree, data_private,
+                   brief_value)
 from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX, remap_map_coords, _SAVING_TO_LIBRARY, NAME_LENGTH_LIMIT, LABEL_ANSWERS_HIDDEN
 from logic import _rel_get, _rel_set, _rel_del, entry_body, entry_description, make_entry, with_body, entry_bodies, checked_description, description_first_line, DESCRIPTION_MAX
 from logic import Refusal, refuse, is_refusal, Lines, REFUSAL_PREFIXES
-from logic import by_name, name_key, PASSIVE_ERRORS_KEY, modifier_op_problems, typed_data, _FORMULA_RECORD_KEYS
+from logic import by_name, name_key, PASSIVE_ERRORS_KEY, data_record_problems, ACTION_CHANGES_KEY, typed_data, _FORMULA_RECORD_KEYS
 from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, sprite_variants_problem, PASSIVE_DATA_ROOTS
 from logic import MatchManager, Match, Entity, VTTError, DidYouMean, OutOfBounds, Occupied, NotFound, DuplicateId, ReservedId, _coerce_rule_value, _parse_bool
-from match_history import MatchHistory, Snapshot, HistoryError, _now_iso
+from match_history import (DEFINITION_KINDS, DefinitionLog, MatchHistory,
+                           Snapshot, HistoryError, _now_iso)
 from storage import (storage_of, valid_id, fmt_bytes, server_label_file,
                      kept_copy_name)
-from prefab import capture_prefab, check_prefab, check_prefab_name, stamp_prefab, system_allows, Turn, PREFAB_KINDS, map_levels, carried_maps_lines
+from prefab import capture_prefab, check_prefab, check_prefab_name, stamp_prefab, edge_filler, system_allows, Turn, PREFAB_KINDS, map_levels, carried_maps_lines
 
 #used for Gamesystem-related commands
 from logic import (
@@ -28,7 +34,7 @@ from logic import (
 )
 
 # Passive system
-from logic import (TEMPLATE_MAX_LAYERS_KEY, TEMPLATE_LAYERS, template_max_layers, marker_names, marker_text, file_stack, stack_ref, is_file_ref, is_change, _leaf_paths, rename_in_layers, TEMPLATE_GIVE_PATH_KEY, TEMPLATE_ARGS_KEY, TEMPLATE_ON_GIVE_KEY, TEMPLATE_ON_SPAWN_KEY, SPRITE_EFFECTS_KEY, OVERLAY_EFFECTS_KEY, PASSIVES_KEY, held_passive_spec, SPRITE_EFFECT_FIELDS,
+from logic import (TEMPLATE_MAX_LAYERS_KEY, TEMPLATE_LAYERS, template_max_layers, marker_names, marker_text, file_stack, stack_ref, is_file_ref, is_change, _leaf_paths, rename_in_layers, TEMPLATE_GIVE_PATH_KEY, TEMPLATE_ARGS_KEY, TEMPLATE_ON_GIVE_KEY, TEMPLATE_ON_SPAWN_KEY, SPRITE_EFFECTS_KEY, OVERLAY_EFFECTS_KEY, PASSIVES_KEY, held_passive_spec, SPRITE_EFFECT_FIELDS, SPRITE_LINE_STYLES, check_map_effects,
                    check_sprite_effect, check_sprite_effects, sprite_effect_items,
                    sprite_effect_text, EFFECT_PROBLEMS)
 from logic import EVERY_ACTION_WORDS, watched_path_problem, stored_unit_name, SUPPRESSED_COUNTDOWNS, STATUS_SUPPRESSED_KEY, STATUS_DURATION_MODES, STATUS_TICK_WHENS, STATUS_LAYERS_KEY, STATUS_SUM_LAYERS_KEY, STACK_MODES, STACK_OVERRIDE_MODES, stored_status_layers, TRANSFORM_STATUS_FLAGS, STATUS_SOURCE_LOST_MODES, SOURCE_TICK_WHENS, TRANSFORM_MODE_KEY, glyph_problem
@@ -36,19 +42,23 @@ from logic import (check_library_folder, folder_label, folder_ancestors, LIBRARY
                    folder_within)
 from logic import VIEW_PIECE_RE, VIEW_PIECE_ONLY, GROUP_PIECE_RE, join_group_pieces, UNIT_CHOICE_RE, resolve_unit_choice
 from logic import var_schema_path_problem, parse_var_schema, checked_var_schema, var_schema_text, schema_check, SchemaSet, schema_problem_text
-from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, SOFT_BREAK, soft_breaks, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, check_path_hook, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, redact_paths, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, DEFAULT_VAR_RULES, fill_default_vars, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
+from logic import _resolve_clamp_bound, STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, COMMAND_REASON, formula_label, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, SOFT_BREAK, soft_breaks, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, check_path_hook, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, redact_paths, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, DEFAULT_VAR_RULES, fill_default_vars, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
 
 # Clamp system
-from action import INTERACTIVE_ANSWERS as _INTERACTIVE_ANSWERS
+from action import INTERACTIVE_ANSWERS as _INTERACTIVE_ANSWERS, make_source
+from action_changes import apply_leaves
+import editor
+import sprite_files
 import formula_index
+import player_data
 from formula_index import (_function_or_none, _status_level_formulas,
                            _system_formula_slots)
 from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, known_systems, maybe_roll, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
 from logic import reserved_var_path_error, file_refs, _check_template_passives_clamps, reserved_path_meaning
-from logic import WATCHERS_KEY, near_rules, checked_new_var, check_template_looks, checked_glyph_write, checked_lifetime_when, cell_of_word, join_cell_words, is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD, FORMULAS_KEY, TEMPLATE_DEFINITIONS_KEY, TEMPLATE_DEFINITION_MODES
+from logic import WATCHERS_KEY, near_rules, checked_new_var, check_template_looks, checked_glyph_write, checked_lifetime_when, cell_of_word, join_cell_words, is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD, FORMULAS_KEY, TEMPLATE_DEFINITIONS_KEY, TEMPLATE_DEFINITION_MODES
 
 # Formula engine (expression-only $(...) substitution here; full program eval used by !eval)
-from formula import eval_typed, STORED_FORMULAS, note_stored, UNKNOWN_FUNC_RE, function_ref_text, near_functions, is_dice_text, code_range as formula_code_range, resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL, validate_arg_safe
+from formula import eval_typed, unknown_calls, STORED_FORMULAS, note_stored, UNKNOWN_FUNC_RE, function_ref_text, near_functions, is_dice_text, code_range as formula_code_range, resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL, validate_arg_safe
 
 import ast
 import os
@@ -325,6 +335,8 @@ READ_ONLY_SUBCOMMANDS: Dict[str, frozenset] = {
     # unit's vars are host-only (`!ent dump`).
     "template":   frozenset({"list", "show", "trash", "diff", "folders",
                              "usedby"}),
+    # player_data_visibility decides whose data a player may read.
+    "player":     frozenset({"list", "get"}),
     # team_data_visibility decides whose data a player may read.
     "team":       frozenset({"list", "get"}),
     "tile":       frozenset({"list", "info"}),
@@ -341,6 +353,13 @@ READ_ONLY_SUBCOMMANDS: Dict[str, frozenset] = {
 # shows the extra-turn queue through the view, as bare `!turn` does
 # (L52), while `!turn grant <id>` queues a turn.
 _READ_ONLY_FORMS = frozenset({("turn", "grant", "list")})
+# Two words that only read whatever follows them.
+_READ_ONLY_HEADS = frozenset({("system", "rule", "list"),
+                              ("system", "rule", "show"),
+                              ("system", "data", "list"),
+                              ("system", "data", "get"),
+                              ("ent", "group", "get"),
+                              ("ent", "share", "list")})
 # Subcommands whose form with one name after them only reads (`!zone owner
 # <name>`, V30); a longer form writes and stays gated.
 _READ_ONLY_NAME_FORMS = frozenset({("zone", "owner"),
@@ -378,7 +397,7 @@ ELEVATED_ARGS: Dict[str, frozenset] = {
                       "legend", "autoupdate", "background", "border", "mode",
                       "coords", "new", "remove", "rename", "copy", "use",
                       "var", "unseen", "attach", "detach", "void", "shape",
-                      "raycast", "random", "ground"}),
+                      "raycast", "random", "ground", "effect", "shift"}),
     "list": frozenset({"full", "autoupdate"}),
     # `!log` reads for anyone, but `clear` wipes the match's event log.
     "log": frozenset({"clear", "add"}),
@@ -389,6 +408,7 @@ ELEVATED_ARGS: Dict[str, frozenset] = {
 # setting-changing forms of the same subcommand are host-gated.
 _ELEVATED_READ_FORMS = frozenset({("map", "layer", "list"),
                                   ("map", "teamcolor", "list"),
+                                  ("map", "effect", "list"),
                                   ("map", "void", "list")})
 # Elevated subcommands whose BARE form only reports (`!map use` names the
 # channel's map). Map vars are the GM's data, so `!map var` stays host-gated
@@ -471,6 +491,7 @@ def _command_author() -> str:
 def _note_other_match(mgr: "MatchManager", mid: Optional[str]) -> None:
     """A line is about to run on match `mid`: keep its pre-state when it is
     not the command's own match and has none yet."""
+    _watch_definitions(mgr, mid)
     pre = _OTHER_MATCH_PRE.get()
     if pre is None or mid is None or mid in pre or mid not in mgr.matches:
         return
@@ -541,6 +562,11 @@ def _capability_needed(name: str, args: List[str]) -> Optional[str]:
     cap = _systems_capability(name, sub, args)
     if cap:
         return "systems"
+    if name == "edit":
+        # `!edit system=<name> ... text=`: opening it only reads.
+        _place, opts, text = editor.parse(args)
+        return ("systems" if "system" in opts and text is not None
+                else None)
     if name == "history":
         return "files" if sub in ("export", "import") else None
     if name == "match":
@@ -572,6 +598,11 @@ _LIBRARY_EDITS = {
 def _library_edit_ok(ctx: ReplyContext, name: str, args: List[str]) -> bool:
     """Whether the invocation is one the caller's capability lets past the
     match's gate (see _LIBRARY_EDITS)."""
+    if name == "edit":
+        # A system's or a template's text (#735), not the match's.
+        _place, opts, _text = editor.parse(args)
+        return ("system" in opts and _caller_may(ctx, "systems")
+                or "template" in opts and ctx_can(ctx, "templates"))
     entry = _LIBRARY_EDITS.get(name)
     if entry is None or not args or str(args[0]).lower() not in entry[1]:
         return False
@@ -587,7 +618,7 @@ def _systems_capability(name: str, sub: str, args: List[str]) -> bool:
             return len(args) >= 2 and args[1].lower() != "list"
         return bool(args) and sub != "list"
     if name == "system":
-        if not args or sub in ("list", "info", "rules", "diff"):
+        if not args or sub in ("list", "info", "rules", "diff", "tryout"):
             return False
         if sub == "access":                 # !system access <sys> <action>
             return len(args) < 3 or args[2].lower() != "list"
@@ -598,10 +629,12 @@ def _systems_capability(name: str, sub: str, args: List[str]) -> bool:
             return len(args) < 3 or args[2].lower() != "list"
         if sub in ("alias", "tile", "func", "status", "table", "macro",
                    "zone", "tags", "labels", "defpassive", "defvar",
-                   "clamp", "modgroup", "linekind", "schema"):
+                   "clamp", "modgroup", "linekind", "schema", "rule",
+                   "data"):
             # !system alias <action> <sys> ...
-            return len(args) < 2 or args[1].lower() not in ("list", "info",
-                                                            "show")
+            return len(args) < 2 or args[1].lower() not in (
+                "list", "info", "show", "history") + (
+                    ("get",) if sub == "data" else ())
         return True
     if name == "log":
         # `!log format <type> ...` sets/resets a template ON THE GAME SYSTEM
@@ -810,7 +843,11 @@ class CommandRegistry:
                 "put a formula or a longer text in a code block "
                 "(three backticks around it): it is one argument, its quotes and line breaks "
                 "as typed. A list or an object is JSON "
-                "(`{\"capacity\": 2}`). A cell is `3 4`, `(3,4)` or `3,4`."]
+                "(`{\"capacity\": 2}`). A cell is `3 4`, `(3,4)` or `3,4`. "
+                "Any command that changes the match takes a reason after ` # ` "
+                "(`!ent hp bob -5 # fell in a pit`); the history, the undo "
+                "preview, `!match journal` and `!log` show it, and `!roll` "
+                "says it with the result."]
             return ("Help", "\n".join(lines))
         root = path[0]
         if root not in self._handlers:
@@ -875,6 +912,21 @@ class CommandRegistry:
             msg += f" — did you mean: {', '.join(f'`{h}`' for h in hits)}?"
         return msg
 
+    def _alias_text(self, name: str, mgr: MatchManager,
+                    ctx: ReplyContext) -> str:
+        """The expansion of the channel match's alias `name`, "" when it is
+        none."""
+        mid = mgr.active_by_channel.get(ctx.channel_key)
+        if mid is None or mid not in mgr.matches:
+            return ""
+        # A command's own name is never an alias (one saved before that was
+        # refused could lock `!alias`, `!match` and `!undo` away).
+        if name.lower() in self._handlers:
+            return ""
+        aliases = mgr.matches[mid].aliases
+        return entry_body(aliases.get(name)
+                          or aliases.get(name.lower())) or ""
+
     def _resolve_alias(self, name: str, args: List[str],
                        mgr: MatchManager, ctx: ReplyContext) -> Tuple[str, List[str]]:
         """One-shot alias expansion. Returns (name, args) — unchanged if
@@ -884,28 +936,37 @@ class CommandRegistry:
         deliberately do NOT re-resolve recursively (that would let
         aliases loop) — the alias's first token must already be a real
         registered command, which is enforced at alias-def time."""
-        mid = mgr.active_by_channel.get(ctx.channel_key)
-        if mid is None or mid not in mgr.matches:
-            return name, args
-        # A command's own name is never an alias (one saved before that was
-        # refused could lock `!alias`, `!match` and `!undo` away).
-        if name.lower() in self._handlers:
-            return name, args
-        aliases = mgr.matches[mid].aliases
-        expansion = entry_body(aliases.get(name)
-                               or aliases.get(name.lower()))
+        expansion = self._alias_text(name, mgr, ctx)
         if not expansion:
-            return name, args
+            return _edit_form_of(name, args, mgr, ctx)
         try:
             tokens = split_command_line(expansion)
         except ValueError:
             tokens = expansion.split()
+        # (A reason in the expansion is _take_reason's.)
+        tokens = [t for t in tokens if not isinstance(t, Reason)]
         if not tokens:
             return name, args
-        return tokens[0], tokens[1:] + list(args)
+        return _edit_form_of(tokens[0], tokens[1:] + list(args), mgr, ctx)
 
     async def dispatch_no_snapshot(self, name: str, args: List[str],
                                     ctx: ReplyContext, mgr: MatchManager):
+        """_dispatch_line, with the reason typed after ` # ` on this line
+        (#722) as the one it runs under."""
+        args, why, bad = _take_reason(self, name, args, ctx, mgr)
+        if bad:
+            await refuse(ctx, bad)
+            return
+        if why is None:
+            return await self._dispatch_line(name, args, ctx, mgr)
+        token = COMMAND_REASON.set(why)
+        try:
+            return await self._dispatch_line(name, args, ctx, mgr)
+        finally:
+            COMMAND_REASON.reset(token)
+
+    async def _dispatch_line(self, name: str, args: List[str],
+                             ctx: ReplyContext, mgr: MatchManager):
         """Alias-resolve, look up, and call a handler WITHOUT recording
         an autosave. Used by !batch and !run to fold many subcommands
         into one outer snapshot (the wrapping command's own snapshot).
@@ -945,6 +1006,11 @@ class CommandRegistry:
             jstate[0] = True
         if _DRY_ACTIVE.get():
             refusal = _dry_refusal(name, args)
+            if refusal:
+                await ctx.send(refusal)
+                return
+        if _READING_PAST.get():
+            refusal = _past_refusal(name, args)
             if refusal:
                 await ctx.send(refusal)
                 return
@@ -1028,7 +1094,8 @@ class CommandRegistry:
             # (#4): a condition calling a writing `!func` used to change
             # the match from a player's `!action list`.
             read_token = READ_ONLY_EVAL.set(
-                name.lower() if _guarded_read(name, args) else "")
+                ("at" if _READING_PAST.get() else name.lower())
+                if _guarded_read(name, args) else "")
             try:
                 result = await (_run_pairs(h, pairs, ctx, mgr) if pairs
                                 else h(ctx, args, mgr))
@@ -1070,12 +1137,19 @@ class CommandRegistry:
         # Elevated words are looked for among the positional words: a
         # `map=` option before them (`!map map=x full`) must not hide one.
         words = [a for a in args if not _OPTION_WORD.match(a)]
-        if base == "host" and args and (name, args[0].lower()) in _HOST_ONLY_SUBS:
+        if name == "edit" and _host_read_form(name, args):
+            # Opening an editor shows formula text and unit ids; a player's
+            # save is a request like any change.
+            base = "host_only"
+        elif base == "host" and args and (name, args[0].lower()) in _HOST_ONLY_SUBS:
             base = "host_only"
         elif base == "host" and args and args[0].lower() in READ_ONLY_SUBCOMMANDS.get(name, ()):
             base = "all"
         elif base == "host" and len(words) == 2 and (
                 name, words[0].lower(), words[1].lower()) in _READ_ONLY_FORMS:
+            base = "all"
+        elif base == "host" and len(words) > 1 and (
+                name, words[0].lower(), words[1].lower()) in _READ_ONLY_HEADS:
             base = "all"
         elif base == "host" and len(words) == 2 and (
                 name, words[0].lower()) in _READ_ONLY_NAME_FORMS:
@@ -1092,6 +1166,12 @@ class CommandRegistry:
                        in _ELEVATED_BARE_READS)):
             # Full-reveal flag on a normally-open read -> host-gated.
             base = "host"
+        if base == "host" and name == "player" and len(words) > 2 \
+                and words[0].lower() in ("set", "add", "unset") \
+                and player_data.means_user(words[1], user) \
+                and player_data.is_own_path(m, words[2]):
+            # A player's own notes (player_own_paths, #710).
+            base = "all"
         if base == "host" and name == "foreach" and self._foreach_read_only(
                 args, m, user, roles):
             # A sweep whose every inner command is itself read-only carries no
@@ -1186,7 +1266,8 @@ class CommandRegistry:
 
     def _gate_decision(self, name: str, args: List[str],
                        ctx: ReplyContext, mgr: MatchManager) -> str:
-        """Return one of: 'allow', 'queue', 'reject_owner', 'reject_host'.
+        """Return one of: 'allow', 'queue', 'reject_owner', 'reject_host',
+        'reject_gm' (a player typing in the hosts' own channel, #708).
         The gate only engages when there's an active match AND the surface
         carries a user identity."""
         mid = mgr.active_by_channel.get(ctx.channel_key)
@@ -1205,7 +1286,8 @@ class CommandRegistry:
             return "allow"
         ma = MENU_APPROVAL.get()
         if ma is not None and name == ma.get("name") \
-                and list(args) == list(ma.get("args") or ()):
+                and list(args) == [a for a in ma.get("args") or ()
+                                   if not isinstance(a, Reason)]:
             # L130: the pick of a menu an approved action offered; the host
             # approved the action, so its answer isn't asked again.
             return "allow"
@@ -1219,6 +1301,9 @@ class CommandRegistry:
             # Identity-less surface (shouldn't happen for our contexts) —
             # don't gate, preserving pre-host-system behavior.
             return "allow"
+        if ctx.channel_key in m.gm_channels() and not ctx_is_admin(ctx) \
+                and not caller_hosts(ctx, m) and name != "as":
+            return "reject_gm"
         access = self._effective_access(name, args, m, user,
                                         ctx_role_ids(ctx))
         if access == "all":
@@ -1250,12 +1335,12 @@ class CommandRegistry:
                  "args": list(args), "admin": ctx_is_admin(ctx),
                  "bot_owner": ctx_is_bot_owner(ctx),
                  "caps": sorted(caller_capabilities(ctx)),
-                 "roles": list(ctx_role_ids(ctx))}
+                 "roles": list(ctx_role_ids(ctx)), **_kept_reasons(args)}
         m.held_commands.append(entry)
         offer = getattr(ctx, "offer_resume", None)
         if callable(offer):
             return await offer(m, entry)
-        cmd = "!" + name + (" " + " ".join(args) if args else "")
+        cmd = _request_cmd(entry)
         n = len(m.held_commands)
         await ctx.send(
             f"⏸ **{m.name}** is paused — `{cmd}` is held"
@@ -1289,21 +1374,38 @@ class CommandRegistry:
             user=ctx_user(ctx), user_name=ctx_user_name(ctx),
             name=name, args=list(args), channel_key=ctx.channel_key,
         )
+        req.update(_kept_reasons(args))
         if undone is not None:
             # What it counts back from (run_approved_request).
             req["counts_from"] = _undo_stamp(m, undone[0])
         req["note"] = takes
         sender = getattr(ctx, "send_approval", None)
+        cmd = _request_cmd(req)
+        limit = m.request_expiry()
+        within = f" within {_span_text(limit)}" if limit is not None else ""
+        asks = (f"🕓 `{cmd}`{takes} needs host approval (request "
+                f"`{req['id']}`, by {req['user_name']}). A host can "
+                f"`!approve {req['id']}` or `!deny {req['id']}`{within}.")
+        poster = getattr(ctx, "post_to_channel", None)
+        gms = m.gm_channels()
+        if gms and (callable(sender) or callable(poster)):
+            # #708: the hosts answer it in their own channel; the player's
+            # reads that it was sent.
+            sent = False
+            for ck in gms:
+                if callable(sender):
+                    sent = bool(await sender(req, channel_key=ck)) or sent
+                else:
+                    await poster(ck, asks)
+                    sent = True
+            if sent:
+                return await ctx.send(
+                    f"🕓 `{cmd}`{takes} was sent to the hosts (request "
+                    f"`{req['id']}`, by {req['user_name']}); they can answer "
+                    f"it{within}. `!cancel {req['id']}` takes it back.")
         if callable(sender):
             return await sender(req)
-        cmd = "!" + name + (" " + " ".join(args) if args else "")
-        limit = m.request_expiry()
-        await ctx.send(
-            f"🕓 `{cmd}`{takes} needs host approval (request `{req['id']}`, by "
-            f"{req['user_name']}). A host can `!approve {req['id']}` or "
-            f"`!deny {req['id']}`"
-            + (f" within {_span_text(limit)}." if limit is not None else ".")
-        )
+        await ctx.send(asks)
 
     async def run(self, name: str, args: List[str], ctx: ReplyContext, mgr: MatchManager):
         # One command at a time per manager. On Discord every message is its
@@ -1321,21 +1423,41 @@ class CommandRegistry:
         # what recovers it.
         if getattr(mgr, "recovery", None) and not _runs_while_locked(name,
                                                                       args):
-            return await ctx.send(_locked_text(mgr))
+            await ctx.send(_locked_text(mgr))
+            return await post_crash_alerts(mgr)
         if _HOLDS_COMMAND_LOCK.get():
             return await self._run_top(name, args, ctx, mgr)
-        async with _command_lock(mgr):
-            token = _HOLDS_COMMAND_LOCK.set(True)
-            try:
-                return await self._run_top(name, args, ctx, mgr)
-            finally:
+        try:
+            async with _command_lock(mgr):
+                token = _HOLDS_COMMAND_LOCK.set(True)
                 try:
-                    await persist_workspace(mgr, ctx)
+                    return await self._run_top(name, args, ctx, mgr)
                 finally:
-                    _HOLDS_COMMAND_LOCK.reset(token)
+                    try:
+                        await persist_workspace(mgr, ctx)
+                    finally:
+                        _HOLDS_COMMAND_LOCK.reset(token)
+        finally:
+            await post_crash_alerts(mgr)
 
     async def _run_top(self, name: str, args: List[str], ctx: ReplyContext,
                        mgr: MatchManager):
+        """_run_typed, under the reason typed after ` # ` (#722). A run
+        inside another (an approval, `!again`) without one of its own keeps
+        the outer command's."""
+        args, why, bad = _take_reason(self, name, args, ctx, mgr)
+        if bad:
+            return await refuse(ctx, bad)
+        if why is None:
+            return await self._run_typed(name, args, ctx, mgr)
+        token = COMMAND_REASON.set(why)
+        try:
+            return await self._run_typed(name, args, ctx, mgr)
+        finally:
+            COMMAND_REASON.reset(token)
+
+    async def _run_typed(self, name: str, args: List[str], ctx: ReplyContext,
+                         mgr: MatchManager):
         # `!again` remembers the command each user typed last in a channel.
         # Only the OUTERMOST run records: an approval re-dispatch or a held
         # command running inside `!approve` / `!match resume` is not what the
@@ -1402,6 +1524,8 @@ class CommandRegistry:
         outer = (_RUN_DEPTH.get() == 1 and name.lower() != "as"
                  and not _AGAIN_ACTIVE.get())
         audit_token = _AUDIT_NOTES.set([]) if outer else None
+        if outer:
+            player_data.seen(mgr, ctx_user(ctx), ctx_user_name(ctx))
         # The tags this command stores, while a system of the server warns
         # about tags its vocabulary lacks (tag_vocabulary_mode).
         tags_token = (STORED_TAGS.set({}) if outer and _vocabulary_warns(mgr)
@@ -1413,6 +1537,9 @@ class CommandRegistry:
         srv_token = _SERVER_PRE_TEXT.set(pre_text) if outer else None
         pre_matches = ({mid: m.system_name for mid, m in mgr.matches.items()}
                        if outer else {})
+        if outer:
+            _watch_definitions(mgr, mgr.active_by_channel.get(
+                ctx.channel_key))
         if outer and not _DRY_ACTIVE.get():
             _journal_before(mgr)
             mgr._journal_label = [name] + list(args)
@@ -1433,6 +1560,7 @@ class CommandRegistry:
                           and _changes_match(name, args))
             finally:
                 if outer:
+                    _keep_definitions(mgr)
                     _record_server_changes(mgr, ctx, name, args, pre_text,
                                            pre_matches, _AUDIT_NOTES.get())
                     # After the journal's entries (a `systems` entry's hash
@@ -1446,6 +1574,7 @@ class CommandRegistry:
             await _flush_formula_log(ctx)
             if outer:
                 await _post_window_elsewhere(ctx, mgr)
+                await _post_to_gm(ctx, mgr)
             if tags_token is not None:
                 warn = _vocabulary_warning(mgr, ctx, STORED_TAGS.get() or {})
                 if warn:
@@ -1487,8 +1616,12 @@ class CommandRegistry:
         # say(private=True) lines (#215) show in this reply only when its
         # caller is a host reading a channel without a team view.
         mid = mgr.active_by_channel.get(ctx.channel_key)
+        # A match with a GM channel (#708) sends them there, so another
+        # channel's reply holds none.
+        gms = mgr.matches[mid].gm_channels() if mid in mgr.matches else []
         host_view = (mid in mgr.matches
-                     and _var_reader(ctx, mgr, mid) is None)
+                     and _var_reader(ctx, mgr, mid) is None
+                     and (not gms or ctx.channel_key in gms))
         token = SAY_HOST_VIEW.set(bool(host_view))
         # Whose `me` (#400): the requester of an approved command, else the
         # caller (a held command's and a replayed entry's ctx is theirs).
@@ -1554,6 +1687,7 @@ class CommandRegistry:
                 # #562: the typed words in the order a form takes them,
                 # offered as a pick that runs it.
                 await refuse(ctx, stray.split(" Did you mean ")[0])
+                reorder = _reasoned(reorder)
                 shown = f"!{name} {' '.join(reorder)}"
                 await asker(f"💡 Did you mean `{shown}`?", name,
                             [(shown, reorder)])
@@ -1585,6 +1719,10 @@ class CommandRegistry:
             return
         if gate == "reject_host":
             await refuse(ctx, "❌ Only a host can do that.")
+            return
+        if gate == "reject_gm":
+            await refuse(ctx, "❌ This is the match's GM channel: only its "
+                              "hosts' commands run here.")
             return
         # A paused table: non-hosts' state-changing commands are refused
         # (not queued — the table is on a break), and with
@@ -1875,7 +2013,9 @@ class CommandRegistry:
         # read), part of that command's undo step.
         hm = (mgr.matches.get(pre_active_mid)
               if pre_active_mid and name.lower() != "as" else None)
-        if hm is not None and (hm.held_reminders or hm.held_says) \
+        if hm is not None and hm.gm_channels():
+            _to_gm(mgr, ctx, hm, name, args)
+        elif hm is not None and (hm.held_reminders or hm.held_says) \
                 and _acts_as_host(ctx, hm) and _view_pov(ctx, hm, []) is None:
             held, hm.held_reminders = hm.held_reminders, []
             says, hm.held_says = hm.held_says, []
@@ -1894,6 +2034,8 @@ class CommandRegistry:
         # snapshot represents "the state to roll back to if you undo
         # this command".
         post_state = None
+        # The undo step's sequence, here and on the other matches reached.
+        m_seq, other_seqs = 0, {}
         hide_tok = FORMULA_TEXT_HIDDEN.set(text_hidden)
         try:
             post_state = await _settle_after(
@@ -1922,6 +2064,10 @@ class CommandRegistry:
                 hidden_label = (_command_label(name, [
                     "answer=???" if str(a).lower().startswith("answer=")
                     else a for a in args]) if private_answers else "")
+                if ("event", pre_active_mid) in sent:
+                    label += _EVENT_OUT_MARK
+                    if hidden_label:
+                        hidden_label += _EVENT_OUT_MARK
                 if pre_active_mid in sent:
                     # A formula sent units to another match: undoing this
                     # step changes this match only (_is_transfer_label).
@@ -1930,6 +2076,7 @@ class CommandRegistry:
                         hidden_label += _TRANSFER_OUT_MARK
                 snap_ = m_post.history.settle_command(
                     m_post, label, pre_state, by=_command_author())
+                m_seq = snap_.sequence
                 if hidden_label and hidden_label != label:
                     snap_.hidden_label = hidden_label
             else:
@@ -2023,9 +2170,11 @@ class CommandRegistry:
                     continue
                 changed = _changed_for_undo(
                     opre, om.to_dict(include_history=False), om)
-                om.history.settle_command(
+                step = om.history.settle_command(
                     om, _command_label(name, args), opre,
                     by=_command_author(), changed=changed)
+                if step is not None:
+                    other_seqs[omid] = step.sequence
                 if changed:
                     if om.has_watchers():
                         hide_tok = FORMULA_TEXT_HIDDEN.set(text_hidden)
@@ -2036,15 +2185,52 @@ class CommandRegistry:
                             await _flush_formula_log(ctx)
                         finally:
                             FORMULA_TEXT_HIDDEN.reset(hide_tok)
+        # What it wrote to player data (#710), held on the matches so far.
+        player_writes = False
+        if not _DRY_ACTIVE.get():
+            at = {pre_active_mid: m_seq} if m_seq else {}
+            for omid, sq in other_seqs.items():
+                at[omid] = sq
+            player_writes = _settle_players(mgr, at)
+            if player_writes is not None:
+                post_state = None
+        # What the settling and the watchers held for the GM channel.
+        for gm_match in mgr.matches.values():
+            if (gm_match.held_says or gm_match.held_reminders) \
+                    and gm_match.gm_channels():
+                _to_gm(mgr, ctx, gm_match, name, args)
+                post_state = None
         if jpre is not None:
             _journal_command(mgr, ctx, jm, pre_active_mid, name, typed,
                              typed_args, jpre, jrng, jmine,
                              str(args[0]).lower() if args else "",
                              post_state, as_state=jstate[0],
-                             prefab_reads=preads)
+                             prefab_reads=preads,
+                             always=jm.id in (player_writes or ()))
         if jparent is not None:
             jparent.update(jmine)
         return result
+
+def _settle_players(mgr: MatchManager, seqs: Dict[str, int]
+                    ) -> Optional[Set[str]]:
+    """Apply the player-data writes waiting on the server's matches
+    (player_data.settle; a replay's change nothing, and its report says so).
+    The matches whose journal keeps the command for them, or None when
+    nothing waited."""
+    replay = ("rerun" if _RERUNNING.get() else
+              "replay" if _REPLAYING.get() is not None else "")
+    kept, notes, n = player_data.settle(mgr, seqs, replay)
+    skips = _REPLAY_SKIPS.get()
+    if replay and n and skips is not None \
+            and _PLAYER_WRITES_SKIPPED not in skips:
+        skips.append(_PLAYER_WRITES_SKIPPED)
+    for text in notes:
+        audit_note(text)
+    return kept if n else None
+
+
+_PLAYER_WRITES_SKIPPED = "writes to player data"
+
 
 def _release_holds(m: Optional[Match]) -> bool:
     """End the deaths `deal_damage(hold=True)` held outside an action
@@ -2054,8 +2240,7 @@ def _release_holds(m: Optional[Match]) -> bool:
                          or m._hook_written) \
             or getattr(m, "_action_depth", 0) or m._death_hold_all:
         return False
-    # (_hook_written: a write that was refused after its hooks ran.)
-    m.surface_log(m.settle_hook_deaths() + m.release_death_holds())
+    m.surface_log(m.settle_held())
     return True
 
 
@@ -2207,8 +2392,10 @@ def _journal_command(mgr: MatchManager, ctx: ReplyContext, jm: Match,
                      done: set, sub: str,
                      post: Optional[Dict[str, Any]] = None,
                      as_state: bool = False,
-                     prefab_reads: Optional[Dict[str, Any]] = None) -> None:
-    """Journal a command that changed the channel's match `jm`: as the
+                     prefab_reads: Optional[Dict[str, Any]] = None,
+                     always: bool = False) -> None:
+    """Journal a command that changed the channel's match `jm` (`always`:
+    or what lives outside it, player data): as the
     command (replayable from the match, with the prefabs it read) or, for
     an undo / history restore / `!run` file, as the state it left."""
     post_m = mgr.matches.get(mid)
@@ -2221,7 +2408,7 @@ def _journal_command(mgr: MatchManager, ctx: ReplyContext, jm: Match,
         return          # a nested run journaled it / a replay copies its own
     if post is None or post_m is not jm:
         post = post_m.to_dict(include_history=False)
-    if (name, sub) not in _JOURNAL_ALWAYS \
+    if not always and (name, sub) not in _JOURNAL_ALWAYS \
             and not _differs_in_undo_state(jpre, post, JOURNAL_IGNORED):
         return
     # A typed command started every journal before it ran
@@ -2238,6 +2425,7 @@ def _journal_command(mgr: MatchManager, ctx: ReplyContext, jm: Match,
              # The author's server authority: a replay runs the command with
              # no more than this (lines it refused live stay refused).
              "auth": _auth_record(ctx)}
+    entry.update(_kept_reasons(entry["cmd"]))
     if APPROVED_BY.get():
         # A player's request a host approved: credited to the player, run
         # with the approver's authority (L58).
@@ -2250,7 +2438,8 @@ def _journal_command(mgr: MatchManager, ctx: ReplyContext, jm: Match,
         # The author's roles: per-role access overrides judge them again.
         entry["roles"] = list(ctx_role_ids(ctx))
     answers = _INTERACTIVE_ANSWERS.get()
-    if answers and name == "action":
+    if answers and (name == "action" or (name == "template"
+                                         and sub in ("spawn", "give"))):
         # Answers typed at a prompt replay as `answer=` tokens.
         entry["cmd"] += [answer_token(a) for a in answers]
     meant = getattr(mgr, "_journal_cmd_as", None)
@@ -2344,14 +2533,14 @@ def _keyword_lines(mgr: MatchManager, scope: Tuple[Any, ...],
 
 def _modifier_lines(m: Optional[Match], path: str, value: Any) -> str:
     """The ⚠️ lines (each after a line break) for modifier records with an
-    unknown op in what a GM stored at `path` outside a unit's vars (a
-    status, team, map or match data, a template); a unit's are named by
-    data_write_warnings."""
+    unknown op and action changes (#702) the engine can't read in what a GM
+    stored at `path` outside a unit's vars (a status, team, map or match
+    data, a template); a unit's are named by data_write_warnings."""
     rules = getattr(m, "rules", None) or {}
     if not rules.get("data_warnings", True):
         return ""
     return "".join(f"\n⚠️ `{where}`: {why}."
-                   for where, why in modifier_op_problems(path, value)[:3])
+                   for where, why in data_record_problems(path, value)[:3])
 
 
 def _unit_keyword_lines(mgr: MatchManager, m: Match, eid: str, path: str,
@@ -2571,6 +2760,11 @@ async def persist_workspace(mgr: MatchManager, ctx: Optional[ReplyContext]) -> N
     once per top-level command, and show what the commit reports: autosaves
     cut to fit the storage limit, or the command undone because it didn't
     fit. A no-op when nothing persists."""
+    for m in mgr.matches.values():
+        if m.channel_follow:
+            m.step_cameras()
+    # A click that ran outside a command may have left some waiting.
+    _settle_players(mgr, {})
     st = storage_of(mgr)
     handled = getattr(mgr, "_journal_handled", None)
     mgr._journal_handled = None
@@ -2650,8 +2844,9 @@ def _snapshot_by_args(name: str, args: List[str]) -> bool:
 
 # Commands that only read the match (no undo snapshot either): the journal
 # doesn't serialize it around them.
-_JOURNAL_READS = frozenset({"assert", "dist", "dry", "find", "pending",
-                            "roll", "simulate", "whoami"})
+_JOURNAL_READS = frozenset({"assert", "at", "dist", "dry", "find",
+                            "pending", "roll", "simulate", "sprite",
+                            "whoami"})
 
 
 def _turn_next_text(ctx: ReplyContext, m: Match) -> str:
@@ -2711,6 +2906,8 @@ async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager,
     turn order (and once more) per command, then a ⚠️ drops the rest.
     side_auto_end is read only after a command that may change the match
     (`changed`), and passes at most one round of sides per command."""
+    if _READING_PAST.get():
+        return              # `!at`: that moment's match passes no turn
     mid = mgr.active_by_channel.get(ctx.channel_key)
     m = mgr.matches.get(mid) if mid is not None else None
     auto = changed and _side_auto_end_due(m)
@@ -2845,7 +3042,8 @@ async def _close_unanswered_window(ctx: ReplyContext, mgr: MatchManager,
     pending action resolves in this command (reactions.close_unanswered,
     user call). Never from a read, and never from a line an action body
     dispatches (the halves and the body resolving a window run in one)."""
-    if _settles_nothing(name, args) or name.lower() == "as":
+    if _settles_nothing(name, args) or name.lower() == "as" \
+            or _READING_PAST.get():
         return
     mid = mgr.active_by_channel.get(ctx.channel_key)
     m = mgr.matches.get(mid) if mid is not None else None
@@ -2889,8 +3087,11 @@ def _guarded_read(name: str, args: List[str]) -> bool:
     writes refused (READ_ONLY_EVAL): the reads _settles_nothing names
     (`!dry` and `!simulate` aside: they run commands and restore), and the
     player reads `!map`, `!list`, `!state`, `!find`, ... unless an elevated
-    word (`!map resize`, `!log add`) makes the command a change."""
+    word (`!map resize`, `!log add`) makes the command a change. Reading
+    the past (`!at`), `!eval` too: its writes would go nowhere."""
     root = name.lower()
+    if root == "eval" and _READING_PAST.get():
+        return True
     if root in ("dry", "simulate") or (
             args and (root, str(args[0]).lower()) in _UNGUARDED_READS):
         return False
@@ -3162,7 +3363,7 @@ async def _refuse_with_suggestions(ctx: ReplyContext, mgr: MatchManager,
                            else _swapped_word(str(a), token, n))
                 new_args.append(a if swapped is None else swapped)
                 done = done or swapped is not None
-            choices.append((n, new_args))
+            choices.append((n, _reasoned(new_args)))
         await asker(f"💡 Did you mean {quoted}?", name, choices)
         return
     await refuse(ctx, f"❌ {e} Did you mean {quoted}?")
@@ -3261,6 +3462,8 @@ _SECRET_LABEL_RE = re.compile(
 
 
 def _command_label(name: str, args: List[str]) -> str:
+    if args and isinstance(args[-1], Reason):
+        args = args[:-1]        # a batch's own reason, kept beside the label
     label = f"!{name} {' '.join(args)}".strip()
     label = _SECRET_LABEL_RE.sub(
         lambda mo: (mo.group(1) or mo.group(2)) + " …", label)
@@ -3290,7 +3493,8 @@ def _record_server_changes(mgr: MatchManager, ctx: ReplyContext, name: str,
                          json.loads(post_text), pre_matches, name, args)
     if not changed and not notes:
         return
-    label = _command_label(name, args)
+    label = _command_label(name, args) + (
+        f" # {COMMAND_REASON.get()}" if COMMAND_REASON.get() else "")
     who = COMMAND_USER.get() or ""
     uid = ctx_user(ctx)
     by = who if not uid or str(uid) == who else f"{who} ({uid})"
@@ -3299,10 +3503,14 @@ def _record_server_changes(mgr: MatchManager, ctx: ReplyContext, name: str,
     # restored systems.json copy is an ordinary step `!system undo` takes back.
     replacing = name.lower() in _SERVER_REPLACING_ROOTS and not (
         name.lower() == "server" and args and str(args[0]).lower() == "backups")
+    if changed and not replacing and not recovering:
+        _keep_system_definitions(mgr, json.loads(pre_text),
+                                 json.loads(post_text), renames)
     if changed:
         lines = _server_state_diff(json.loads(pre_text),
                                    json.loads(post_text))[:6] + lines
         if replacing:
+            mgr.definition_log = DefinitionLog()
             if mgr.system_history:
                 mgr.system_history = []
                 lines.append("system undo history cleared")
@@ -3354,6 +3562,8 @@ def _journal_systems(mgr: MatchManager, ctx: ReplyContext,
                        "here": mgr.active_by_channel.get(ctx.channel_key)
                        == mid,
                        "cmd": [name] + list(args), **rolled,
+                       **({"why": COMMAND_REASON.get()}
+                          if COMMAND_REASON.get() else {}),
                        "system_name": m.system_name,
                        "systems": now,
                        # The match after the edit (a var-name rule moved
@@ -3426,6 +3636,9 @@ def _server_state_diff(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
                           ("watchers", "watchers"),
                           ("var_labels", "var labels"),
                           ("var_schemas", "var schemas"),
+                          ("custom_rules", "custom rules"),
+                          ("system_data", "rulebook data"),
+                          ("private_data", "private rulebook paths"),
                           ("damage_steps", "damage steps"),
                           ("healing_steps", "healing steps"),
                           ("selectors", "selectors")):
@@ -4385,6 +4598,7 @@ _CREATORS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
     "map": ("new", ("set",)), "match": ("new", ("set",)),
     "system": ("new", ("set",)), "zone": ("new", ("add", "set", "def",
                                                   "define")),
+    "player": ("new", ("add", "set")),
     "prefab": ("save", ("set",)), "template": ("save", ("set",)),
     "history": ("save", ("set",)), "store": ("save", ("set",)),
 }
@@ -4412,13 +4626,15 @@ _NESTED_ALIASES: List[Tuple[str, Tuple[str, ...], int, Dict[str, str]]] = [
      for _lib in ("alias", "tile", "func", "zone", "status", "watch",
                   "table", "macro", "damage", "healing", "defpassive",
                   "defvar", "clamp", "labels", "tags", "modgroup",
-                  "linekind", "schema")] + [
+                  "linekind", "schema", "rule")] + [
+    ("system", ("data",), 1, _UNSET_ALIAS_MAP)] + [
     ("system", (_lib,), 1, _creating(_canon, *_skip))
     for _canon, _skip, _libs in (
         # (`!tile def set wall glyph #` sets a field: `data`.)
-        ("new", ("set",), ("tile", "zone")),
+        ("new", ("set",), ("tile", "zone", "rule")),
         ("def", (), ("alias", "func", "status", "table", "selector")),
-        ("set", (), ("macro", "labels", "modgroup", "linekind", "schema")),
+        ("set", (), ("macro", "labels", "modgroup", "linekind", "schema",
+                     "data")),
         ("add", (), ("watch", "defpassive", "defvar", "clamp", "tags")),
         ("add", ("set",), ("damage", "healing")))
     for _lib in _libs] + [
@@ -4442,6 +4658,7 @@ _NESTED_ALIASES: List[Tuple[str, Tuple[str, ...], int, Dict[str, str]]] = [
     ("prefab", ("folder",), 1, _creating("new", "set")),
     ("template", ("arg",), 2, _creating("add")),
     ("ent", ("group",), 1, _creating("new", "add", "set")),
+    ("ent", ("group", "passive"), 2, _creating("add")),
     ("match", ("var",), 1, _creating("set", "add")),
     ("map", ("var",), 1, _creating("set", "add")),
 ]
@@ -5327,8 +5544,8 @@ def _pair_writes(registry: "CommandRegistry", name: str, args: List[str]
                 lead = _typed_cells(registry, name, lead + ["a", "1"])[:-2]
             if len(lead) <= len(head) - (lead[-1][:6].lower() == "cells:") \
                     or lead[0].lower() != head[0].lower() or not re.match(
-                        r"(?:rect|burst|cone|line|-?\d+)$|cells:", lead[1],
-                        re.I):
+                        rf"(?:{'|'.join(SHAPE_KINDS)}|-?\d+)$|cells:",
+                        lead[1], re.I):
                 continue
             if at == len(args) - 1 and _past_shape(lead[1:], args[:at]):
                 return None, None       # `rect 1 1 2 2 note "a=b"`
@@ -5419,6 +5636,9 @@ def _new_with_fields(name: str, args: List[str]) -> Any:
 def _past_shape(words: List[str], args: List[str]) -> List[str]:
     """The words after a shape that belong to none (`note` of `rect 1 1 2 2
     note`): no number, metric or shape option."""
+    last = max((i for i, w in enumerate(words) if w.lower() in SHAPE_JOINS),
+               default=-1)
+    words = words[last + 1:] or words
     kind, i = words[0].lower(), 1
     if kind.startswith("cells:"):
         i = next((n for n, w in enumerate(words) if ":" not in w), len(words))
@@ -5427,7 +5647,7 @@ def _past_shape(words: List[str], args: List[str]) -> List[str]:
             a.lower().startswith("from=") for a in args))
         for _ in range(points):
             i += 2 if i < len(words) and _is_number_word(words[i]) else 1
-        i += {"burst": 1, "cone": 2}.get(kind, 0)
+        i += {"burst": 1, "cone": 2, "spread": 1}.get(kind, 0)
     return [w for w in words[i:] if not _is_number_word(w)
             and w.lower() not in (*_DIST_METRICS, "los", "cover")]
 
@@ -5441,7 +5661,7 @@ def _add_to_path(name: str, args: List[str]) -> Optional[str]:
     if at == 3 and at + 1 < len(args):
         if words[0] == "set_var" and name in ("ent", "corpse"):
             owner = args[1]
-        elif words[0] == "set" and name in ("team", "zone"):
+        elif words[0] == "set" and name in ("team", "zone", "player"):
             owner = f"{name}:{args[1]}"
         elif words == ["var", "set"] and name == "match":
             owner = "match"
@@ -5568,7 +5788,8 @@ def _remember_command(mgr: MatchManager, ctx: ReplyContext, name: str,
     if store is None:
         store = {}
         mgr._last_commands = store
-    store[(ctx.channel_key, ctx_user(ctx) or "")] = (name, list(args))
+    store[(ctx.channel_key, ctx_user(ctx) or "")] = (name, list(args),
+                                                     COMMAND_REASON.get())
 
 
 # Snapshot fields an undo leaves alone, so a change to them alone is not an
@@ -5601,6 +5822,11 @@ def _changed_for_undo(pre: Dict[str, Any], post: Dict[str, Any],
     secret reminder, a private say), or, for the match `m` whose undos keep
     the channel bindings (undo_channel_bindings_mode), a `!match bind`: an
     undo of it said it was undone and changed nothing."""
+    if post.get("player_writes"):
+        # A player's own notes (#710) are no step of the match.
+        if any(op[player_data.MARK] != "own" for op in post["player_writes"]):
+            return True
+        post = {k: v for k, v in post.items() if k != "player_writes"}
     skip = _NOT_UNDO_STATE + tuple(
         k for k in ("held_reminders", "held_says")
         if len(post.get(k) or []) < len(pre.get(k) or [])
@@ -5634,17 +5860,18 @@ def _changed_for_undo(pre: Dict[str, Any], post: Dict[str, Any],
 _HOST_ONLY_SUBS = frozenset({("match", "rng"), ("match", "journal")})
 
 _HOST_READS: Dict[str, Optional[frozenset]] = {
-    "assert": None, "pending": None,
+    "assert": None, "pending": None, "sprite": None,
     "ent": frozenset({"dump", "diff", "why"}),
     "clamp": frozenset({"why"}),
-    "status": frozenset({"view", "why", "resist"}),
-    "macro": frozenset({"show"}),
+    "status": frozenset({"view", "why", "resist", "history"}),
+    "macro": frozenset({"show", "history"}),
+    "func": frozenset({"history"}), "table": frozenset({"history"}),
     "part": frozenset({"info"}),
     "template": frozenset({"refs"}),
     "match": frozenset({"list", "info", "channels", "hosts", "outcome",
                         "journal", "links"}),
     "host": frozenset({"list"}),
-    "watch": frozenset({"show", "held"}),
+    "watch": frozenset({"show", "held", "history"}),
     "map": frozenset({"full"}),
     "list": frozenset({"full"}),
     "state": frozenset({"full"}),
@@ -5661,8 +5888,12 @@ def _host_read_form(name: str, args: List[str]) -> bool:
     if root in ("damage", "healing"):
         return len(words) >= 2 and words[0] == "step" \
             and words[1] in ("list", "info")
+    if root in ("zone", "tile", "system") and words[1:2] == ["history"]:
+        return root == "system" or words[0] == "def"
     if root == "macro":
         return len(words) == 3 and words[0] == "step" and words[2] == "status"
+    if root == "edit":                       # `!edit` without a new text
+        return not any(w.startswith("text=") for w in words)
     return root == "match" and words == ["templates"]
 
 
@@ -5684,7 +5915,7 @@ def _pause_control(name: str, args: List[str]) -> bool:
         return True
     if root == "map" and sub == "use":
         return True
-    if root in ("dry", "simulate"):
+    if root in ("dry", "simulate", "at"):
         return True
     if root in ("undo", "history") and any(
             str(a).lower() == "preview" for a in args):
@@ -6721,9 +6952,28 @@ def _entity_description(e: Entity, pov_team: Optional[str] = None) -> str:
             if riding or riders:
                 text = _render_template(fmt(sec), {
                     "riding": riding, "riders": "\n".join(riders)})
+        elif sec == "shares":
+            items = _share_texts(m, e, pov_team) if dis is None else []
+            if items:
+                text = _render_template(fmt(sec), {"items": "; ".join(items)})
         if text.strip():
             out.append(text.rstrip("\n"))
     return "\n".join(out) if out else f"`{e.id}`"
+
+
+def _share_texts(m: Match, e: Entity, pov_team: Optional[str]) -> List[str]:
+    """What `e` shares (#706), one text a var: "`hp` with `b`, `c`", the
+    vars and the sharers the reader may know of."""
+    out = []
+    for r in m.var_shares:
+        if e.id not in r["units"] or m.var_hidden(e, r["path"]):
+            continue
+        mates = [u for u in r["units"] if u != e.id and u in m.entities
+                 and not _pov_hides(m, pov_team, u)]
+        if mates:
+            out.append(f"`{r['path']}` with "
+                       + ", ".join(f"`{u}`" for u in mates))
+    return out
 
 
 def _team_status_text(m: Match, name: str, inst: Any, team: Any,
@@ -7226,8 +7476,23 @@ def _hide_formula_fields(value: Any) -> Any:
     if not FORMULA_TEXT_HIDDEN.get():
         return value
 
+    def amounts(v: Any) -> Any:
+        """What an action change (#702) adds or multiplies by: a text is an
+        expression."""
+        if isinstance(v, dict):
+            return {k: amounts(x) for k, x in v.items()}
+        return formula_text(v) if isinstance(v, str) else v
+
     def walk(v: Any, key: Optional[str] = None) -> Any:
         if isinstance(v, dict):
+            if key == ACTION_CHANGES_KEY:
+                return {cid: {k: amounts(x) if k in ("mul", "add") else
+                              {w: amounts(y) if w in ("mul", "add")
+                               else walk(y, w) for w, y in x.items()}
+                              if k == "source" and isinstance(x, dict)
+                              else walk(x, k) for k, x in rec.items()}
+                        if isinstance(rec, dict) else walk(rec)
+                        for cid, rec in v.items()}
             if key == "line_kinds" or is_change(v):
                 return {k: walk(x, key) for k, x in v.items()}
             if key in ("hooks", FORMULAS_KEY):
@@ -7425,6 +7690,11 @@ def _reject_group_token(token: str, subcommand: str) -> None:
 
 
 
+# Var names (their endings) that hold a text people read.
+_TEXT_KEYS = ("format", "message", "label", "legend", "glyph", "description",
+              "title", "name", "note", "text")
+
+
 def _json_value(token: str, field: str) -> Any:
     """`token` as the list or dict it writes in JSON, or None when it is
     text (`field`: the path it is stored under). A word that looks like a
@@ -7446,7 +7716,8 @@ def _json_value(token: str, field: str) -> Any:
         return value if isinstance(value, dict) and value \
             and set(value) <= _FORMULA_RECORD_KEYS else None
     try:
-        value = typed_data(text)
+        # A label or a line of text may be in brackets (`[boss]`).
+        value = typed_data(text, bare=not last.endswith(_TEXT_KEYS))
         return value if isinstance(value, (dict, list)) else None
     except RecursionError:
         raise VTTError(f"That JSON nests too deep; a stored value holds at "
@@ -7505,19 +7776,15 @@ def _parse_scalar(token: str, field: str = ""):
     """A typed value as stored: a bool, a number, a whole JSON list or
     object, else the text. `field` is the path it goes to (a formula
     field keeps its text)."""
-    # bool → int → float → str. Only EXACT "true"/"false" (case-
-    # sensitive) becomes a Python bool — "yes"/"no" are conventionally
-    # used as string values across existing scenarios (see scenario 10's
-    # `entity[hero].resting == "yes"`), and case-insensitive matching
-    # would collide with variable-name tokens like "True" or "False"
-    # used as labels. If you want a string literal "true", quote the
-    # token at the command layer: `!ent set_var x t "true"`.
+    # bool → int → float → str. true / false are read as formulas write
+    # and replies print them too (True / False, user call); "yes" / "no"
+    # stay texts.
     if field and token[:1] != "`" and _program_field(field) \
             and _json_value(token, field) is None:
         return token
-    if token == "true":
+    if token in ("true", "True"):
         return True
-    if token == "false":
+    if token in ("false", "False"):
         return False
     # An empty container: a place for marks a formula fills later (the
     # per-turn scratch vars, #243: `!defvar add this_turn {}`).
@@ -8154,7 +8421,7 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         m = active_match(mgr, ctx)
         if m.paused:
             return await ctx.send(_paused_msg(m))
-        reason = _typed_text(args[1:])
+        reason = _said_reason(args[1:])
         m.paused = {"by": ctx_user_name(ctx), "reason": reason}
         hosts_too = bool(m.rules.get("pause_affects_hosts", False))
         return await ctx.send(
@@ -8183,7 +8450,7 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # call while the command lock is held).
         authority: Dict[str, Any] = {}
         for h in held:
-            cmd = "!" + h["name"] + (" " + " ".join(h["args"]) if h["args"] else "")
+            cmd = _request_cmd(h)
             # As the holder (G7), with the authority they hold NOW where
             # the surface can tell (user call, G8: a role revoked during
             # the pause no longer acts through a held command): the checks
@@ -8209,7 +8476,11 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                                f"longer a host.")
                 continue
             await ctx.send(f"▶ `{cmd}` ({h['user_name']})")
+            why = h.get("why")
             ran = {"cmd": [h["name"]] + list(h["args"]),
+                   **({"why": why} if why else {}),
+                   **({"why_at": [i + 1 for i in h["why_at"]]}
+                      if h.get("why_at") else {}),
                    "by": h.get("user_name") or "", "uid": h.get("user"),
                    "ch": h["channel_key"], "auth": _auth_record(run_ctx),
                    "rng": [effective_seed(m), m.rng_position()]}
@@ -8222,8 +8493,8 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 # Against THIS match, even if the holder's channel now
                 # shows another one.
                 with _channel_pointed_at(mgr, h["channel_key"], m.id):
-                    await registry.dispatch_no_snapshot(h["name"], h["args"],
-                                                        run_ctx, mgr)
+                    await registry.dispatch_no_snapshot(
+                        h["name"], kept_words(h["args"], h), run_ctx, mgr)
             finally:
                 COMMAND_USER.reset(utoken)
         return
@@ -8287,10 +8558,16 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         label = None
         pov = None
         follow = None
+        gm = None
         positional = []
         for a in args[1:]:
             if a.startswith("label="):
                 label = a[len("label="):]
+            elif a.lower() in ("gm", "gm=on", "gm=off") \
+                    and a not in mgr.matches:
+                # #708: the hosts' own channel (a match named `gm` keeps
+                # its id).
+                gm = a.lower() != "gm=off"
             elif a.startswith("follow="):
                 # #634: follow=team moves the binding with its team's
                 # units to another match; follow=off keeps it here
@@ -8319,7 +8596,12 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         require_target_host(ctx, m, "bind a channel to it")
         if pov is not None and _open_view(m, pov):
             pov = "omniscient"
-        newly = m.bind_channel(ctx.channel_key, label=label, pov=pov)
+        if pov not in (None, "", "omniscient") and (
+                gm or (gm is None and ctx.channel_key in m.gm_channels())):
+            return await refuse(ctx,
+                "❌ A GM channel has no team view: `!match bind gm=off "
+                f"pov={pov}` makes it a team's channel.")
+        newly = m.bind_channel(ctx.channel_key, label=label, pov=pov, gm=gm)
         if follow is not None:
             meta = m.bound_channels[ctx.channel_key]
             if follow == "default":
@@ -8334,7 +8616,11 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             bits.append(f"label '{label}'")
         # A binding keeps the view it had when none is given.
         eff = m.channel_pov(ctx.channel_key)
-        if pov is not None or eff:
+        if ctx.channel_key in m.gm_channels():
+            bits.append("the GM channel: requests, private lines, errors "
+                        "and secret reminders come here, and only hosts' "
+                        "commands run here")
+        elif pov is not None or eff:
             bits.append((f"POV {eff}" if eff else "POV omniscient")
                         + (", as before" if pov is None else ""))
         tail = f" ({', '.join(bits)})" if bits else ""
@@ -8379,6 +8665,8 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             here = " ← here" if ch == ctx.channel_key else ""
             lab = f" — '{label}'" if label else ""
             povtag = f" [POV: {pov}]" if (pov and pov != "omniscient") else " [POV: omniscient]"
+            if meta.get("gm"):
+                povtag = " [GM channel]"
             fol = (" (follows its team)" if _binding_follows(m, meta)
                    else "")
             lines.append(f"- `{ch}`{lab}{povtag}{fol}{here}")
@@ -8515,7 +8803,7 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             _check_tail(args, 1, (), "!match links")
             if not m.links:
                 return await ctx.send(
-                    f"**{m.name}** accepts units from no other match "
+                    f"**{m.name}** accepts units and events from no other match "
                     f"(`!match link <id>` lets one send them).")
             def row(i: str) -> str:
                 o = mgr.matches.get(i)
@@ -8524,7 +8812,8 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                             f"`!match link {i}` trusts the one there now)")
                 return f"`{i}`"
             return await ctx.send(
-                f"**{m.name}** accepts units sent by transfer_entity from: "
+                f"**{m.name}** accepts units (transfer_entity) and events "
+                f"(emit with match=) from: "
                 + ", ".join(row(i) for i in m.links) + ".")
         if await return_help_if_not_enough_args(ctx, args, 2, "match", sub):
             return
@@ -8532,25 +8821,26 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         other = args[1]
         if sub == "unlink":
             if other not in m.links:
-                raise VTTError(f"**{m.name}** doesn't accept units from "
+                raise VTTError(f"**{m.name}** accepts nothing from "
                                f"`{other}`.")
             m.links.remove(other)
             m.link_stamps.pop(other, None)
             return await ctx.send(f"**{m.name}** no longer accepts units "
-                                  f"from `{other}`.")
+                                  f"and events from `{other}`.")
         if other == m.id:
             raise VTTError("A match can't link to itself.")
         if other not in mgr.matches:
             raise NotFound(f"No match with id `{other}` (see `!match list`).")
         if mgr.link_trusts(m, mgr.matches[other]):
-            return await ctx.send(f"**{m.name}** already accepts units from "
-                                  f"`{other}`.")
+            return await ctx.send(f"**{m.name}** already accepts units "
+                                  f"and events from `{other}`.")
         if other not in m.links:
             m.links.append(other)
         m.link_stamps[other] = mgr.matches[other].uid
         return await ctx.send(
-            f"**{m.name}** now accepts units that formulas in `{other}` send "
-            f"with transfer_entity (`!match unlink {other}` revokes it).")
+            f"**{m.name}** now accepts what formulas in `{other}` send: "
+            f"units (transfer_entity) and events (emit with match=). "
+            f"`!match unlink {other}` revokes it.")
     if sub == "rename":
         if await return_help_if_not_enough_args(ctx, args, 3, "match", "rename"):
             return
@@ -8714,23 +9004,9 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 (replaced if old is not None else added).append(n)
                 if preview:
                     changes.append(_sync_change(lib_name, n, old, new))
-                elif lib_name == "watchers":
-                    # Armed from now, as `!watch add` (its edge state
-                    # starts over).
-                    m.add_watcher(n, **watcher_add_args(new))
                 else:
-                    mine[n] = new
                     # The system's entry: an admin's, no player's record.
-                    if lib_name == "aliases":
-                        m.alias_authors.pop(n, None)
-                    elif lib_name == "formula_functions":
-                        m.func_authors.pop(n, None)
-                    elif lib_name == "macros":
-                        m.macro_authors.pop(n, None)
-                    elif lib_name == "status_definitions":
-                        # A lower max_level lowers live instances, as
-                        # `!status maxlevel` does.
-                        hook_log += m.recap_status(n)
+                    hook_log += _store_definition(m, lib_name, n, new)
             if not lib:
                 lines.append(f"{word}: system `{m.system_name}` has none.")
                 continue
@@ -8878,7 +9154,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "match", "bind",
-    usage="!match bind [<id>] [label=<text>] [pov=<team|omniscient>] [follow=team|off|default]",
+    usage="!match bind [<id>] [gm|gm=off] [label=<text>] [pov=<team|omniscient>] [follow=team|off|default]",
     desc=(
         "`follow=team` (#634) moves the binding with its view's team: "
         "once the team has no living unit left in this match and living "
@@ -9070,7 +9346,9 @@ registry.annotate_sub(
     "match", "link",
     usage="!match link <id>",
     desc=("Let formulas in match <id> send units into THIS match with "
-          "transfer_entity (a portal tile's hook, an action). The "
+          "transfer_entity (a portal tile's hook, an action) and fire "
+          "events here with emit(name, payload, match=) (a bell rung in one "
+          "match heard in the other). The "
           "destination opts in, so a table can't push units into another's "
           "match. Saved with this match; `!match unlink <id>` revokes it, "
           "`!match links` lists them. `!ent transfer` keeps its own check "
@@ -9079,7 +9357,8 @@ registry.annotate_sub(
 registry.annotate_sub(
     "match", "unlink",
     usage="!match unlink <id>",
-    desc="Stop accepting units that formulas in match <id> send here."
+    desc="Stop accepting the units and events formulas in match <id> send "
+         "here."
 )
 registry.annotate_sub(
     "match", "links",
@@ -9555,7 +9834,8 @@ async def as_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"Now typing in channel `{args[1]}`.")
     if role == "wait":
         # A test hook (#135): every pending approval request of this server
-        # was queued <seconds> earlier, as if that much time had passed.
+        # was queued <seconds> earlier, as if that much time had passed; the
+        # crash alerts' lines age too (#699).
         _check_tail(args, 2, (), "!as wait <seconds>")
         if len(args) < 2:
             raise VTTError("Usage: `!as wait <seconds>`.")
@@ -9567,6 +9847,9 @@ async def as_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             raise VTTError("The seconds are a number 0 or above.")
         n = 0
         w = 0
+        log = getattr(getattr(mgr, "workspaces", None), "crashes", None)
+        for line in (log.alert_lines.values() if log is not None else ()):
+            line["at"] -= secs
         for m in mgr.matches.values():
             for req in m.pending_requests.values():
                 if isinstance(req.get("queued_at"), (int, float)):
@@ -9867,6 +10150,8 @@ async def owner_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await _owner_ceiling(ctx, args[1:], mgr)
     if sub == "errors":
         return await _errors_cmd(ctx, args, mgr, "owner")
+    if sub == "alerts":
+        return await _owner_alerts(ctx, args[1:], mgr)
     return await _help_fallback(ctx, ["owner"], args[0])
 
 
@@ -9897,6 +10182,94 @@ def _crash_line(e: Dict[str, Any], owner: bool) -> str:
              if e.get("repeats") else "")
     return (f"- **ref {e['ref']}** {e.get('at', '?')}{where}{who}: `{cmd}` "
             f"→ {err}{again}")
+
+
+async def _owner_alerts(ctx, args: List[str], mgr: MatchManager):
+    """`!owner alerts [here|off]` (#699): the channel each crash is posted
+    to as it happens."""
+    _check_tail(args, 1, (), "!owner alerts [here|off]")
+    log = _crash_log(mgr)
+    ws = mgr.workspaces
+    was = log.alert_channel
+    if not args:
+        if was is None:
+            return await ctx.send("Crash alerts are off: crashes wait in "
+                                  "`!owner errors`. `!owner alerts here` "
+                                  "posts each one in this channel.")
+        return await ctx.send(
+            f"Crashes are posted in "
+            + ("this channel." if was == ctx.channel_key else f"`{was}`.")
+            + " `!owner alerts off` stops it.")
+    word = args[0].lower()
+    if word not in ("here", "off"):
+        raise VTTError(f"`{args[0]}` is neither `here` nor `off`.")
+    if word == "here" and getattr(ws, "alert_poster", None) is None:
+        raise VTTError("Crash alerts need a surface that posts to a channel "
+                       "nobody typed in (Discord). Here a crash shows as it "
+                       "happens; `!owner errors` lists them.")
+    log.alert_channel = ctx.channel_key if word == "here" else None
+    log.unposted.clear()
+    log.alert_lines.clear()
+    st = storage_of(mgr)
+    if st is not None:
+        if log.alert_channel is None:
+            st.settings.pop("crash_alerts", None)
+        else:
+            st.settings["crash_alerts"] = log.alert_channel
+        st.save_settings()
+    if word == "off":
+        return await ctx.send("Crash alerts are off." if was is not None
+                              else "Crash alerts were off already.")
+    return await ctx.send(
+        "Each new crash of any server is posted in this channel from now on"
+        + (f" (until now: `{was}`)" if was not in (None, ctx.channel_key)
+           else "")
+        + ". The same crash again within `crash_alert_repeat_minutes` ("
+          f"{owner_limit('crash_alert_repeat_minutes')}) counts up on its "
+          f"line."
+        + (" ⚠️ `error_log_entries` is 0, so no crash is recorded or posted."
+           if owner_limit("error_log_entries") <= 0 else ""))
+
+
+async def post_crash_alerts(mgr: MatchManager) -> None:
+    """Post the crashes recorded since the last call to the channel
+    `!owner alerts here` named: one line a crash, and the same crash (the
+    same line of code failing the same way on the same server) again within
+    the owner limit crash_alert_repeat_minutes counts up on its line. Runs
+    after a command, once its lock is released."""
+    ws = getattr(mgr, "workspaces", None)
+    log = getattr(ws, "crashes", None)
+    poster = getattr(ws, "alert_poster", None)
+    if log is None or not log.unposted:
+        return
+    new, log.unposted = log.unposted, []
+    if poster is None or not log.alert_channel:
+        return
+    now = time.time()
+    keep = owner_limit("crash_alert_repeat_minutes") * 60
+    lines = log.alert_lines = {k: ln for k, ln in log.alert_lines.items()
+                               if now - ln["at"] < keep}
+    due: Dict[str, Dict[str, Any]] = {}
+    for same, entry in new:
+        line = lines.setdefault(same, {"at": now, "count": 0, "message": None,
+                                       "lock": asyncio.Lock()})
+        line["count"] += 1
+        line["entry"] = entry
+        due[same] = line
+    for line in due.values():
+        e = line["entry"]
+        text = ("💥 " + _crash_line({**e, "repeats": 0}, True)[2:]
+                + (f" (match `{e['match']}`)" if e.get("match") else "")
+                + (f" — ×{line['count']}, the newest shown"
+                   if line["count"] > 1 else ""))
+        # One at a time: a repeat waits for its line's message.
+        async with line["lock"]:
+            try:
+                line["message"] = await poster(log.alert_channel, text,
+                                               line["message"])
+            except Exception as ex:  # noqa: BLE001 - an alert can't crash
+                print(f"⚠️ A crash alert couldn't be posted in "
+                      f"{log.alert_channel} ({ex}).")
 
 
 async def _errors_cmd(ctx, args: List[str], mgr: MatchManager, scope: str):
@@ -10130,6 +10503,15 @@ registry.annotate_sub("owner", "errors",
                            "passive or hook that CRASHED is logged too. The "
                            "log keeps error_log_entries crashes (`!owner "
                            "ceiling`).")
+registry.annotate_sub("owner", "alerts", usage="!owner alerts [here|off]",
+                      desc="Post each new crash of any server in this channel "
+                           "as it happens (`here`), one line with its ref, "
+                           "server, match and command; the same crash again "
+                           "within the owner limit "
+                           "`crash_alert_repeat_minutes` (60) counts up on "
+                           "its line. `off` stops it; alone, says where they "
+                           "go. Failed disk saves count as crashes, as in "
+                           "`!owner errors`.")
 registry.annotate_sub("owner", "servers", usage="!owner servers",
                       desc="List every server workspace with its match and "
                            "system counts.")
@@ -10185,6 +10567,10 @@ def _wipe_blockers(mgr: MatchManager, scope: str) -> List[str]:
             out.append("templates " + ", ".join(
                 f"`{n}`" for n in by_name(mgr.templates))
                 + " (`!template remove <name>`)")
+        if mgr.player_data:
+            out.append("player data of " + ", ".join(
+                f"`{r['name']}`" for r in mgr.player_data.values())
+                + " (`!player remove <player>`)")
         if mgr.prefabs:
             out.append("prefabs " + ", ".join(
                 f"`{n}`" for n in by_name(mgr.prefabs))
@@ -10222,7 +10608,7 @@ def _wipe_lost_systems(mgr: MatchManager, path: str) -> List[str]:
         "against its limit. `!server wipe matches|all` (server "
         "administrators) deletes every match — `all` also resets the game "
         "systems to a fresh `default` and empties the saves folder and the "
-        "entity templates; sprites are kept. It asks you to type a confirmation phrase naming the "
+        "entity templates and the player data; sprites are kept. It asks you to type a confirmation phrase naming the "
         "server within 2 minutes; the wiped data is kept 24 hours, and "
         "`!server wipe undo` brings it back. Only runs typed on its own. "
         "`!server perms` lists which roles hold which capabilities "
@@ -10291,8 +10677,8 @@ async def server_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         what = ("every match on this server (with their undo history)"
                 if action == "matches" else
                 "every match, every game system (back to a fresh `default`), "
-                "every file in the saves folder, every entity template and "
-                "every prefab (sprites stay)")
+                "every file in the saves folder, every entity template, "
+                "every prefab and all player data (sprites stay)")
         return await ctx.send(
             f"⚠️ This deletes {what}. Channels will show no match. The data "
             f"is kept for 24 hours (`!server wipe undo`).\nTo go ahead, type "
@@ -10326,14 +10712,16 @@ async def server_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             mgr.default_system_per_channel = {}
             mgr.templates = {}
             mgr.prefabs = {}
+            mgr.player_data = {}
             for lib in ("templates", "prefabs"):
                 mgr.lib_reset(lib)
         audit_note(f"wiped {scope}")
         tail = ("Changed your mind? `!server wipe undo` within 24 hours."
                 if st is not None else
                 "This bot keeps nothing on disk, so it can't be undone.")
-        what = f"{n} match(es)" + (", the game systems, the saves folder "
-                                   "and the templates and prefabs"
+        what = f"{n} match(es)" + (", the game systems, the saves folder, "
+                                   "the player data and the templates and "
+                                   "prefabs"
                                    if scope == "all" else "")
         return await ctx.send(f"🧹 Wiped {what}. {tail}")
     if action == "undo":
@@ -10362,7 +10750,8 @@ async def server_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         audit_note(f"undid the wipe ({scope})")
         return await ctx.send(
             f"♻️ Undid the wipe ({scope}): {len(mgr.matches)} match(es) "
-            f"back" + (", with the game systems, saves and templates"
+            f"back" + (", with the game systems, saves, templates and "
+                       "player data"
                        if scope == "all" else "") + ".")
     return await _help_fallback(ctx, ["server", "wipe"], args[1])
 
@@ -10639,8 +11028,8 @@ _BACKUP_ROWS = 25
 registry.annotate_sub("server", "backups",
                       usage="!server backups [[file] | restore <n>]",
                       desc="The dated copies of this server's critical files "
-                           "(systems, workspace, system undo history, audit "
-                           "log), taken each time one changes and kept for "
+                           "(systems, workspace, player data, system undo "
+                           "history, audit log), taken each time one changes and kept for "
                            "the days the bot owner sets (server_backup_days, "
                            "server_backup_count), numbered per file, newest "
                            "first. `restore <n>` puts systems.json copy n "
@@ -10821,7 +11210,8 @@ _ACTION_EDIT = rf"action\s+{_W}{_W}(?:{_ACTION_FIELD_WORDS})\s+"
 _ACTION_EDIT_S = rf"action\s+{_W}{_W}{_W}(?:{_ACTION_FIELD_WORDS})\s+"
 _FORMULA_HEADS: Dict[str, "re.Pattern[str]"] = {
     root: re.compile(r"\s*(?:" + head + ")", re.I) for root, head in {
-        "eval": rf"(?:{_DASHES}trace\s+|{_DASHES}as\s+{_W})*(?!{_DASHES}\w)",
+        "eval": rf"(?:{_DASHES}trace\s+|{_DASHES}as\s+{_W}|(?:{_DASHES})?show"
+                rf"\s+)*(?!{_DASHES}\w)",
         "damage": rf"step\s+(?:add|edit)\s+{_W}{_STOPT}",
         "healing": rf"step\s+(?:add|edit)\s+{_W}{_STOPT}",
         "passive": rf"add\s+{_W}{_W}{_W}{_POPT}|condition\s+{_W}{_W}",
@@ -10851,7 +11241,9 @@ _FORMULA_HEADS: Dict[str, "re.Pattern[str]"] = {
                 rf"|def\s+data\s+{_W}{_PASSAGE_PATH}"
                 rf"|set\s+{_W}{_PASSAGE_PATH}"
                 rf"|(?:def\s+)?{_ACTION_EDIT}",
-        "ent": rf"set_var\s+{_W}{_FORMULA_PATH}",
+        "ent": rf"set_var\s+{_W}{_FORMULA_PATH}"
+               rf"|group\s+passive\s+add\s+{_W}{_W}{_W}{_POPT}"
+               rf"|group\s+passive\s+condition\s+{_W}{_W}",
         "system": rf"tile\s+hook\s+{_W}{_W}{_W}"
                   rf"|tile\s+(?:block|opaque|grant_condition)\s+{_W}{_W}"
                   rf"|tile\s+data\s+{_W}{_W}{_PASSAGE_PATH}"
@@ -10876,7 +11268,8 @@ _FORMULA_END_KEYS: Dict[str, str] = {
     "defpassive": _PASSIVE_KEYS, "team": _PASSIVE_KEYS,
     "status": _PASSIVE_KEYS, "system": f"{_PASSIVE_KEYS}|{_STEP_KEYS}",
     "damage": _STEP_KEYS, "healing": _STEP_KEYS,
-    "tile": "map", "schedule": _REPEAT_KEYS, "ent": "bypass_clamp"}
+    "tile": "map", "schedule": _REPEAT_KEYS,
+    "ent": f"bypass_clamp|{_PASSIVE_KEYS}"}
 _FORMULA_ENDS: Dict[str, "re.Pattern[str]"] = {
     root: re.compile(rf"(?:\s+(?:{keys})={_OPT_VALUE}(?!\S))+\s*$", re.I)
     for root, keys in _FORMULA_END_KEYS.items()}
@@ -10951,8 +11344,10 @@ def _formula_tail(root: str, tail: str
     at, prose = mo.end(), False
     if root == "system" and mo.group("rule") is not None:
         # A formula rule's value, or a free text's (a line format).
-        schema = (RULES_REGISTRY.get(mo.group("rule").lower())
-                  or {}).get("schema") or {}
+        rule = RULES_REGISTRY.get(mo.group("rule").lower())
+        schema = (rule or {"schema": {"type": "str"}})["schema"]
+        if rule is None and re.match(r"\S+\s*(?:\s#\s.*)?\Z", tail[at:], re.S):
+            return None     # a custom rule's value (#715) of one word
         if not schema.get("formula") and (
                 schema.get("type") != "str" or schema.get("choices")
                 or schema.get("word_list")):
@@ -11069,13 +11464,50 @@ _SCHEDULE_ADD = re.compile(
 _SPACED_EQUALS = {root: re.compile(
     rf"""(\s*{head})[^\s"'=]+\s+(=)\s+(?=\S)""", re.I)
                   for root, head in {
-    "ent": r"set_var\s+\S+\s+",
+    "ent": r"(?:set_var|group\s+set)\s+\S+\s+",
     "match": r"var\s+set\s+", "map": r"var\s+set\s+",
     "team": r"set\s+\S+\s+", "zone": r"set\s+\S+\s+",
+    "player": r"""set\s+(?:"[^"]*"|\S+)\s+""",
     "system": r"set\s+\S+\s+", "defvar": r"add\s+"}.items()}
 # More than one of them (`mana = 5 rage = 3`): _pair_writes reads the words.
 _SPACED_PAIRS = re.compile(
     rf"""(?:[^\s"'=]+\s+=\s+{_OPT_VALUE}(?!\S)\s*){{2,}}\Z""", re.S)
+
+
+# `!system rule new <system> <name> <type> default=... desc=...` (#715).
+_RULE_LINE = re.compile(r"\s*rule\s+\w+\s", re.I)
+_RULE_OPTION = re.compile(
+    r"(?<!\S)(?P<key>type|default|min|max|choices|params|desc|description)=",
+    re.I)
+
+
+def _quoted_rule_options(tail: str) -> str:
+    """A custom rule's `default=` and `desc=` with their value typed without
+    quotes put in quotes: it reaches to the next option or the end."""
+    out, at = [], 0
+    for mo in iter(lambda: _RULE_OPTION.search(tail, at), None):
+        start = mo.end()
+        out.append(tail[at:start])
+        at = start
+        if mo.group("key").lower() not in ("default", "desc", "description") \
+                or _starts_quoted(_straight_quotes(tail[start:start + 1])):
+            continue
+        end, nxt = len(tail), _RULE_OPTION.search(tail, start)
+        while nxt is not None:
+            # `get(d, 'x', default=0)` holds no option of the command.
+            if _closed(tail[start:nxt.start()]):
+                end = nxt.start()
+                break
+            nxt = _RULE_OPTION.search(tail, nxt.end())
+        value = tail[start:end].strip()
+        if re.search(r"[\s'\"\\]", value):
+            out.append((f'"{value}"' if '"' not in value
+                        and "\\" not in value else shlex.quote(value))
+                       + tail[start + len(tail[start:end].rstrip()):end])
+        else:
+            out.append(tail[start:end])
+        at = end
+    return "".join(out) + tail[at:]
 
 
 def _typed_form(root: str, tail: str) -> str:
@@ -11090,6 +11522,8 @@ def _typed_form(root: str, tail: str) -> str:
     if root == "map":       # `!map random free rect 1 1 4 4`
         return re.sub(r"^(\s*random\s+(?:free\s+)?)rect\s+(?=\d)", r"\1",
                       tail, flags=re.I)
+    if root == "system" and _RULE_LINE.match(tail):
+        return _quoted_rule_options(tail)
     if root in ("damage", "healing", "system"):
         mo = _STEP_WORDS.match(tail)
         if mo is not None:
@@ -11297,16 +11731,199 @@ _SIMULATE_HEAD = re.compile(
     re.DOTALL)
 
 
+# `!at`'s own words (the moment), then the command it runs.
+_AT_HEAD = re.compile(
+    r"""^\s*((?:rounds?|turns?|commands?|saves?)\s+"""
+    r"""(?:"[^"]*"|'[^']*'|\S+))\s+(\S.*)$""", re.DOTALL | re.I)
+
+
+# ---- reasons on commands (#722) ---------------------------------------
+class Reason(str):
+    """What follows ` # ` on a command line (`!ent hp bob -5 # fell in a
+    pit`), as the last of the command's words; the dispatcher takes it off
+    them (_take_reason). `text`: the reason; `tail`: everything typed after
+    the command word, when it was split from a line."""
+
+    text: str
+    tail: str
+
+    def __new__(cls, text: str, tail: str = "") -> "Reason":
+        text = " ".join(str(text).split())
+        self = super().__new__(cls, "# " + text)
+        self.text, self.tail = text, tail
+        return self
+
+    def __getnewargs__(self) -> Tuple[str, str]:        # copies
+        return self.text, self.tail
+
+
+def _hash_at(text: str) -> Optional[int]:
+    """Where the first ` # ` outside quotes and code marks stands in
+    `text`, words after it, or None."""
+    text = _straight_quotes(text)
+    i, n, quote = 0, len(text), ""
+    while i < n:
+        ch = text[i]
+        if quote:
+            if ch == "\\" and quote == '"':
+                i += 1
+            elif ch == quote:
+                quote = ""
+        elif ch == "#" and (not i or text[i - 1].isspace()) \
+                and text[i + 1:i + 2].isspace() and text[i + 1:].strip():
+            return i
+        elif ch == "\\":
+            i += 1
+        elif ch == "`":
+            mark = "```" if text.startswith("```", i) else "`"
+            end = text.find(mark, i + len(mark))
+            if end < 0 and mark == "```":
+                return None
+            i = end + len(mark) - 1 if end >= 0 else i
+        elif ch in "'\"" and not (ch == "'" and _apostrophe(text, i)):
+            quote = ch
+        i += 1
+    return None
+
+
+# Commands whose lines each have a reason of their own, split one by one;
+# and `!as` (the test surface's identity switch), which takes any words.
+_REASON_INNER = frozenset({"batch", "foreach", "dry", "at", "simulate", "as"})
+# Placeholders of free text, whose words may hold a ` # ` (a formula typed
+# without quotes keeps it as a comment: _formula_tail).
+_TEXT_SLOTS = frozenset({
+    "text", "value", "reason", "message", "description", "format", "phrase",
+    "mask", "row", "spec", "body", "expansion"})
+
+
+def _reason_cut(low: str, tail: str) -> Optional[int]:
+    """Where the ` # ` that begins a reason stands in the words after the
+    command `low`, or None: there is none, or it belongs to the command's
+    own text (a sentence, a formula typed without quotes, a macro body, a
+    map's mask)."""
+    if "#" not in tail or low in _REASON_INNER:
+        return None
+    at = _hash_at(tail)
+    if at is None or shape_command(f"{low} {tail}"):
+        return None
+    before = _canonical_tail(low, _typed_form(low, tail[:at]))
+    for pat in _RAW_COMMAND_TAILS.get(low, ()):
+        mo = pat.match(before)
+        if mo:
+            body = mo.group("body")
+            return at if _one_quoted(body) or (
+                body.startswith("```") and body.endswith("```")) else None
+    head = _TEXT_HEADS.get(low)
+    if head is not None and head.match(before):
+        return None
+    try:
+        if _formula_tail(low, before) is not None:
+            return None
+        words = _split_words(before)
+    except ValueError:
+        return None
+    from completion import slots_after
+    slots = slots_after(low, words)
+    if slots & _TEXT_SLOTS or (low == "match" and "name" in slots):
+        return None
+    return at
+
+
+def _take_reason(reg: "CommandRegistry", name: str, args: List[str],
+                 ctx: ReplyContext, mgr: MatchManager
+                 ) -> Tuple[List[str], Optional[str], str]:
+    """(the arguments without it, the reason typed on the command or None,
+    why the line is refused or ""). The lines inside a batch or a sweep keep
+    theirs; the last one's is the whole command's too."""
+    args, why = list(args), None
+    at = (len(args) - 1 if args and isinstance(args[-1], Reason) else
+          next((i for i, a in enumerate(args) if isinstance(a, Reason)), None)
+          if ";" not in args else None)
+    if at is not None:
+        why = args[at]
+        if name.lower() not in ("batch", "foreach"):
+            del args[at]
+    exp = reg._alias_text(name, mgr, ctx)
+    if exp and ("#" in exp or (why is not None and why.tail)):
+        # Whether a ` # ` is a reason follows the command the alias runs.
+        root, _sp, rest = exp.lstrip("!").partition(" ")
+        cut = _reason_cut(root.lower(), rest)
+        own = Reason(rest[cut + 1:]) if cut is not None else None
+        rest = rest if cut is None else rest[:cut]
+        if why is not None and why.tail \
+                and root.lower() not in _REASON_INNER and _reason_cut(
+                    root.lower(), f"{rest} {why.tail}") is None:
+            try:
+                args = _split_words(why.tail)
+            except ValueError as ex:
+                return args, None, f"❌ Parse error: {ex}"
+            why = None
+        why = why if why is not None else own
+    if why is not None and len(why.text) > HISTORY_NOTE_MAX:
+        return args, None, (f"❌ The reason after `#` is at most "
+                            f"{HISTORY_NOTE_MAX} characters long.")
+    return args, why.text if why is not None else None, ""
+
+
+def _reasoned(args: List[str]) -> List[str]:
+    """`args` with the running command's reason, for a command run again
+    from them (a menu's pick, a corrected name)."""
+    why = COMMAND_REASON.get()
+    if not why or (args and isinstance(args[-1], Reason)):
+        return list(args)
+    return list(args) + [Reason(why)]
+
+
+def _said_reason(args: List[str]) -> str:
+    """The reason a command takes as its last words (`!deny r1 too far`),
+    typed after a `# ` or without one."""
+    text = _typed_text(args)
+    return text[2:].strip() if text.startswith("# ") else text
+
+
+def _kept_reasons(words: List[str]) -> Dict[str, Any]:
+    """The reasons of the running command as a stored record of `words`
+    keeps them: `why`, and `why_at`, the places of the ones its lines have
+    (JSON tells them from no other word)."""
+    out: Dict[str, Any] = {}
+    if COMMAND_REASON.get():
+        out["why"] = COMMAND_REASON.get()
+    at = [i for i, w in enumerate(words) if isinstance(w, Reason)]
+    if at:
+        out["why_at"] = at
+    return out
+
+
+def kept_words(words: List[str], rec: Dict[str, Any]) -> List[str]:
+    """`words` of a stored record with its reasons put back
+    (_kept_reasons)."""
+    at = rec.get("why_at") or ()
+    out = [Reason(str(w)[2:]) if i in at else w for i, w in enumerate(words)]
+    if rec.get("why") and not (out and isinstance(out[-1], Reason)):
+        out.append(Reason(str(rec["why"])))
+    return out
+
+
 def split_command_args(root: str, tail: str) -> List[str]:
     """A command's arguments from the text after its root word: shlex, except
     that `!template import <name> <json>` keeps the JSON as one argument (a
     surrounding ```json fence or single quotes are dropped) — also as a
     command inside `!batch` / `!foreach`, whose `;`-separated commands are
     each split like a typed line, and as the command of a `!dry` or a
-    `!simulate`."""
+    `!simulate`. A reason after ` # ` comes last, as a Reason."""
     low = root.strip().lower()
+    tail = tail.translate(_PASTED_SPACES)
+    cut = _reason_cut(low, tail)
+    if cut is not None:
+        return (_split_tail(low, tail[:cut])
+                + [Reason(tail[cut + 1:], tail)])
+    return _split_tail(low, tail)
+
+
+def _split_tail(low: str, tail: str) -> List[str]:
+    """split_command_args for the root `low`, its reason cut off."""
     tail = _typed_form(low, tail)
-    canon = tail if low in ("dry", "batch", "foreach") \
+    canon = tail if low in ("dry", "at", "batch", "foreach") \
         else _canonical_tail(low, tail)
     out = _split_args(low, canon)
     if canon != tail:
@@ -11325,6 +11942,11 @@ def _split_args(low: str, tail: str) -> List[str]:
         tail = _unquoted_line(tail)
     if low == "dry":
         return split_command_line(tail.strip().lstrip("!"))
+    if low == "at":
+        mo = _AT_HEAD.match(tail)
+        if mo:
+            return _split_words(mo.group(1)) + split_command_line(
+                mo.group(2).lstrip("!"))
     if low == "simulate":
         mo = _SIMULATE_HEAD.match(tail)
         if mo:
@@ -12046,11 +12668,13 @@ def message_commands(content: str, prefix: str = "!") -> List[str]:
 
 def _root_and_tail(line: str) -> Tuple[str, str]:
     """(root, rest) of a command line without its `!`; the command inside a
-    `!dry`."""
+    `!dry` or an `!at`."""
     root, _sp, tail = line.lstrip().partition(" ")
     root = root.strip().lower()
     if root == "dry":
         return _root_and_tail(tail.lstrip().lstrip("!"))
+    if root == "at" and (mo := _AT_HEAD.match(tail)) is not None:
+        return _root_and_tail(mo.group(2).lstrip("!"))
     return root, _canonical_tail(root, tail)
 
 
@@ -13729,11 +14353,11 @@ def _spawn_many(m: Match, name: str, tpl: Dict[str, Any], x: int, y: int,
         # `!ent clone ... count=` does), so a killing cell takes one copy.
         arrived: List[str] = []
         with logic_held_arrivals(arrived):
-            for _ in range(count):
+            for n in range(1, count + 1):
                 new_id, more = m.spawn_template(
                     name, tpl, x, y,
                     near_radius=None if pick is not None else radius,
-                    mp=mp, overrides=overrides, pick=pick)
+                    mp=mp, overrides=numbered_name(overrides, n), pick=pick)
                 ids.append(new_id)
                 log += [str(v) for v in more]
         log += [str(v) for v in arrived]
@@ -13800,7 +14424,7 @@ def _template_keyword_lines(ctx: ReplyContext, mgr: MatchManager,
 
     def ops(at: str, held: Any) -> List[str]:
         return [f"⚠️ `{where}`: {why}." for where, why in
-                (modifier_op_problems(at, held) if on else [])]
+                (data_record_problems(at, held) if on else [])]
     if one is not None:
         return (_keyword_lines(mgr, scope, None, one[0], one[1], on=on)
                 + ops(one[0], one[1]))
@@ -14901,11 +15525,14 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 ctx, args, 3 if in_zone else 4, "template", "spawn"):
             return
         usage = ("!template spawn <name> <x> <y> [near=<radius>] "
-                 "[count=<n>] [map=<map>] [id=<id>] [layers=<partial,...>] "
-                 "[set.<path>=<value> ...] [key=value ...] | "
+                 "[count=<n>] [map=<map>] [id=<id>] [name=<name>] "
+                 "[layers=<partial,...>] [set.<path>=<value> ...] "
+                 "[answer=<pick> ...] [key=value ...] | "
                  "!template spawn <name> in=<zone> [fit=body|anchor] "
-                 "[count=<n>] [id=<id>] [layers=<partial,...>] "
-                 "[set.<path>=<value> ...] [key=value ...]")
+                 "[count=<n>] [id=<id>] [name=<name>] "
+                 "[layers=<partial,...>] [set.<path>=<value> ...] "
+                 "[answer=<pick> ...] [key=value ...]")
+        typed_args = list(args)
         first = 2 if in_zone else 4
         stray = [a for a in args[first:] if "=" not in a]
         if stray:
@@ -14935,6 +15562,7 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         spawn_args: Dict[str, Any] = {}
         # #274: `set.<path>=<value>` overrides, written before the spawn.
         overrides: Dict[str, Any] = {}
+        answers: List[str] = []
         for t in args[first:]:
             key, _, raw = t.partition("=")
             if not key:
@@ -14954,6 +15582,19 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 continue
             if low == "id":
                 want_id = raw
+                continue
+            if low == "answer":
+                answers.append(raw)     # one per question, in order (#726)
+                continue
+            if low == "name":
+                # #718: the display name, `{n}` the copy's number.
+                if "name" in overrides:
+                    raise VTTError("the display name is given twice "
+                                   "(`name=` and `set.name=` are the same).")
+                if not raw.strip():
+                    raise VTTError(f"`name=` is the display name — usage: "
+                                   f"`{usage}`.")
+                overrides["name"] = raw
                 continue
             if low == "in":
                 zone_name = raw
@@ -15027,7 +15668,8 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 new_id, more = m.spawn_template(name, tpl, x, y,
                                                 near_radius=near, mp=smp,
                                                 exact_id=want_id,
-                                                overrides=overrides,
+                                                overrides=numbered_name(
+                                                    overrides, 1),
                                                 pick=pick)
             except Occupied as ex:
                 if pick is None:
@@ -15035,9 +15677,16 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 raise VTTError(f"No spot in zone `{zone_name}` for "
                                f"`{name}`: {ex}.")
             return [new_id], [str(v) for v in more]
+        _forget_choice(ctx)
         ok, why, ids, log = await template_spawn(m, mgr, ctx, name, tpl,
-                                                 spawn_args, place)
+                                                 spawn_args, place, answers)
         if not ok:
+            nc = getattr(ctx, "choice_needed", None)
+            if nc is not None and isinstance(why, tuple) \
+                    and why[0] == "needs_choice" \
+                    and await _offer_choice_menu(ctx, m, nc, "template",
+                                                 typed_args):
+                return None
             msg = why[1] if isinstance(why, tuple) else why
             return await refuse(ctx, f"❌ `{name}` refused the spawn: {msg}")
         ran = (" (its on_spawn ran" + (" for each" if count > 1 else "")
@@ -15074,8 +15723,9 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 3, "template", "give"):
             return
         usage = ("!template give <partial> <unit> [path] [add] "
-                 "[key=value ...]")
+                 "[answer=<pick> ...] [key=value ...]")
         m = active_match(mgr, ctx)
+        typed_args = list(args)
         name = check_template_name(args[1])
         e = m.entities.get(_resolve_eid(m, args[2]))
         if e is None:
@@ -15104,6 +15754,14 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             _usable_template(ctx, mgr, name, "give")
         tpl = m._template_library().get(name)
         declared = (tpl or {}).get(TEMPLATE_ARGS_KEY) or {}
+        answers: List[str] = []
+        if "answer" not in declared:
+            # The answers to what its on_give code asks (#726), in order,
+            # unless the partial has an arg of that name.
+            answers = [a.partition("=")[2] for a in args[3:]
+                       if a.lower().startswith("answer=")]
+            for k in [k for k in give_args if k.lower() == "answer"]:
+                del give_args[k]
         if path is None and "path" in give_args and "path" not in declared:
             # `path=` names the slot unless the partial has such an arg.
             path = str(give_args.pop("path"))
@@ -15113,10 +15771,17 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 give_args[k] = _resolve_eid(m, str(give_args[k]))
                 if give_args[k] not in m.entities:
                     raise NotFound(f"Entity '{give_args[k]}' not found.")
+        _forget_choice(ctx)
         ok, why, log, path = await template_give(
             m, mgr, ctx, e, name, path, give_args, giver=current_giver(),
-            add=add)
+            add=add, answers=answers)
         if not ok:
+            nc = getattr(ctx, "choice_needed", None)
+            if nc is not None and isinstance(why, tuple) \
+                    and why[0] == "needs_choice" \
+                    and await _offer_choice_menu(ctx, m, nc, "template",
+                                                 typed_args):
+                return None
             msg = why[1] if isinstance(why, tuple) else why
             return await refuse(ctx, f"❌ `{name}` refused the give: {msg}")
         coded = bool((tpl or {}).get(TEMPLATE_ON_GIVE_KEY))
@@ -15525,7 +16190,7 @@ for _subs, _usage, _desc in (
          "(`monsters/undead`; made if new); a name is unique across "
          "folders, so naming another folder than the one it is in is "
          "refused (`!template move`)."),
-        (("spawn",), "!template spawn <name> [<x> <y>] [in=<zone>] [fit=body|anchor] [near=<radius>] [count=<n>] [map=<map>] [id=<id>] [layers=<partial,...>] [set.<path>=<value> ...] [key=value ...]",
+        (("spawn",), "!template spawn <name> [<x> <y>] [in=<zone>] [fit=body|anchor] [near=<radius>] [count=<n>] [map=<map>] [id=<id>] [name=<name>] [layers=<partial,...>] [set.<path>=<value> ...] [answer=<pick> ...] [key=value ...]",
          "Spawn an entity template at a cell (near=: the nearest free cell "
          "within the radius), or with `in=<zone>` (x and y left out) on a "
          "random free spot of the zone, from the match's dice: fit=body "
@@ -15538,8 +16203,9 @@ for _subs, _usage, _desc in (
          "random spots of the zone: all or nothing, the "
          "reply says how many fit when they don't all. `set.<path>=<value>` "
          "words override the template's values for this spawn "
-         "(`set.team=red set.hp=20 set.name=\"Orc Chief\"`; `set.name` is "
-         "the display name, `set.facing` its facing, any other path a "
+         "(`set.team=red set.hp=20`; `name=\"Orc Chief\"` (or `set.name=`) "
+         "is the display name, `{n}` in it the copy's number under count=, "
+         "`set.facing` its facing, any other path a "
          "var): written before the unit spawns, as the template's own values are (no var hooks), on "
          "every copy of count=, the unit itself (never its parts). "
          "`layers=elite,burning` (#673) lays partial templates on the whole "
@@ -15549,13 +16215,17 @@ for _subs, _usage, _desc in (
          "are the args the template declares (`!template arg`); a template "
          "with on_spawn code (`!template on_spawn`) runs it on each new "
          "unit, one transaction with the spawn that a fail() refuses "
-         "whole. One template can cover a creature at every level: a "
+         "whole. The code may ask, as an action's body does (choose() and "
+         "its family: a class, a starting weapon, points to share): a menu "
+         "asks where the surface has one, `answer=<pick>` words answer "
+         "ahead in the order of the questions, the copies of count= one "
+         "after the other. One template can cover a creature at every level: a "
          "`level` arg and on_spawn code writing the stats from it "
          "(`entity[self].max_hp = 50 * args.level`). To pass a unit to "
          "another match or bot as JSON: `!template save <unit> <name>` and "
          "`!template show <name>` there, `!template import <name> <json>` "
          "and `!template spawn` here."),
-        (("give",), "!template give <partial> <unit> [path] [add] [key=value ...]",
+        (("give",), "!template give <partial> <unit> [path] [add] [answer=<pick> ...] [key=value ...]",
          "Build a partial template into a unit's var path (replacing what is "
          "there); the unit's own changes to it are recorded from then on. "
          "The path defaults to the template's own (`!template path`); "
@@ -15563,7 +16233,8 @@ for _subs, _usage, _desc in (
          "arg`). A template with on_give code (`!template on_give`) runs it "
          "for the give, one transaction a fail() refuses whole; the code "
          "builds the container with give_template(self, template_path, "
-         "template_name), so it can add to a stack the unit holds. With "
+         "template_name), so it can add to a stack the unit holds; it may "
+         "ask (choose()), `answer=<pick>` words answering ahead. With "
          "`add` (#673) the partial goes on the container already there as a "
          "layer: a flaming sword, an enchanted flaming sword. Later layers "
          "lie on top; a plain value replaces, and in a partial's data "
@@ -15592,7 +16263,7 @@ for _subs, _usage, _desc in (
          "an entity template's spawn (`!template spawn <name> <x> <y> "
          "level=2`, summon_template(..., args=)), read by its on_spawn "
          "code; a spawn arg can't take near / count / map / id / in / fit / "
-         "layers. An "
+         "layers / answer / name. An "
          "arg without a default must be given; naming an arg the "
          "template doesn't declare, or a value of the wrong type, is "
          "refused. Its saver or an administrator."),
@@ -16407,7 +17078,7 @@ async def cancel_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     lines = []
     for rid in picked:
         req = m.pop_pending_request(rid)
-        cmd = "!" + req["name"] + (" " + " ".join(req["args"]) if req["args"] else "")
+        cmd = _request_cmd(req)
         lines.append(f"↩ Withdrew `{rid}` (`{cmd}`).")
     return await ctx.send("\n".join(lines))
 
@@ -16448,9 +17119,16 @@ async def again_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # The replayed name became an alias of `again` after it was stored.
         raise VTTError("the command `!again` would repeat now runs `!again` "
                        "itself (an alias changed since you typed it).")
-    name, cargs = last
+    name, cargs, why = last
     if swaps:
         cargs = _again_swapped(name, list(cargs), swaps)
+    # `!again # <reason>` gives this run its own; else it keeps the one it
+    # was typed with (a batch's is its last line's).
+    why = COMMAND_REASON.get() or why
+    if why:
+        if cargs and isinstance(cargs[-1], Reason):
+            cargs = cargs[:-1]
+        cargs = list(cargs) + [Reason(why)]
     await ctx.send("🔁 `!" + name + (" " + " ".join(cargs) if cargs else "") + "`")
     # A fresh top-level run: its own gate, pause check, undo entry and
     # watcher poll, exactly as if retyped.
@@ -16509,8 +17187,8 @@ def _span_text(seconds: float) -> str:
 
 
 def _request_cmd(req: dict) -> str:
-    return "!" + req["name"] + (" " + " ".join(req["args"])
-                                if req["args"] else "")
+    """A queued or held command as it was typed, its reason included."""
+    return "!" + " ".join([req["name"]] + kept_words(req["args"], req))
 
 
 def _expired_lines(m: "Match", gone: List[dict]) -> List[str]:
@@ -16705,8 +17383,7 @@ def approval_waits(m: Any, req: dict) -> Optional[str]:
     import reactions
     if reactions.expired(m):
         return None
-    cmd = "!" + req["name"] + (" " + " ".join(req["args"])
-                               if req["args"] else "")
+    cmd = _request_cmd(req)
     return (f"⏳ `{req['id']}` (`{cmd}`, by {req['user_name']}) waits: a "
             f"reaction window is open (`!react` shows it), and this "
             f"command can't run under it. The request stays pending: "
@@ -16718,7 +17395,7 @@ async def _run_approved(req: dict, ctx: ReplyContext, mgr: MatchManager):
     approver is a host, so the gate lets it run directly; it snapshots
     and behaves like any host command. We announce the approval first so
     the command's own output follows it."""
-    cmd = "!" + req["name"] + (" " + " ".join(req["args"]) if req["args"] else "")
+    cmd = _request_cmd(req)
     await ctx.send(f"✅ Approved `{req['id']}` ({cmd}, by {req['user_name']}).")
     await run_approved_request(req, ctx, mgr)
 
@@ -16979,6 +17656,10 @@ async def _match_replay(ctx: ReplyContext, args: List[str],
     finally:
         _REPLAYING.reset(replaying)
         _REPLAY_SKIPS.reset(skips_token)
+    if _PLAYER_WRITES_SKIPPED in skips:
+        skips.remove(_PLAYER_WRITES_SKIPPED)
+        out.append("Left the player data alone: the recorded game changed "
+                   "it already.")
     if skips:
         out.append("Left the prefab library alone: skipped "
                    + ", ".join(dict.fromkeys(skips)) + ".")
@@ -17067,6 +17748,8 @@ def _rerun_refusal(name: str, args: List[str]) -> Optional[Refusal]:
             or name == "prefab" and sub not in ("stamp", "list", "show",
                                                 "trash", "folders"):
         why = f"the {name} library stays as it is now"
+    elif name == "edit" and "template" in editor.parse(args)[1]:
+        why = "the template library stays as it is now"
     if why is None:
         return None
     return Refusal(f"❌ Left out by the rerun: `!{name}"
@@ -17084,6 +17767,12 @@ def _rerun_own_part(name: str, args: List[str]) -> List[str]:
                                 for a in args[1:]):
         return list(args[:1]) + [a for a in args[1:] if str(a).lower()
                                  not in _SEARCH_SCOPE_WORDS]
+    if name == "edit":
+        # Stored over whatever the rebuilt match holds there, as a `def`.
+        n = next((i for i, a in enumerate(args)
+                  if str(a).lower().startswith("text=")), len(args))
+        return [a for i, a in enumerate(args) if i >= n
+                or not str(a).lower().startswith("was=")]
     return list(args)
 
 
@@ -17142,14 +17831,19 @@ def _rerun_live(before: Match, after: Match) -> None:
         if isinstance(views, dict)}
     after.channel_maps = {ck: mn for ck, mn in before.channel_maps.items()
                           if mn in after.maps}
+    after.channel_follow = dict(before.channel_follow)
     after.unit_focus = dict(before.unit_focus)
+    # Earlier versions of its definitions (#734): kept as an undo keeps them.
+    after.history.definitions = before.history.definitions
+    after.history._defs_seen = before.history._defs_seen
 
 
 # What a match just made may hold that differs from another made the same
 # way (its identity, its dice), or that the rerun carries itself.
 _RERUN_START_FREE = frozenset({
     "id", "name", "uid", "owner", "cohosts", "rng_seed", "rng_pos",
-    "bound_channels", "channel_views", "channel_maps", "unit_focus",
+    "bound_channels", "channel_views", "channel_maps", "channel_follow",
+    "unit_focus",
     "paused", "rules", "system_name", "system_backup"})
 
 
@@ -17405,6 +18099,7 @@ async def _match_trash_cmd(ctx: ReplyContext, args: List[str],
     m.bound_channels = {}
     m.channel_views = {}
     m.channel_maps = {}
+    m.channel_follow = {}
     if rec.get("journal"):
         j = Journal()
         j.segments = copy.deepcopy(rec["journal"])
@@ -17557,7 +18252,8 @@ async def _rerun_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                 skipped.append(f"#{n} `!{' '.join(toks)}`"[:80]
                                + " (needs another match)")
                 continue
-            bad = await _rerun_one(ctx, mgr, mid, nm, one, toks)
+            bad = await _rerun_one(ctx, mgr, mid, nm, one, toks,
+                                   (e.get("prefabs") or {}).get("players"))
             ran += 1
             if bad is not None:
                 refused.append(f"#{n} `!{' '.join(toks)}`"[:90] + " → "
@@ -17567,11 +18263,12 @@ async def _rerun_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
 
 
 async def _rerun_one(ctx: ReplyContext, mgr: MatchManager, mid: str,
-                     nm: Match, e: Dict[str, Any],
-                     toks: List[str]) -> Optional[str]:
+                     nm: Match, e: Dict[str, Any], toks: List[str],
+                     players: Any = None) -> Optional[str]:
     """Run one journaled command on the match a rerun rebuilds, as its
-    author in its channel, with the dice as they stood. The first refusal
-    or crash line it answered, else None."""
+    author in its channel, with the dice as they stood and the player data
+    it read then (`players`, #710). The first refusal or crash line it
+    answered, else None."""
     rng = e.get("rng")
     if isinstance(rng, list) and len(rng) >= 2:
         _replay_rng(nm, rng[:2])
@@ -17593,6 +18290,7 @@ async def _rerun_one(ctx: ReplyContext, mgr: MatchManager, mid: str,
         if isinstance(roles, list) else ()
     cache_token = PARTIAL_CACHE.set({})
     once_token = WARNED_ONCE.set(set())
+    pf_token = PREFAB_REPLAY.set({"players": players} if players else None)
     ab_token = APPROVED_BY.set(
         str(e["approved_by"]) if e.get("approved_by") else None)
     # An approved menu's pick (L130) ran unasked as its picker.
@@ -17601,10 +18299,11 @@ async def _rerun_one(ctx: ReplyContext, mgr: MatchManager, mid: str,
         if e.get("approved_by") else None)
     try:
         with _channel_pointed_at(mgr, rctx.channel_key, mid):
-            await registry.run(toks[0], toks[1:], rctx, mgr)
+            await registry.run(toks[0], kept_words(toks, e)[1:], rctx, mgr)
     finally:
         MENU_APPROVAL.reset(ma_token)
         APPROVED_BY.reset(ab_token)
+        PREFAB_REPLAY.reset(pf_token)
         PARTIAL_CACHE.reset(cache_token)
         WARNED_ONCE.reset(once_token)
     return next((r for r in rctx.replies
@@ -17880,7 +18579,8 @@ async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                     if e.get("approved_by") else None)
                 try:
                     with _channel_pointed_at(mgr, rctx.channel_key, mid):
-                        await registry.run(toks[0], toks[1:], rctx, mgr)
+                        await registry.run(
+                            toks[0], kept_words(toks, e)[1:], rctx, mgr)
                 finally:
                     MENU_APPROVAL.reset(ma_token)
                     APPROVED_BY.reset(ab_token)
@@ -17973,6 +18673,7 @@ async def _replay_system_settle(ctx: ReplyContext, mgr: MatchManager,
     cmd = [str(w) for w in (e.get("cmd") or ["system"])]
     rctx = _ReplayCtx(ctx, str(e.get("ch") or ctx.channel_key),
                       e.get("uid"), str(e.get("by") or ""))
+    why_token = COMMAND_REASON.set(str(e["why"]) if e.get("why") else None)
     with _channel_pointed_at(mgr, rctx.channel_key, mid):
         try:
             await _close_unanswered_window(rctx, mgr, cmd[0], cmd[1:])
@@ -17992,6 +18693,8 @@ async def _replay_system_settle(ctx: ReplyContext, mgr: MatchManager,
             _release_holds(mgr.matches.get(mid))
         except VTTError:
             pass
+        finally:
+            COMMAND_REASON.reset(why_token)
 
 
 class _HolderCtx:
@@ -18049,6 +18752,21 @@ class _RequesterChannelCtx:
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
+
+
+class _BothChannelsCtx:
+    """A run whose text goes to two channels (#708): `there`, which also
+    gets its menus and images, and the GM channel it was approved in."""
+
+    def __init__(self, there: ReplyContext, here: ReplyContext):
+        self._there, self._here = there, here
+
+    async def send(self, message: str) -> None:
+        await self._there.send(message)
+        await self._here.send(message)
+
+    def __getattr__(self, name):
+        return getattr(self._there, name)
 
 
 _NOTHING_TO_UNDO = (
@@ -18119,6 +18837,18 @@ async def run_approved_request(req: dict, ctx: ReplyContext,
                        f"{undone[0]}, and it counts back from the newest: it "
                        f"would undo something else, so it doesn't run.")
         return
+    said_in = None
+    if m is not None and ch != ctx.channel_key \
+            and ctx.channel_key in m.gm_channels():
+        # #708: approved in the GM channel, its replies, menus and images
+        # go to the channel it was asked in; the hosts read the text too.
+        go_there = getattr(ctx, "in_channel", None)
+        said_in = go_there(ch) if callable(go_there) else None
+        if said_in is not None:
+            await said_in.send(f"✅ {ctx_user_name(ctx) or 'A host'} approved "
+                               f"`{_request_cmd(req)}` (by "
+                               f"{req.get('user_name')}).")
+            ctx = _BothChannelsCtx(said_in, ctx)
     # The approver's authority in the requester's channel, credited to the
     # requester, the approver named beside it (L58, user call).
     run_ctx = _RequesterChannelCtx(ctx, ch, req.get("user_name")
@@ -18140,8 +18870,12 @@ async def run_approved_request(req: dict, ctx: ReplyContext,
         # request's match (a button click used to re-point it mid-batch).
         async with holding_command_lock(mgr, run_ctx):
             with _channel_pointed_at(mgr, ch, req.get("match_id")):
-                await registry.run(req["name"], req["args"], run_ctx, mgr)
+                await registry.run(req["name"],
+                                   kept_words(req["args"], req), run_ctx, mgr)
     finally:
+        flush = getattr(said_in, "flush_dropped", None)
+        if callable(flush):
+            await flush()
         APPROVED_REQUEST.reset(ar_token)
         APPROVED_BY.reset(ab_token)
         _RUN_DEPTH.reset(depth)
@@ -18181,7 +18915,7 @@ async def deny_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if await return_help_if_not_enough_args(ctx, args, 1, "deny"):
         return
     target = _request_id(args[0])
-    reason = _typed_text(args[1:])
+    reason = _said_reason(args[1:])
     gone = m.expire_pending_requests()
     if target.lower() == "all":
         n = len(m.pending_requests)
@@ -18731,9 +19465,19 @@ async def _system_undo(ctx: ReplyContext, args: List[str], mgr: MatchManager):
              for eid, e in m.entities.items()}
     notes = _switch_systems(mgr, target, after, "undo")
     # The prefabs saved under a system whose rename goes follow it back.
+    # A custom rule's rename (#715) taken back: the matches' formulas it
+    # rewrote read the rule by its old name again.
     for s in reversed(hist[-n:]):
-        for old, new in reversed(s.get("renames") or []):
-            notes += _prefabs_follow_system(mgr, new, old)[1]
+        for old, new, *home in reversed(s.get("renames") or []):
+            if not home:
+                notes += _prefabs_follow_system(mgr, new, old)[1]
+                continue
+            holder = mgr.systems.get(home[0])
+            if holder is not None and old in holder.custom_rules:
+                on = {x.name for x in _custom_holders(mgr, holder, old)}
+                notes += [ln for ln in _fi_server_follow(
+                    ctx, mgr, "custom rule", new, old, only=on,
+                    library=False) if not ln.startswith("No stored formula")]
     del hist[-n:]
     mgr._skip_system_step = True
     lines = [f"↩️ Undid {n} server-wide edit(s):"] + undone
@@ -18805,10 +19549,15 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if groups.get(x.name):
                 parts.append(f"**Rules inherited from `{x.name}`:**\n"
                              + "\n".join(groups[x.name]))
+        block = _custom_rules_block(mgr, s)
+        if block:
+            parts.append("\n".join(block))
         parts.append("**Engine defaults:**\n"
                      + ("\n".join(groups.get(None, [])) or "(none)"))
         libs = []
         for kind in SYSTEM_LIBRARIES:
+            if kind == "custom_rules":
+                continue                # listed in full above
             eff = mgr.system_library(s, kind)
             own = getattr(s, kind)
             hidden = s.removed.get(kind) or []
@@ -18821,7 +19570,10 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send("\n\n".join(parts))
 
     if sub == "rules":
+        _check_tail(args, 2, (), "!system rules [<system>]")
         lines: List[str] = []
+        shown = mgr.get_system(args[1]) if len(args) > 1 else \
+            _channel_system(ctx, mgr)
         for k in sorted(RULES_REGISTRY.keys()):
             spec = RULES_REGISTRY[k]
             schema = spec["schema"]
@@ -18839,7 +19591,10 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             lines.append(
                 f"- `{k}` — {desc} (type: {t}{extra}; default: {default_val!r})"
             )
-        return await ctx.send("**All rules**\n" + ("\n".join(lines) or "(none)"))
+        own = _custom_rules_block(mgr, shown) if shown is not None else []
+        return await ctx.send("\n".join(
+            own + (["**The engine's rules**"] if own else ["**All rules**"])
+            + (lines or ["(none)"])))
     if sub == "new":
         if await return_help_if_not_enough_args(ctx, args, 2, "system", "new"):
             return
@@ -18906,9 +19661,24 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return
         name, spec = args[1], args[2]
         s = mgr.get_system(name)
+        own_key = mgr.rule_key(s, spec)
+        if own_key is not None and own_key.startswith(CUSTOM_RULE_PREFIX):
+            if not mgr.system_unset(s, own_key):
+                raise VTTError(f"`{name}` doesn't set "
+                               f"{_rule_label(mgr, s, own_key)} itself.")
+            refreshed = mgr.refresh_match_rules(name, [])
+            src = mgr.system_value_source(s, own_key)
+            return await ctx.send(
+                f"`{name}`: {_rule_label(mgr, s, own_key)} "
+                + (f"now inherited from `{src}`" if src else
+                   "back to its default")
+                + f" (`{brief_value(mgr.system_value(s, own_key))}`)"
+                + (f" (refreshed {refreshed} live match"
+                   f"{'es' if refreshed != 1 else ''})" if refreshed else "")
+                + ".")
         key, colon, entry = spec.partition(":")
         if key not in RULES_REGISTRY and key not in SYSTEM_LIBRARIES:
-            near = near_rules(key)
+            near = near_rules(key, own=mgr.system_library(s, "custom_rules"))
             raise VTTError(f"`{key}` isn't a gamerule or a library "
                            f"({', '.join(SYSTEM_LIBRARIES)})."
                            + (f" Did you mean {', '.join(f'`{n}`' for n in near)}?"
@@ -18934,6 +19704,8 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if problems:
             _apply_server_state(mgr, pre_server)
             raise VTTError(" ".join(problems))
+        if key == "custom_rules":
+            _drop_custom_values(mgr, s)
         notes = []
         refreshed = mgr.refresh_match_rules(name, notes)
         notes += _size_rule_notes(mgr, size_before)
@@ -18957,6 +19729,9 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 4, "system", "set"):
             return
         name, key, raw_value = args[1], args[2], args[3]
+        own_key = mgr.rule_key(mgr.get_system(name), key)
+        if own_key is not None and own_key.startswith(CUSTOM_RULE_PREFIX):
+            return await _set_custom_rule(ctx, mgr, name, own_key, raw_value)
 
         # Normalize `\n`/`\t` so a formula-body rule (status_tick_formula,
         # default_kill/revive_function_effects, ...) or a multi-line format
@@ -18967,7 +19742,9 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                                           code=key in FORMULA_RULES)
         # hard block unknown keys (also guards against keys that exist in DEFAULT_SYSTEM_SETTINGS
         # but we haven't made safe yet)
-        value = _coerce_rule_value(key, raw_value)
+        value = _coerce_rule_value(
+            key, raw_value,
+            own=mgr.system_library(mgr.get_system(name), "custom_rules"))
     
         # optional: ensure the key exists in defaults too, so saves show a stable shape
         if key not in DEFAULT_SYSTEM_SETTINGS:
@@ -18990,9 +19767,13 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         refreshed = mgr.refresh_match_rules(name, notes)
         notes += _size_rule_notes(mgr, size_before)
         suffix = f" (refreshed {refreshed} live match{'es' if refreshed != 1 else ''})" if refreshed else ""
+        need = (mgr.rule_need(s, key)
+                if value != RULES_REGISTRY[key]["default"] else None)
         return await ctx.send("\n".join(
             [f"`{name}`.{key} = {value!r}{suffix}"]
             + ([warn] if warn else []) + ([moved_line] if moved_line else [])
+            + ([f"ℹ️ `{key}` does nothing yet: it needs {need}."]
+               if need else [])
             + [f"⚠️ {n}" for n in notes]))
 
     # ---- system access <system> <set|clear|list> ---------------------
@@ -19128,10 +19909,18 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 2, "system", "lint"):
             return
         return await ctx.send(_system_lint(mgr, mgr.get_system(args[1])))
+    if sub == "tryout":
+        return await _system_tryout(ctx, args, mgr)
     if sub == "history":
         return await _system_history(ctx, args, mgr)
     if sub == "undo":
         return await _system_undo(ctx, args, mgr)
+
+    # ---- system <library> history|revert <system> <name> [<n>] ----------
+    if len(args) > 1 and args[1].lower() in _DEF_HISTORY \
+            and sub in _SYSTEM_DEF_LIBS:
+        return await _system_def_history(ctx, mgr, args,
+                                         _SYSTEM_DEF_LIBS[sub])
 
     # ---- system tile / func <action> <system> ... ----------------------
     # The system's tile template and formula function libraries, edited in
@@ -19155,6 +19944,10 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await _system_labels(ctx, args, mgr)
     if sub == "schema":
         return await _system_schema(ctx, args, mgr)
+    if sub == "rule":
+        return await _system_rule(ctx, args, mgr)
+    if sub == "data":
+        return await _system_data(ctx, args, mgr)
     if sub == "modgroup":
         return await _system_modgroup(ctx, args, mgr)
     if sub == "linekind":
@@ -19403,11 +20196,14 @@ def _system_diff(ctx: ReplyContext, mgr: MatchManager, a: Any,
     if a.name == b.name:
         return f"`{a.name}` is the same system."
     rules = []
-    for k in sorted(RULES_REGISTRY):
+    both = [k for k in mgr.rule_keys(a) if k in set(mgr.rule_keys(b))]
+    for k in both:
         va, vb = mgr.system_value(a, k), mgr.system_value(b, k)
         if not same_value(va, vb):
+            what = (f"`{k[len(CUSTOM_RULE_PREFIX):]}` (custom rule)"
+                    if k.startswith(CUSTOM_RULE_PREFIX) else f"`{k}`")
             rules.append(
-                f"- `{k}`: `{a.name}` = `{_rule_value_text(ctx, mgr, k, va, 40)}` "
+                f"- {what}: `{a.name}` = `{_rule_value_text(ctx, mgr, k, va, 40)}` "
                 f"({_source_label(mgr, a, k)}), `{b.name}` = "
                 f"`{_rule_value_text(ctx, mgr, k, vb, 40)}` "
                 f"({_source_label(mgr, b, k)})")
@@ -19493,7 +20289,8 @@ _MENTION_KINDS = {"map": "map", "tile template": "tile_template",
                   "zone": "zone", "zone definition": "zone_def",
                   "status": "status", "macro": "macro", "table": "table",
                   "function": "function", "template": "template",
-                  "prefab": "prefab", "selector": "selector"}
+                  "prefab": "prefab", "selector": "selector",
+                  "custom rule": "rule"}
 
 
 def _system_lint(mgr: MatchManager, s: Any) -> str:
@@ -19615,6 +20412,19 @@ def _system_lint(mgr: MatchManager, s: Any) -> str:
         warn += [f"⚠️ match `{m.id}`: {t} (`!system schema list {s.name}`)"
                  for t in m.schema_violations()]
     warn += _lint_sizes(matches)
+    # #717: the rules it sets itself that another rule switches off.
+    for key, rule in by_name(s.settings.items()):
+        spec = RULES_REGISTRY.get(key)
+        if spec is None or rule.value == spec["default"]:
+            continue
+        need = mgr.rule_need(s, key)
+        if need is not None:
+            warn.append(f"⚠️ rule `{key}` is set and does nothing: it needs "
+                        f"{need}")
+    # #698: pictures the system names that this server lacks.
+    warn += [f"⚠️ no picture {ln}" for ln in sprite_files.missing_lines(
+        sprite_files.missing(sprite_files.loader_of(mgr),
+                             sprite_files.wanted_by_system(mgr, s)))]
     head = (f"🔍 `{s.name}` and its {len(matches)} match"
             f"{'es' if len(matches) != 1 else ''}: {n} formula slot(s) "
             f"checked")
@@ -19749,6 +20559,8 @@ def _lint_undeclared_tags(mgr: MatchManager, s: Any,
                  extra=(tvar,))
         for team, d in sorted(m.team_data.items(), key=lambda kv: str(kv[0])):
             look(f"{at} team `{team}`", d)
+        for g, d in by_name(m.group_data.items()):
+            look(f"{at} group `{g}`", d)
         for kind, what in (("status_definitions", "status"),
                            ("zone_definitions", "zone definition")):
             for name, d in by_name(getattr(m, kind).items()):
@@ -19775,6 +20587,337 @@ def _lint_undeclared_tags(mgr: MatchManager, s: Any,
                    + (f" (+{len(places) - 3} more)" if len(places) > 3
                       else ""))
     return out
+
+
+def _store_definition(m: Match, lib: str, name: str, new: Any,
+                      author: Optional[str] = None) -> List[str]:
+    """Put definition `new` (a library entry as the match holds one) in the
+    place of `name` in match `m`'s library `lib`, with the player who wrote
+    it (None: a host's). Returns the log of what it changed on the board."""
+    if lib == "watchers":
+        # Armed from now, as `!watch add` (its edge state starts over).
+        m.add_watcher(name, **watcher_add_args(new))
+        return []
+    getattr(m, lib)[name] = new
+    authors = {"aliases": m.alias_authors, "macros": m.macro_authors,
+               "formula_functions": m.func_authors}.get(lib)
+    if authors is not None:
+        authors.pop(name, None)
+        if author is not None:
+            authors[name] = author
+    # A lower max_level lowers live instances, as `!status maxlevel` does.
+    return m.recap_status(name) if lib == "status_definitions" else []
+
+
+# ---- earlier versions of definitions (#734) ---------------------------------
+def _match_definitions(m: Match) -> Dict[str, Dict[str, Any]]:
+    """Match `m`'s definitions of the kinds that keep earlier versions:
+    library -> name -> {"data", "author"}, the data as stored in a file."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for lib in DEFINITION_KINDS:
+        authors = {"macros": m.macro_authors,
+                   "formula_functions": m.func_authors}.get(lib) or {}
+        out[lib] = {
+            n: {"data": (watcher_definition(d) if lib == "watchers" else
+                         d.to_dict() if hasattr(d, "to_dict") else d),
+                "author": authors.get(n)}
+            for n, d in getattr(m, lib).items()}
+    return out
+
+
+def _watch_definitions(mgr: MatchManager, mid: Optional[str]) -> None:
+    """A command may change match `mid`: what it replaces among its
+    definitions is kept at the command's end (_keep_definitions)."""
+    m = mgr.matches.get(mid) if mid is not None else None
+    if m is None:
+        return
+    mgr._defs_watched.add(mid)
+    if m.history._defs_seen is None:
+        m.history._defs_seen = jcopy(_match_definitions(m))
+
+
+def _definition_meta() -> Dict[str, Any]:
+    why = COMMAND_REASON.get()
+    return {"by": COMMAND_USER.get() or "", "at": _now_iso(),
+            **({"why": why} if why else {})}
+
+
+def _keep_definitions(mgr: MatchManager) -> None:
+    """After a typed command: the definitions it replaced or removed on the
+    matches it ran on join their earlier versions (#734)."""
+    for mid in mgr._defs_watched:
+        m = mgr.matches.get(mid)
+        if m is None:
+            continue
+        h, now = m.history, _match_definitions(m)
+        if h._defs_seen is None:
+            h._defs_seen = jcopy(now)       # made or rebuilt just now
+        elif not same_value(h._defs_seen, now):
+            now = jcopy(now)
+            h.definitions.record(
+                h._defs_seen, now, _definition_meta(),
+                int(m.rules.get("definition_history_limit", 10)),
+                int(m.rules.get("definition_history_total", 500)))
+            h._defs_seen = now
+    mgr._defs_watched = set()
+
+
+def _state_definition(systems: Dict[str, Any], sname: str, lib: str,
+                      name: str) -> Any:
+    """Entry `name` of library `lib` as system `sname` of a server state
+    reads it (its own, or the nearest one it inherits); None without one."""
+    seen: Set[str] = set()
+    while sname in systems and sname not in seen:
+        seen.add(sname)
+        s = systems[sname]
+        if name in (s.get(lib) or {}):
+            return s[lib][name]
+        if name in ((s.get("removed") or {}).get(lib) or ()):
+            return None
+        sname = s.get("parent")
+    return None
+
+
+def _keep_system_definitions(mgr: MatchManager, pre: Dict[str, Any],
+                             post: Dict[str, Any],
+                             renames: List[List[str]]) -> None:
+    """_keep_definitions for the systems, from the server state before and
+    after a command. A system's own edits only: an inherited entry's
+    versions stand on the system it comes from."""
+    ps, qs = pre.get("systems") or {}, post.get("systems") or {}
+    log = mgr.definition_log
+    came_from = {}
+    for r in renames:
+        if len(r) == 2:
+            came_from[r[1]] = came_from.pop(r[0], r[0])
+            log.follow_home(r[0], r[1])
+    for sname in ps:
+        if sname not in qs and sname not in came_from.values():
+            log.follow_home(sname, None)
+    for sname, q in qs.items():
+        old = came_from.get(sname, sname)
+        p = ps.get(old)
+        if p is None or p == q or sname not in mgr.systems:
+            continue
+        was: Dict[str, Dict[str, Any]] = {}
+        now: Dict[str, Dict[str, Any]] = {}
+        for lib in DEFINITION_KINDS:
+            a, b = p.get(lib) or {}, q.get(lib) or {}
+            ra = set((p.get("removed") or {}).get(lib) or ())
+            rb = set((q.get("removed") or {}).get(lib) or ())
+            names = {n for n in set(a) | set(b)
+                     if not same_value(a.get(n), b.get(n))} | (ra ^ rb)
+            for n in names:
+                x = _state_definition(ps, old, lib, n)
+                y = _state_definition(qs, sname, lib, n)
+                if x is not None:
+                    was.setdefault(lib, {})[n] = {"data": x}
+                if y is not None:
+                    now.setdefault(lib, {})[n] = {"data": y}
+        if was:
+            s = mgr.systems[sname]
+            log.record(was, now, _definition_meta(),
+                       int(mgr.system_value(s, "definition_history_limit")),
+                       int(mgr.system_value(s, "definition_history_total")),
+                       home=sname)
+
+
+_DEF_HISTORY = ("history", "revert")
+
+
+def _fenced(text: str) -> str:
+    return f"```\n{text}\n```"
+
+
+# `!system <word> history`: the word -> the library.
+_SYSTEM_DEF_LIBS = {
+    "func": "formula_functions", "status": "status_definitions",
+    "zone": "zone_definitions", "table": "tables", "macro": "macros",
+    "watch": "watchers", "tile": "tile_templates"}
+
+
+def _definition_text(lib: str, data: Any) -> str:
+    """One version of a definition in full."""
+    if FORMULA_TEXT_HIDDEN.get():
+        return HIDDEN_FORMULA_TEXT
+    if lib == "formula_functions":
+        fn = FormulaFunction.from_dict(data)
+        return f"`{fn.signature()}`\n" + _fenced(fn.body)
+    if lib in ("tables", "macros"):
+        d = entry_description(data)
+        return _fenced(entry_body(data)) + (f"\n{d}" if d else "")
+    return _fenced(json.dumps(data, indent=1, ensure_ascii=False))
+
+
+_TEXT_DEFINITIONS = ("formula_functions", "tables", "macros", "watchers")
+
+
+def _definition_line(lib: str, name: str, data: Any, now: Any = None) -> str:
+    """Definition `data` on one line: a text kind's text; another kind's
+    fields that differ from `now` (value then → value now), or, without a
+    `now`, the fields it fills."""
+    if FORMULA_TEXT_HIDDEN.get():
+        return HIDDEN_FORMULA_TEXT
+    if lib == "formula_functions":
+        fn = FormulaFunction.from_dict(data)
+        return f"`{fn.signature()}` → `{_clip(_one_line(fn.body), 80)}`"
+    if lib in _TEXT_DEFINITIONS or now is not None:
+        text = _sync_change(lib, name, None if lib in _TEXT_DEFINITIONS
+                            else data, _definition_object(
+                                lib, data if lib in _TEXT_DEFINITIONS
+                                else now))
+        return re.sub(r"^\s*`[^`]*`: ", "", text)
+    return "`" + _clip(json.dumps({k: v for k, v in data.items()
+                                   if v not in (None, "", [], {}, 0, False)},
+                                  ensure_ascii=False), 120) + "`"
+
+
+def _one_line(text: str) -> str:
+    return " ⏎ ".join(str(text).split("\n"))
+
+
+def _definition_object(lib: str, data: Any) -> Any:
+    """A definition's stored data as the match's library holds it."""
+    if lib == "formula_functions":
+        return FormulaFunction.from_dict(data)
+    if lib == "tile_templates":
+        return SpecialTileTemplate.from_dict(data)
+    if lib == "zone_definitions":
+        return normalize_zone_def(data)
+    if lib == "watchers":
+        return watcher_definition(data)
+    return jcopy(data)
+
+
+def _definition_version(log: DefinitionLog, home: str, lib: str, name: str,
+                        now: Dict[str, Any], words: List[str], limit: int,
+                        usage: str) -> Tuple[List[Dict[str, Any]], int]:
+    """(the kept versions of `name`, newest first; the number typed or 0)."""
+    _check_tail(words, 1, (), usage)
+    kind = DEFINITION_KINDS[lib]
+    found = log.versions(home, lib, name)
+    n = _parse_count(words[0], usage) if words else 0
+    if not found:
+        known = log.names(home, lib)
+        near = near_names(name, known + list(now), 60)
+        if name not in now:
+            raise NotFound(
+                f"No {kind} `{name}`, and no earlier version of one."
+                + (" Did you mean " + ", ".join(f"`{x}`" for x in near[:3])
+                   + "?" if near else ""))
+        raise NotFound(
+            f"No earlier version of {kind} `{name}` is kept"
+            + (" (the rule definition_history_limit is 0)." if limit <= 0
+               else ": it hasn't changed since it was made."))
+    if n > len(found):
+        raise NotFound(f"Only {len(found)} earlier version(s) of {kind} "
+                       f"`{name}` are kept.")
+    return found, n
+
+
+def _definition_history_text(log: DefinitionLog, home: str, lib: str,
+                             name: str, now: Dict[str, Any],
+                             words: List[str], limit: int, cmd: str) -> str:
+    """`<cmd> history <name> [<n>]`: the versions, or one beside the
+    definition as it stands. `now`: name -> data of the library."""
+    kind = DEFINITION_KINDS[lib]
+    found, n = _definition_version(log, home, lib, name, now, words, limit,
+                                   f"{cmd} history <name> [<n>]")
+    where = f"{home} {name}" if home else name
+    text = lib in _TEXT_DEFINITIONS
+
+    def when(e: Dict[str, Any]) -> str:
+        return (f"until {e['at']}, {e.get('how', 'changed')}"
+                + (f" by {e['by']}" if e.get("by") else "")
+                + (f" # {e['why']}" if e.get("why") else ""))
+    if n:
+        e = found[n - 1]
+        if name not in now:
+            than = f"**Now:** {kind} `{name}` is removed."
+        elif text:
+            than = "**Now:**\n" + _definition_text(lib, now[name])
+        else:
+            than = ("**Then → now:** "
+                    + _definition_line(lib, name, e["data"], now[name]))
+        return "\n".join([
+            f"**{kind} `{name}`, version {n}** ({when(e)}):",
+            _definition_text(lib, e["data"]), than,
+            f"`{cmd} revert {where} {n}` brings version {n} back."])
+    lines = [f"**{kind} `{name}`**: {len(found)} earlier version(s), newest "
+             f"first" + ("; it is removed now." if name not in now else
+                         "." if text else
+                         ", each with what differs (then → now).")]
+    lines += [f"{i}. {_definition_line(lib, name, e['data'], now.get(name))}"
+              f" ({when(e)})" for i, e in enumerate(found, 1)]
+    lines.append(f"`{cmd} history {where} <n>` prints one in full, "
+                 f"`{cmd} revert {where} [<n>]` brings one back.")
+    return "\n".join(lines)
+
+
+async def _match_def_history(ctx: ReplyContext, m: Match, args: List[str],
+                             lib: str, cmd: str) -> Any:
+    """`!func history|revert <name> [<n>]` and its twins on a match."""
+    action = args[0].lower()
+    if len(args) < 2:
+        raise VTTError(f"Usage: `{cmd} {action} <name> [<n>]`.")
+    name, words = args[1], args[2:]
+    now = {n: r["data"] for n, r in _match_definitions(m)[lib].items()}
+    log = m.history.definitions
+    limit = int(m.rules.get("definition_history_limit", 10))
+    if action == "history":
+        return await ctx.send(_definition_history_text(
+            log, "", lib, name, now, words, limit, cmd))
+    kind = {"macros": "macro", "formula_functions": "func"}.get(lib)
+    if kind is not None:
+        _check_owner(m, kind, name, ctx)
+    found, n = _definition_version(log, "", lib, name, now, words, limit,
+                                   f"{cmd} revert <name> [<n>]")
+    e = found[(n or 1) - 1]
+    if (jstate := _JOURNAL_AS_STATE.get()) is not None:
+        jstate[0] = True    # a replay keeps no versions from before it
+    hook_log = _store_definition(m, lib, name,
+                                 _definition_object(lib, e["data"]),
+                                 e.get("author"))
+    return await ctx.send("\n".join(
+        [_reverted_line(lib, name, e, n or 1, now.get(name))] + hook_log))
+
+
+def _reverted_line(lib: str, name: str, e: Dict[str, Any], n: int,
+                   was: Any) -> str:
+    kind = DEFINITION_KINDS[lib]
+    if was is None:
+        return (f"↩️ Brought back {kind} `{name}`, version {n}: "
+                + _definition_line(lib, name, e["data"]))
+    return (f"↩️ {kind.capitalize()} `{name}` is version {n} again: "
+            + (f"{_definition_line(lib, name, e['data'])}; it was "
+               f"{_definition_line(lib, name, was)}"
+               if lib in _TEXT_DEFINITIONS else
+               _definition_line(lib, name, was, e["data"])) + ".")
+
+
+async def _system_def_history(ctx: ReplyContext, mgr: MatchManager,
+                              args: List[str], lib: str) -> Any:
+    """`!system <func|status|...> history|revert <system> <name> [<n>]`."""
+    sub, action = args[0].lower(), args[1].lower()
+    if len(args) < 4:
+        raise VTTError(f"Usage: `!system {sub} {action} <system> <name> "
+                       f"[<n>]`.")
+    s, name, words = mgr.get_system(args[2]), args[3], args[4:]
+    now = mgr.system_library(s, lib)
+    cmd = f"!system {sub}"
+    limit = int(mgr.system_value(s, "definition_history_limit"))
+    if action == "history":
+        return await ctx.send(_definition_history_text(
+            mgr.definition_log, s.name, lib, name, now, words, limit, cmd))
+    found, n = _definition_version(
+        mgr.definition_log, s.name, lib, name, now, words, limit,
+        f"{cmd} revert <system> <name> [<n>]")
+    e, was = found[(n or 1) - 1], jcopy(now.get(name))
+    now[name] = jcopy(e["data"])
+    mgr.system_library_write(s, lib, now)
+    return await ctx.send(
+        _reverted_line(lib, name, e, n or 1, was)
+        + f"\nNew matches of `{s.name}` get it; live ones with `!match sync`.")
 
 
 def _sync_change(lib_name: str, name: str, old: Any, new: Any) -> str:
@@ -20823,6 +21966,533 @@ async def _system_schema(ctx: ReplyContext, args: List[str],
         _system_deleted_line(mgr, s, kind, "var schema", k) for k in gone))
 
 
+# ---- custom gamerules (#715) and rulebook data (#716) ----------------------
+
+_SYSTEM_RULE_USAGE = (
+    "!system rule <new <system> <name> <type> default=<value> [min=<n>] "
+    "[max=<n>] [choices=<a,b>] [params=<params>] [desc=<text>] | "
+    "edit <system> <name> <option=value ...> | "
+    "list <system> | show <system> <name> | "
+    "rename <system> <name> <new_name> [templates=yes] | "
+    + " | ".join(f"{d} <system> <name> [confirm]"
+                 for d in _SYSTEM_LIB_DELETES) + ">")
+_SYSTEM_DATA_USAGE = (
+    "!system data <set <system> <path> <value ...> | unset <system> "
+    "<path ...> | get <system> <path> | list <system> [<path>] | "
+    "private <system> <path> [on|off]>")
+_CUSTOM_TYPE_WORDS = {"integer": "int", "whole": "int", "number": "float",
+                      "decimal": "float", "boolean": "bool", "yesno": "bool",
+                      "str": "text", "string": "text", "program": "formula",
+                      "expression": "formula"}
+_RULE_OPTIONS = ("type", "default", "min", "max", "choices", "params",
+                 "desc", "description")
+
+
+def _custom_home(mgr: MatchManager, s: Any, name: str) -> str:
+    """The system declaring custom rule `name` as `s` reads it."""
+    for x in reversed(mgr.system_chain(s)):
+        if name in x.custom_rules:
+            return x.name
+    return s.name
+
+
+def _rule_label(mgr: MatchManager, s: Any, key: str) -> str:
+    """Rule `key` as replies name it: an engine rule by its name, a custom
+    one (#715) with the system it belongs to."""
+    if not key.startswith(CUSTOM_RULE_PREFIX):
+        return f"`{key}`"
+    name = key[len(CUSTOM_RULE_PREFIX):]
+    return f"`{name}` (custom rule of `{_custom_home(mgr, s, name)}`)"
+
+
+def _custom_clash(mgr: MatchManager, s: Any, name: str) -> str:
+    """The ⚠️ of a custom rule an engine rule shares its name with (user
+    call: both stay, and the custom one is read until it is renamed)."""
+    if name not in RULES_REGISTRY:
+        return ""
+    return (f"⚠️ The engine has a rule `{name}` too. Formulas, `!help rule` "
+            f"and `!system set` read the custom one until it is renamed: "
+            f"`!system rule rename {_custom_home(mgr, s, name)} {name} "
+            f"<new_name>`.")
+
+
+def _allowed_text(schema: Dict[str, Any], hi: Any = None) -> str:
+    """What values a rule's schema takes, for `!help rule` and the lists."""
+    t = schema.get("type")
+    allowed = {"number": "a number", "int": "int", "str": "text"}.get(t, t)\
+        or "?"
+    if t == "enum":
+        allowed += ": " + ", ".join(sorted(schema.get("choices", [])))
+    elif schema.get("choices"):
+        allowed += ": " + ", ".join(schema["choices"])
+    elif t in ("int", "number") and ("min" in schema or "max" in schema):
+        lo = schema.get("min")
+        hi = schema.get("max") if hi is None else hi
+        allowed += (f", {lo}" + (f"-{hi}" if hi is not None else " or more")
+                    if lo is not None else f", at most {hi}")
+        if schema.get("unlimited"):
+            allowed += " (-1 = unlimited)"
+    return allowed
+
+
+def _custom_type_text(spec: Dict[str, Any]) -> str:
+    if spec["type"] == "formula":
+        return ("a formula" + (f" of ({spec['params']})"
+                               if spec.get("params") else ""))
+    text = _allowed_text(custom_rule_schema(spec))
+    return "a whole number" + text[3:] if spec["type"] == "int" else text
+
+
+def _rule_shown(value: Any, spec: Dict[str, Any], width: int = 80) -> str:
+    """A custom rule's value as a reply prints it."""
+    if spec["type"] == "formula" and FORMULA_TEXT_HIDDEN.get():
+        return HIDDEN_FORMULA_TEXT
+    return _clip(repr(value), width)
+
+
+def _custom_rule_line(mgr: MatchManager, s: Any, name: str,
+                      spec: Dict[str, Any]) -> str:
+    key = CUSTOM_RULE_PREFIX + name
+    src = mgr.system_value_source(s, key)
+    home = _custom_home(mgr, s, name)
+    where = ("default" if src is None else "set here" if src == s.name
+             else f"set by `{src}`")
+    return (f"- `{name}` = `{_rule_shown(mgr.system_value(s, key), spec)}` "
+            f"({where})"
+            + (f" — {spec['description']}" if spec.get("description") else "")
+            + f" ({_custom_type_text(spec)}; default "
+              f"`{_rule_shown(spec['default'], spec, 40)}`"
+            + (f"; from `{home}`" if home != s.name else "") + ")"
+            + ("\n  " + _custom_clash(mgr, s, name)
+               if name in RULES_REGISTRY else ""))
+
+
+def _custom_rules_block(mgr: MatchManager, s: Any) -> List[str]:
+    """The custom rules of `s` under a heading of their own, [] for none."""
+    lib = mgr.system_library(s, "custom_rules")
+    hidden = _system_hidden_line(s, "custom_rules")
+    if not lib and not hidden:
+        return []
+    return ([f"**Custom rules of `{s.name}`:**"]
+            + [_custom_rule_line(mgr, s, n, lib[n]) for n in by_name(lib)]
+            + hidden)
+
+
+def _rule_options(words: List[str]) -> Dict[str, str]:
+    """`key=value` words of `!system rule new|edit`; the words behind
+    `desc=` (`default=` too, for a formula or a text) that are no option
+    belong to it."""
+    out: Dict[str, str] = {}
+    last = None
+    for w in words:
+        k, eq, v = w.partition("=")
+        k = k.lower()
+        if eq and k in _RULE_OPTIONS:
+            last = "desc" if k == "description" else k
+            if last in out:
+                raise VTTError(f"`{last}=` is given twice.")
+            out[last] = v
+        elif last in ("desc", "default"):
+            out[last] += " " + w
+        else:
+            raise VTTError(f"`{w}` isn't an option of a rule: "
+                           + ", ".join(f"`{o}=`" for o in _RULE_OPTIONS[:-1])
+                           + ". A value with spaces stands in quotes "
+                             "(`desc=\"how hard it rains\"`).")
+    return out
+
+
+def _custom_spec(name: str, base: Dict[str, Any],
+                 opts: Dict[str, str]) -> Dict[str, Any]:
+    """The record `opts` make of `base` (a new rule: only its type)."""
+    spec = dict(base)
+    if "type" in opts:
+        t = opts["type"].lower()
+        spec["type"] = _CUSTOM_TYPE_WORDS.get(t, t)
+        if spec["type"] not in CUSTOM_RULE_TYPES:
+            raise VTTError(f"A rule's type is one of "
+                           f"{', '.join(CUSTOM_RULE_TYPES)}, got `{t}`.")
+    gone = ("", "-", "none")
+    for k in ("min", "max"):
+        if k in opts:
+            if opts[k].lower() in gone:
+                spec.pop(k, None)
+            else:
+                spec[k] = custom_rule_value(name, {"type": spec["type"]},
+                                            opts[k]) \
+                    if spec["type"] in ("int", "float") else opts[k]
+    if "choices" in opts:
+        spec["choices"] = ([] if opts["choices"].lower() in gone else
+                           [w.strip() for w in _listed_words(
+                               opts["choices"]).split(",") if w.strip()])
+    if "params" in opts:
+        spec["params"] = ("" if opts["params"].lower() in gone
+                          else opts["params"])
+    if "desc" in opts:
+        spec["description"] = ("" if opts["desc"].lower() in gone
+                               else opts["desc"].strip())
+    if "default" in opts:
+        spec["default"] = custom_rule_value(name, spec, opts["default"])
+    return checked_custom_rule(name, spec)
+
+
+def _custom_formula_warning(mgr: MatchManager, s: Any, name: str,
+                            spec: Dict[str, Any], text: Any
+                            ) -> Optional[str]:
+    """A formula rule's text judged as `!system func def` judges a body."""
+    if spec["type"] != "formula":
+        return None
+    params, _d = (parse_func_params(spec["params"]) if spec.get("params")
+                  else ([], {}))
+    return _system_formula_warning(
+        mgr, s, text, "exec", f"`{name}` must be a valid formula",
+        "it fails", known_params=frozenset(params) | {"source"})
+
+
+def _custom_holders(mgr: MatchManager, s: Any, name: str) -> List[Any]:
+    """`s` and the systems below it that read custom rule `name` from the
+    record `s` declares."""
+    spec = mgr.custom_rule(s, name)
+    return [s] + [x for x in (mgr.systems.get(n) for n in
+                              mgr.system_descendants(s.name))
+                  if x is not None and mgr.custom_rule(x, name) is spec]
+
+
+def _drop_custom_values(mgr: MatchManager, s: Any) -> None:
+    """Forget the values `s` and the systems below it set for custom rules
+    nobody declares for them any more."""
+    for x in [s] + [mgr.systems[n] for n in mgr.system_descendants(s.name)
+                    if n in mgr.systems]:
+        for key in list(x.settings):
+            if key.startswith(CUSTOM_RULE_PREFIX) and mgr.custom_rule(
+                    x, key[len(CUSTOM_RULE_PREFIX):]) is None:
+                del x.settings[key]
+
+
+async def _set_custom_rule(ctx: ReplyContext, mgr: MatchManager, name: str,
+                           key: str, raw: str):
+    """`!system set <system> <custom rule> <value>` (#715)."""
+    s = mgr.get_system(name)
+    rname = key[len(CUSTOM_RULE_PREFIX):]
+    spec = mgr.custom_rule(s, rname)
+    if spec["type"] == "formula":
+        raw = _typed_formula(raw)
+    value = custom_rule_value(rname, spec, raw)
+    warn = _custom_formula_warning(mgr, s, rname, spec, value)
+    s.set(key, value)
+    refreshed = mgr.refresh_match_rules(name, [])
+    # A child with a record of its own for the rule reads this value only
+    # while it fits there.
+    odd = [x.name for x in (mgr.systems.get(n) for n in
+                            mgr.system_descendants(name))
+           if x is not None and mgr.custom_rule(x, rname) is not None
+           and not any(key in y.settings for y in mgr.system_chain(x)
+                       if y not in mgr.system_chain(s))
+           and not same_value(mgr.system_value(x, key), value)]
+    clash = _custom_clash(mgr, s, rname)
+    return await ctx.send("\n".join(
+        [f"{_rule_label(mgr, s, key)} on `{name}` = "
+         f"`{brief_value(value, 300)}`"
+         + (f" (refreshed {refreshed} live match"
+            f"{'es' if refreshed != 1 else ''})" if refreshed else "") + "."]
+        + ([warn] if warn else [])
+        + ([f"⚠️ {', '.join(f'`{n}`' for n in odd)} change"
+            f"{'s' if len(odd) == 1 else ''} the rule so that the value "
+            f"doesn't fit there: the default is read."] if odd else [])
+        + ([clash] if clash else [])))
+
+
+async def _system_rule(ctx: ReplyContext, args: List[str],
+                       mgr: MatchManager):
+    """`!system rule <new|edit|rename|remove|list|show> <system> ...`
+    (#715): gamerules the system declares itself, read like an engine
+    rule."""
+    if await return_help_if_not_enough_args(ctx, args, 3, "system", "rule"):
+        return
+    action, sys_name = args[1].lower(), args[2]
+    need = {"new": 5, "edit": 5, "list": 3, "show": 4, "info": 4,
+            "rename": 5, **{d: 4 for d in _SYSTEM_LIB_DELETES}}
+    if action not in need:
+        return await _help_fallback(ctx, ["system", "rule"], args[1])
+    s = mgr.get_system(sys_name)
+    kind = "custom_rules"
+    if action == "list":
+        _check_tail(args, 3, (), "!system rule list <system>")
+        block = _custom_rules_block(mgr, s)
+        return await ctx.send("\n".join(block) if block else
+                              f"System `{sys_name}` declares no rules of its "
+                              f"own (`!system rule new {sys_name} <name> "
+                              f"<int|float|bool|text|formula> default=...`; "
+                              f"the engine's: `!system rules`).")
+    if await return_help_if_not_enough_args(ctx, args, need[action],
+                                            "system", "rule"):
+        return
+    name = args[3].lower()
+    if name.startswith(CUSTOM_RULE_PREFIX):
+        name = name[len(CUSTOM_RULE_PREFIX):]
+    lib = mgr.system_library(s, kind)
+    if action == "new":
+        if name in RULES_REGISTRY:
+            raise VTTError(f"`{name}` is an engine rule (`!help rule {name}`); "
+                           f"a custom rule needs a name of its own. To change "
+                           f"the engine's: `!system set {sys_name} {name} "
+                           f"<value>`.")
+        if name in lib:
+            raise DuplicateId(f"System `{sys_name}` already reads a custom "
+                              f"rule `{name}` (`!system rule edit {sys_name} "
+                              f"{name} ...` changes it).")
+        check_id("rule name", name)
+        opts = _rule_options(args[5:])
+        spec = _custom_spec(name, {}, {"type": args[4], **opts})
+        warn = _custom_formula_warning(mgr, s, name, spec, spec["default"])
+        lib[name] = spec
+        mgr.system_library_write(s, kind, lib)
+        mgr.refresh_match_rules(sys_name)
+        read = (f"rule_eval('{name}'"
+                + (", " + ", ".join(f"{p}=..." for p in
+                                    parse_func_params(spec["params"])[0])
+                   if spec.get("params") else "") + ")"
+                if spec["type"] == "formula" else f"rule_get('{name}')")
+        return await ctx.send("\n".join(
+            [f"📏 New custom rule on `{sys_name}`:",
+             _custom_rule_line(mgr, s, name, spec),
+             f"Set it with `!system set {sys_name} {name} <value>`; formulas "
+             f"read it with `{read}`."] + ([warn] if warn else [])))
+    if name not in lib:
+        near = near_rules(name, own=lib)
+        near = [n for n in near if n in lib]
+        raise NotFound(
+            (f"`{name}` is an engine rule: it can be set (`!system set "
+             f"{sys_name} {name} <value>`), and only a custom rule can be "
+             f"changed, renamed or removed."
+             if name in RULES_REGISTRY else
+             f"System `{sys_name}` has no custom rule `{name}`."
+             + (" Did you mean " + ", ".join(f"`{n}`" for n in near) + "?"
+                if near else f" `!system rule list {sys_name}` lists them.")))
+    spec = lib[name]
+    if action in ("show", "info"):
+        _check_tail(args, 4, (), "!system rule show <system> <name>")
+        return await ctx.send(_help_rule(ctx, mgr, name, s))
+    if action == "edit":
+        opts = _rule_options(args[4:])
+        new = _custom_spec(name, spec, opts)
+        if new == spec:
+            return await ctx.send(f"`{name}` is that already.")
+        warn = _custom_formula_warning(mgr, s, name, new, new["default"])
+        # A value set for it has to fit the rule as it becomes.
+        key = CUSTOM_RULE_PREFIX + name
+        for x in _custom_holders(mgr, s, name):
+            if key in x.settings:
+                try:
+                    custom_rule_value(name, new, x.own(key))
+                except VTTError as ex:
+                    raise VTTError(
+                        f"System `{x.name}` sets `{name}` to "
+                        f"`{brief_value(x.own(key))}`, which the rule "
+                        f"wouldn't take any more: {ex} Set or unset it "
+                        f"there first.")
+        lib[name] = new
+        mgr.system_library_write(s, kind, lib)
+        mgr.refresh_match_rules(sys_name)
+        return await ctx.send("\n".join(
+            [f"📏 Changed custom rule on `{sys_name}`:",
+             _custom_rule_line(mgr, s, name, new)]
+            + ([warn] if warn else [])))
+    if action == "rename":
+        _check_tail(args, 5, ("templates",), "!system rule rename <system> "
+                                             "<name> <new_name> "
+                                             "[templates=yes]")
+        new_name = args[4].lower()
+        if new_name in RULES_REGISTRY:
+            raise VTTError(f"`{new_name}` is an engine rule's name.")
+        checked_custom_rule(new_name, spec)
+        check_id("rule name", new_name)
+        if name not in s.custom_rules:
+            raise VTTError(
+                f"`{name}` is a custom rule of "
+                f"`{_custom_home(mgr, s, name)}`, which `{sys_name}` "
+                f"inherits: rename it there.")
+        holders = _custom_holders(mgr, s, name)
+        on = {x.name for x in holders}
+        lib = _rename_entry(lib, name, new_name, "custom rule")
+        old_key = CUSTOM_RULE_PREFIX + name
+        for x in holders:
+            r = x.settings.pop(old_key, None)
+            if r is not None:
+                x.set(CUSTOM_RULE_PREFIX + new_name, r.value)
+        mgr.system_library_write(s, kind, lib)
+        kids = _child_renames(mgr, s, kind, name, new_name)
+        mgr._system_renames.append([name, new_name, sys_name])
+        mgr.refresh_match_rules(sys_name)
+        lines = _fi_server_follow(ctx, mgr, "custom rule", name, new_name,
+                                  only=on,
+                                  library=_fi_templates_opt(args))
+        return await ctx.send("\n".join(
+            [f"Renamed custom rule `{name}` to `{new_name}` on "
+             f"`{sys_name}`."] + ([kids] if kids else []) + lines))
+    refusal = _fi_system_delete(ctx, mgr, s, args, "rule", "rule", name,
+                                f"custom rule `{name}`")
+    if refusal:
+        return await ctx.send(refusal)
+    del lib[name]
+    mgr.system_library_write(s, kind, lib)
+    _drop_custom_values(mgr, s)
+    mgr.refresh_match_rules(sys_name)
+    return await ctx.send(_system_deleted_line(mgr, s, kind, "custom rule",
+                                               name))
+
+
+def _data_reads_private(ctx: ReplyContext, mgr: MatchManager) -> bool:
+    """Whether the command's reader sees private rulebook data (#716): a
+    host or an administrator outside a team view."""
+    if VAR_READER.get() is not None:
+        return False
+    m = _channel_match_or_none(mgr, ctx)
+    return ctx_can(ctx, "systems") or (m is not None
+                                       and _acts_as_host(ctx, m))
+
+
+_DATA_LIST_CAP = 120
+
+
+def _data_text(v: Any) -> str:
+    return json.dumps(v, ensure_ascii=False)
+
+
+async def _system_data(ctx: ReplyContext, args: List[str],
+                       mgr: MatchManager):
+    """`!system data <set|unset|get|list|private> <system> ...` (#716): the
+    tables of a rulebook, kept on the system and read live by
+    system_data() in every match on it."""
+    if await return_help_if_not_enough_args(ctx, args, 3, "system", "data"):
+        return
+    action, sys_name = args[1].lower(), args[2]
+    need = {"list": 3, "get": 4, "set": 5, "unset": 4, "private": 4}
+    if action not in need:
+        return await _help_fallback(ctx, ["system", "data"], args[1])
+    s = mgr.get_system(sys_name)
+    if await return_help_if_not_enough_args(ctx, args, need[action],
+                                            "system", "data"):
+        return
+    kind = "system_data"
+    lib = mgr.system_library(s, kind)
+    marks = mgr.system_library(s, "private_data")
+    full = _data_reads_private(ctx, mgr)
+    if action in ("list", "get"):
+        _check_tail(args, 4, (), f"!system data {action} <system> "
+                    + ("[<path>]" if action == "list" else "<path>"))
+        path = args[3].strip(".") if len(args) > 3 else ""
+        if not full:
+            hid = [k for k in lib if data_private(marks, k)]
+            if hid and VAR_READER.get() is not None \
+                    and VAR_READER.get().host \
+                    and PRIVATE_WITHHELD.get() is not None:
+                PRIVATE_WITHHELD.get().append(True)
+            lib = {k: v for k, v in lib.items() if k not in hid}
+        rows = data_under(lib, path) if path else list(lib)
+        if not rows:
+            if not path:
+                return await ctx.send(
+                    f"System `{sys_name}` holds no rulebook data (`!system "
+                    f"data set {sys_name} armor.plate.slash 3`).")
+            up = data_over(lib, path)
+            near = _near_names(path, lib, 3)
+            raise NotFound(
+                f"No rulebook data at `{path}` on `{sys_name}`"
+                + (f": `{up}` holds a value, so nothing stands under it."
+                   if up else ". Did you mean "
+                   + ", ".join(f"`{n}`" for n in near) + "?" if near
+                   else f" (`!system data list {sys_name}`)."))
+        if action == "get":
+            v = (lib[path] if path in lib else data_tree(
+                {k[len(path) + 1:]: lib[k] for k in rows if k != path}))
+            return await ctx.send(f"`{path}` on `{sys_name}`: "
+                                  f"`{_data_text(v)}`")
+        lines = [f"**Rulebook data of `{sys_name}`"
+                 + (f" under `{path}`" if path else "")
+                 + f"** ({len(rows)}):"]
+        for k in by_name(rows)[:_DATA_LIST_CAP]:
+            lines.append(f"- `{k}` = `{_clip(_data_text(lib[k]), 200)}`"
+                         + ("" if k in s.system_data else " (inherited)")
+                         + (" 🔒" if data_private(marks, k) else ""))
+        if len(rows) > _DATA_LIST_CAP:
+            lines.append(f"…and {len(rows) - _DATA_LIST_CAP} more: name a "
+                         f"path to list only what stands under it.")
+        if full and not path:
+            lines += [ln.replace("Hidden here", "Inherited, unset here")
+                      for ln in _system_hidden_line(s, kind)]
+            if marks:
+                lines.append("🔒 Players don't read: "
+                             + ", ".join(f"`{p}`" for p in by_name(marks)))
+        return await ctx.send("\n".join(lines))
+    path = args[3].strip(".")
+    if action != "unset":
+        why = system_data_path_problem(path)
+        if why:
+            raise VTTError(f"`{args[3]}` can't name rulebook data: {why}.")
+    if action == "private":
+        _check_tail(args, 5, (), "!system data private <system> <path> "
+                                 "[on|off]")
+        on = _parse_bool(args[4]) if len(args) > 4 else True
+        if on == (path in marks):
+            return await ctx.send(f"`{path}` is " + (
+                "private already." if on else
+                "covered by a private path above it."
+                if data_private(marks, path) else "public already."))
+        if on:
+            marks[path] = True
+        else:
+            del marks[path]
+        mgr.system_library_write(s, "private_data", marks)
+        n = len(data_under(lib, path))
+        over = not on and data_private(marks, path)
+        return await ctx.send(
+            (f"🔒 Players don't read `{path}` on `{sys_name}` any more"
+             if on else f"Players read `{path}` on `{sys_name}` now")
+            + (f" ({n} entr{'y' if n == 1 else 'ies'})." if n else
+               " (nothing stands there yet).")
+            + (" A private path above it still covers it." if over else ""))
+    if action == "set":
+        raw = " ".join(args[4:])
+        value = _own_value(_parse_scalar(raw, path))
+        up = data_over(lib, path)
+        if up is not None:
+            raise VTTError(
+                f"`{up}` holds `{brief_value(lib[up])}`, so nothing can stand "
+                f"under it (`!system data unset {sys_name} {up}` first).")
+        new = data_leaves(path, value)
+        old = data_under(lib, path)
+        was = (lib[path] if path in lib else data_tree(
+            {k[len(path) + 1:]: lib[k] for k in old}) if old else None)
+        for k in old:
+            del lib[k]
+        lib.update(new)
+        mgr.system_library_write(s, kind, lib)
+        return await ctx.send(
+            f"📖 `{path}` on `{sys_name}` = `{_clip(_data_text(value), 300)}`"
+            + (f" ({len(new)} entries)" if len(new) > 1 else "")
+            + (f"; it was `{_clip(_data_text(was), 200)}`" if old else "")
+            + f". Formulas read it with `system_data('{path}')`.")
+    gone: List[str] = []
+    for raw in dict.fromkeys(args[3:]):
+        p = raw.strip(".")
+        hit = data_under(lib, p)
+        if not hit:
+            raise NotFound(f"No rulebook data at `{raw}` on `{sys_name}` "
+                           f"(`!system data list {sys_name}`).")
+        for k in hit:
+            del lib[k]
+        gone += hit
+    mgr.system_library_write(s, kind, lib)
+    left = [k for k in gone if k in (s.removed.get(kind) or [])]
+    return await ctx.send(
+        f"📖 Unset {len(gone)} entr{'y' if len(gone) == 1 else 'ies'} on "
+        f"`{sys_name}`: " + ", ".join(f"`{k}`" for k in gone[:20])
+        + (f", …and {len(gone) - 20} more" if len(gone) > 20 else "") + "."
+        + (f" {len(left)} of them inherited: hidden here (`!system unset "
+           f"{sys_name} {kind}:<path>` brings one back)." if left else ""))
+
+
 _SYSTEM_LINEKIND_USAGE = (
     "!system linekind <list <system> | set <system> <name> <spec ...> | "
     + " | ".join(f"{d} <system> <name ...>" for d in _SYSTEM_LIB_DELETES)
@@ -21146,7 +22816,7 @@ registry.annotate_sub("system", "list", usage="!system list", desc="List existin
 registry.annotate_sub("system", "history", usage="!system history [n]", desc="The server-wide edits `!system undo` can take back (system rules, libraries, defaults, `!defvar` / `!defpassive` / `!gclamp`, log formats, default-system pointers), newest first, with who ran each and when. Administrators only.")
 registry.annotate_sub("system", "undo", usage="!system undo [n] [preview|confirm]", desc="Put every system and the default-system pointers back as they were before the newest n (default 1) server-wide edits, and re-apply the rules to every match (units take the var names those rules give). More than one step asks for `confirm`; `preview` lists the changes. Refused while a match uses a system that didn't exist then. `!store load` and `!server wipe` clear this history. Administrators only; the bot owner sets how many steps a server keeps (system_undo_steps).")
 registry.annotate_sub("system", "info", usage="!system info <name>", desc="Show a GameSystem's settings.")
-registry.annotate_sub("system", "rules", usage="!system rules", desc="List all available rules, their defaults, their types, and descriptions")
+registry.annotate_sub("system", "rules", usage="!system rules [<system>]", desc="List every rule with its default, type and description: the custom rules of the system (else the channel's) under their own heading, then the engine's.")
 registry.annotate_sub("system", "new", usage="!system new <name> [parent=<system>]", desc="Create a GameSystem, optionally inheriting from another: a child holds only its own overrides and reads everything else (rules, structured rules, aliases, tile templates, formula functions, status definitions, tables, macros) live from its parent chain.")
 registry.annotate_sub(
     "system", "parent",
@@ -21189,6 +22859,19 @@ registry.annotate_sub(
           "call to a function the system's library lacks is a ⚠️ at system "
           "level (a match may define it); anything else is a ❌. "
           "Administrators only: it lists every match's units."))
+registry.annotate_sub(
+    "system", "tryout", usage="!system tryout [<n>] [seed=<text>] [full]",
+    desc=("Play the channel's match to find mistakes only play shows, then "
+          "put everything back: every unit uses its actions on suitable "
+          "targets (n uses, default 100, up to the owner limit "
+          "simulate_step_limit), turns pass between, and the board starts "
+          "over when a side is gone. Choices are answered at random and "
+          "reaction windows passed. The report names each formula that "
+          "failed once with the use that led to it, the refusals by reason, "
+          "the actions nothing on the board fits, and the match's stored "
+          "formulas that never ran (`full` lists every one). `seed=` "
+          "repeats a play. It says nothing about balance; `!system lint` "
+          "reads the formulas without running them. Hosts only."))
 registry.annotate_sub(
     "system", "unset",
     usage="!system unset <name> <rule|rule:entry|library:name>",
@@ -21253,6 +22936,7 @@ registry.annotate_sub(
     "system", "tile",
     usage=(
         "!system tile <list <system> | info <system> <name> | "
+        "history <system> <name> [<n>] | revert <system> <name> [<n>] | "
         "new <system> <name> | data <system> <name> <path> <value> | "
         + "".join(f"{k} <system> <name> {u} | "
                   for k, u in _TILE_DEF_SHORT_USAGE.items()) +
@@ -21286,6 +22970,7 @@ registry.annotate_sub(
     "system", "func",
     usage=(
         "!system func <list <system> | info <system> <name> | "
+        "history <system> <name> [<n>] | revert <system> <name> [<n>] | "
         "def <system> <name> <params> <body ...> | "
         "describe <system> <name> [<text ...> | -] | "
         "remove <system> <name> [confirm] | "
@@ -21307,6 +22992,7 @@ registry.annotate_sub(
     "system", "zone",
     usage=(
         "!system zone <list <system> | info <system> <name> | "
+        "history <system> <name> [<n>] | revert <system> <name> [<n>] | "
         "new <system> <name> | data <system> <name> <path> <value> | "
         "describe <system> <name> [<text ...> | -] | "
         "unset_data <system> <name> <path> | "
@@ -21359,6 +23045,7 @@ registry.annotate_sub(
     "system", "status",
     usage=(
         "!system status <list <system> | info <system> <name> | "
+        "history <system> <name> [<n>] | revert <system> <name> [<n>] | "
         "def <system> <name> | "
         "rename <system> <name> <new_name> [templates=yes] | "
         "copy <system> <name> <new_name> | "
@@ -21442,7 +23129,9 @@ registry.annotate_sub(
 registry.annotate_sub(
     "system", "watch",
     usage=("!system watch <list <system> | show <system> <name> | "
-           "info <system> <name> | add <system> <name> <condition> <effect> "
+           "info <system> <name> | history <system> <name> [<n>] | "
+           "revert <system> <name> [<n>] | "
+           "add <system> <name> <condition> <effect> "
            "[once | once_each] [each] [tag=<filter>] | "
            "describe <system> <name> [<text ...> | -] | "
            "remove <system> <name> [confirm] | "
@@ -21466,7 +23155,11 @@ for _sub, _write, _what, _gram in (
         "system", _sub,
         usage=(
             f"!system {_sub} <list <system> | info <system> <name> | "
-            f"show <system> <name> | {_write} | "
+            f"show <system> <name> | "
+            + ("history <system> <name> [<n>] | "
+               "revert <system> <name> [<n>] | " if _sub != "selector"
+               else "") +
+            f"{_write} | "
             f"describe <system> <name> [<text ...> | -] | "
             f"rename <system> <name> <new_name> [templates=yes] | "
             f"copy <system> <name> <new_name> | "
@@ -21657,6 +23350,40 @@ registry.annotate_sub(
         "(`!system unset <sys> var_schemas:<path>` brings it back). Team, "
         "match, map, zone and tile data aren't covered."),
 )
+registry.annotate_sub(
+    "system", "rule",
+    usage=_SYSTEM_RULE_USAGE,
+    desc=(
+        "Custom gamerules (#715), declared by the system itself: `new <sys> "
+        "<name> <int|float|bool|text|formula> default=<value>` with `min=` / "
+        "`max=` for a number, `choices=a,b` for a text, `params=target,"
+        "bonus=0` for a formula and `desc=`. From then on `!system set <sys> "
+        "<name> <value>`, `!system unset`, `!help rule`, `!help find`, "
+        "`!system rules` / `info` / `diff`, a child system and an export "
+        "treat it like an engine rule, and every reply names it as a custom "
+        "rule of its system. Formulas read it with `rule_get('<name>')`, a "
+        "formula rule runs with `rule_eval('<name>', target=...)`; the "
+        "engine itself does nothing with it. Read live: an edit reaches "
+        "every match on the system at once. `rename` rewrites the formulas "
+        "naming it on the system and its matches; `remove` refuses while "
+        "some still do. An engine rule's name can't be taken. To set or "
+        "read any rule: `!system set`, `!help rule <rule>`."),
+)
+registry.annotate_sub(
+    "system", "data",
+    usage=_SYSTEM_DATA_USAGE,
+    desc=(
+        "Rulebook data (#716): what a rulebook prints as tables (damage type "
+        "against armour, XP thresholds, prices), kept on the system. `set "
+        "<sys> armor.plate.slash 3` stores a value at a dotted path; a JSON "
+        "object (`{\"slash\": 3, \"stab\": 1}`) stores one entry per value, a "
+        "list is one value. Formulas read it with "
+        "`system_data('armor.plate.slash')`, a group as a dict; they can't "
+        "change it. Read live: an edit reaches every match on the system at "
+        "once. A child system inherits it entry by entry. Everyone may read "
+        "it; `private <sys> <path>` hides a path and what stands under it "
+        "from players."),
+)
 registry.annotate_sub("system", "default", usage="!system default <server|channel> <name>", desc="Set the GameSystem new matches use: this server's default, or this channel's own.")
 
 # ---- group fan-out helpers -------------------------------------------------
@@ -21671,7 +23398,36 @@ _ENT_GROUP_ITERABLE_SUBS = {
 _ENT_GROUP_REJECTING_SUBS = {"add", "rename", "clone", "diff"}
 
 
-_ENT_HP_USAGE = "!ent hp <id> <n | =n | +n | -n | max> [bypass_clamp=yes]"
+_ENT_HP_USAGE = ("!ent hp <id> <n | =n | +n | -n | n% | max> "
+                 "[bypass_clamp=yes]")
+
+
+_PERCENT_WORD = re.compile(r"([+-]?\d+(?:\.\d*)?|[+-]?\.\d+)\s*%")
+
+
+def _percent_of_max(m: Match, e: Any, word: Any,
+                    pool: Optional[str] = None) -> Optional[Fraction]:
+    """What a typed `10%` comes to for unit `e`, exact: that share of the
+    maximum of `pool` (a var; hp when None): max_hp, else its clamp's upper
+    bound, else a `max_<name>` var beside it (#723). None for a word that
+    is no percent."""
+    mo = _PERCENT_WORD.fullmatch(str(word).strip())
+    if mo is None:
+        return None
+    if pool is None or pool == e._vital_var_names()[0]:
+        top: Any = e.max_hp
+        pool = pool or e._vital_var_names()[0]
+    else:
+        spec = m._effective_clamp(e, pool)
+        top = _resolve_clamp_bound(spec.max, e.vars) if spec else None
+        if top is None:
+            head, dot, last = pool.rpartition(".")
+            top = _resolve_clamp_bound(f"{head}{dot}max_{last}", e.vars)
+    if top is None:
+        raise VTTError(f"`{word}` is a share of the maximum, and `{e.id}` "
+                       f"has none for `{pool}` (a clamp's upper bound or a "
+                       f"`max_{pool.rpartition('.')[2]}` var gives one).")
+    return Fraction(mo.group(1)) * Fraction(repr(top)) / 100
 
 
 def _parse_hp_amount(raw: str, resolved: str, e, m,
@@ -21679,7 +23435,8 @@ def _parse_hp_amount(raw: str, resolved: str, e, m,
     """Read `!ent hp`'s amount token. A leading sign makes it a CHANGE (`+5`
     heals, `-5` damages, `-$(expr)` / `+$(expr)` a computed change);
     anything else SETS hp: a bare number, `=n` (the way to set a negative
-    value), a bare `$(expr)`, or `max` (the unit's max_hp). `raw` is the
+    value), a bare `$(expr)`, or `max` (the unit's max_hp). `n%` in any of
+    them is that share of max_hp, rounded by rounding_mode. `raw` is the
     token before $() substitution — `$(expr)` resolving to -5 still sets."""
     tok = raw.strip()
     sign = 0
@@ -21703,6 +23460,10 @@ def _parse_hp_amount(raw: str, resolved: str, e, m,
             tok = tok[1:]
             if tok.startswith("$("):
                 tok = resolve_arg_token(tok, m, self_id)
+    share = _percent_of_max(m, e, tok)
+    if share is not None:
+        n = m.round_by_rule(share)
+        return ("change", sign * n) if sign else ("set", n)
     try:
         try:
             value = int(str(tok).strip())  # exact for any size
@@ -21713,8 +23474,9 @@ def _parse_hp_amount(raw: str, resolved: str, e, m,
             value = int(value)
     except (TypeError, ValueError, OverflowError):
         dice = re.fullmatch(r"([+-]?)(\d*d\d+.*)", str(raw).strip())
-        raise VTTError(f"hp amount must be a whole number, `max`, `=n` or a "
-                       f"signed change like `-5` — got `{raw}`."
+        raise VTTError(f"hp amount must be a whole number, `max`, `=n`, a "
+                       f"share like `50%` or a signed change like `-5` — "
+                       f"got `{raw}`."
                        + (f" `{dice.group(1)}$(roll('{dice.group(2)}'))` "
                           f"rolls it." if dice else ""))
     if sign:
@@ -21919,6 +23681,80 @@ async def _ent_move_group(ctx, args, mgr, m):
     return await ctx.send(msg)
 
 
+async def _ent_share(ctx, args, m, sub: str):
+    """`!ent share <path[,path]> <eid> <eid ...>`, `!ent share list [<eid>]`
+    and `!ent unshare <path[,path]|all> <eid ...>` (#706)."""
+    if sub == "share" and len(args) >= 2 and args[1].lower() == "list" \
+            and len(args) < 4:
+        pov = _query_pov(ctx, m)
+        if len(args) == 3:
+            e = m.entities[_query_eid(ctx, m, args[2])]
+            items = [] if pov is not None and m._effective_disguise(e, pov) \
+                else _share_texts(m, e, pov)
+            return await ctx.send(
+                f"`{e.id}` shares " + ("; ".join(items) if items
+                                       else "no var") + ".")
+        lines = []
+        for r in m.var_shares:
+            seen = [u for u in r["units"] if u in m.entities
+                    and not _pov_hides(m, pov, u)
+                    and not (pov is not None and m._effective_disguise(
+                        m.entities[u], pov))]
+            if len(seen) < 2 or m.var_hidden(m.entities[seen[0]], r["path"]):
+                continue
+            v = _var_at(m.entities[seen[0]].vars, r["path"])
+            lines.append(f"- `{r['path']}`: "
+                         + ", ".join(f"`{u}`" for u in seen)
+                         + ("" if isinstance(v, (dict, list))
+                            else f", at {v!r}"))
+        return await ctx.send("**Shared vars:**\n" + "\n".join(lines)
+                              if lines else "No units share a var.")
+    if await return_help_if_not_enough_args(ctx, args, 3, "ent", sub):
+        return
+    paths = [p.strip() for p in args[1].split(",") if p.strip()]
+    if not paths:
+        raise VTTError("Name the var to share: `!ent share hp a b`.")
+    ids: List[str] = []
+    for w in args[2:]:
+        ids += [w] if w in m.entities else [
+            x for x in w.split(",") if x]
+    ids = list(dict.fromkeys(_query_eid(ctx, m, w) for w in ids))
+    if sub == "unshare":
+        every = [p.lower() for p in paths] == ["all"]
+        gone = [g for p in ([None] if every else paths)
+                for g in m.unshare_vars(p, ids)]
+        if not gone:
+            raise VTTError(
+                f"{', '.join(f'`{i}`' for i in ids)} "
+                f"share{'s' if len(ids) == 1 else ''} "
+                + ("no var" if every else
+                   "no " + ", ".join(f"`{p}`" for p in paths)) + ".")
+        by: Dict[str, List[str]] = {}
+        for p, i in gone:
+            by.setdefault(p, []).append(i)
+        return await ctx.send("\n".join(
+            f"{', '.join(f'`{i}`' for i in who)} "
+            f"{'keeps its' if len(who) == 1 else 'keep their'} own `{p}` "
+            f"from now on." for p, who in by.items()))
+    if len(ids) < 2 and not any(r["path"] in paths and ids[0] in r["units"]
+                                for r in m.var_shares):
+        raise VTTError(f"Sharing takes two units or more: `!ent share "
+                       f"{args[1]} {ids[0]} <eid ...>`.")
+    lines: List[str] = []
+
+    def run() -> List[str]:
+        log: List[str] = []
+        for p in paths:
+            here, value, more = m.share_vars(p, ids)
+            lines.append(f"{', '.join(f'`{i}`' for i in here)} share `{p}`"
+                         + ("" if isinstance(value, (dict, list))
+                            else f", at {value!r}") + ".")
+            log += more
+        return log
+    log = m._undone_if_refused(run)
+    return await ctx.send("\n".join(lines + log))
+
+
 async def _ent_group_subcmd(ctx, args, mgr, m):
     """Handle !ent group <action> ... — group registry management."""
     # args[0] is "group"; the action lives at args[1].
@@ -21935,7 +23771,11 @@ async def _ent_group_subcmd(ctx, args, mgr, m):
         for name, members in m.groups.items():
             if seen is not None:
                 members = [x for x in members if seen(x)]
-            lines.append(f"- `{name}`: {len(members)} member(s)")
+            own = [w for w, d in (("data", m.group_data),
+                                  ("passives", m.group_passives))
+                   if d.get(name) and _group_data_readable(ctx, m, name)]
+            lines.append(f"- `{name}`: {len(members)} member(s)"
+                         + (f", {' and '.join(own)}" if own else ""))
         return await ctx.send("\n".join(lines))
 
     if action == "info":
@@ -21949,12 +23789,54 @@ async def _ent_group_subcmd(ctx, args, mgr, m):
         seen = _group_view_filter(ctx, m)
         if seen is not None:
             members = [x for x in members if seen(x)]
-        if not members:
-            return await ctx.send(f"Group `{name}` exists but has no members.")
-        lines = [f"**Group `{name}`** ({len(members)} member(s)):"]
+        lines = [f"**Group `{name}`** ({len(members)} member(s)):"] \
+            if members else [f"Group `{name}` exists but has no members."]
         for eid in members:
             lines.append(f"- `{eid}` — {m.entities[eid].name}")
+        if _group_data_readable(ctx, m, name):
+            data = m.group_data.get(name)
+            if data:
+                lines.append(f"Data (`!ent group get {name}`): "
+                             + ", ".join(f"`{k}`" for k in data))
+            if m.group_passives.get(name):
+                lines.append(f"Passives (`!ent group passive list {name}`): "
+                             + ", ".join(f"`{k}`" for k in
+                                         m.group_passives[name]))
         return await ctx.send("\n".join(lines))
+
+    if action == "passive":
+        return await _holder_passive(ctx, args, m, "group", 2)
+
+    if action in ("set", "get", "unset"):
+        if await return_help_if_not_enough_args(
+                ctx, args, {"set": 5, "get": 3}.get(action, 4),
+                "ent", "group"):
+            return
+        ref = _ent_store_end(ctx, m, f"group:{args[2]}")
+        name = ref[1]
+        data = m.group_data.get(name) or {}
+        path = args[3] if len(args) > 3 else ""
+        if action == "get" and not path:
+            if not data:
+                return await ctx.send(f"group `{name}` has no data.")
+            return await ctx.send(
+                f"**group `{name}`**\n```json\n"
+                f"{json.dumps(_hide_formula_fields(data), indent=2, sort_keys=True)}\n```")
+        if action == "get":
+            found, v = m.store_read("group", name, path)
+            if not found:
+                return await ctx.send(f"group `{name}`.{path} is unset.")
+            return await ctx.send(f"group `{name}`.{path} = "
+                                  f"{_hide_formula_at(path, v, data)!r}")
+        if action == "unset":
+            if not m.store_delete("group", name, path):
+                return await refuse(ctx, f"❌ group `{name}` has no `{path}`.")
+            return await ctx.send(f"Cleared group `{name}`.{path}.")
+        value = _parse_scalar(args[4], path)
+        m.group_set(name, path, value)
+        value = m.store_read("group", name, path)[1]
+        return await ctx.send(f"group `{name}`.{path} = {value!r}"
+                              + _modifier_lines(m, path, value))
 
     if action == "new":
         if await return_help_if_not_enough_args(ctx, args, 3, "ent", "group"):
@@ -22008,14 +23890,19 @@ async def _ent_group_subcmd(ctx, args, mgr, m):
             parts.append(f"removed {', '.join(f'`{e}`' for e in removed)}")
         if not_in:
             parts.append(f"not members: {', '.join(f'`{e}`' for e in not_in)}")
-        return await ctx.send(f"{parts[0]} {'; '.join(parts[1:])}")
+        return await ctx.send("\n".join(
+            [f"{parts[0]} {'; '.join(parts[1:])}"] + m.groups_emptied()))
 
     if action == "delete":
         if await return_help_if_not_enough_args(ctx, args, 3, "ent", "group"):
             return
         name = args[2]
+        had = [w for w, d in (("data", m.group_data),
+                              ("passives", m.group_passives)) if d.get(name)]
         m.delete_group(name)
-        return await ctx.send(f"Deleted group `{name}`.")
+        return await ctx.send(f"Deleted group `{name}`"
+                              + (f" with its {' and '.join(had)}" if had
+                                 else "") + ".")
 
     # Fallback: show authoritative help for !ent group
     return await _help_fallback(ctx, ["ent", "group"], args[1] if len(args) > 1 else None)
@@ -22272,9 +24159,11 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # Handled before formula substitution because the leading sub-action
     # ("new"/"add"/"remove"/...) isn't an entity id and shouldn't go through
     # the self-id resolver.
-    if sub in ("group", "focus"):
+    if sub in ("group", "focus", "share", "unshare"):
         # No unit is `self` here: `!ent group add g $(nearest_entity('h'))`.
         args = [resolve_arg_token(a, m, self_id=None) for a in args]
+        if sub in ("share", "unshare"):
+            return await _ent_share(ctx, args, m, sub)
         if sub == "group":
             return await _ent_group_subcmd(ctx, args, mgr, m)
         return await _ent_focus(ctx, args, mgr, m)
@@ -22310,7 +24199,9 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # Formula substitution is deferred to the per-member recursive call so
     # $(entity[self].x) resolves freshly for each member rather than once
     # against an unbound self.
-    if len(args) >= 2 and isinstance(args[1], str) and args[1].startswith("group:"):
+    # The container commands read `group:NAME` as the group's own data (#701).
+    if len(args) >= 2 and isinstance(args[1], str) \
+            and args[1].startswith("group:") and sub not in _ENT_STORE_SUBS:
         return await _ent_group_dispatch(ctx, args, mgr, m, sub)
 
     # ---- formula substitution ----------------------------------------------
@@ -22958,9 +24849,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         eid = _resolve_eid(m, args[1])
         if eid not in m.entities:
             raise NotFound(f"Entity '{eid}' not found.")
-        new_name = " ".join(args[2:])
-        m.entities[eid].name = new_name
-        m._rebuild_turn_order()
+        m.rename_entity(m.entities[eid], " ".join(args[2:]))
         return await ctx.send(
             f"Renamed `{eid}` to **{m.entities[eid].name}**.")
 
@@ -23647,6 +25536,9 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                         if map_plan and cid in m.entities:
                             logs.extend(m._build_carried_maps(form, map_plan,
                                                               map_ids))
+                        logs.extend(m.restore_shares(
+                            m.shares_among(list(order) + list(map_ids)),
+                            {**map_ids, **idmap}))
         except VTTError as ex:
             _rollback_match(m, mgr, pre_clone)
             # The lines its spawn hooks surfaced go with it (L132).
@@ -24090,8 +25982,25 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 #annonate subcommands next to the command itself:
 registry.annotate_sub(
     "ent", "group",
-    usage=("!ent group <list | info <name> | new <name> | add <name> <eid ...> | "
-           "remove <name> <eid ...> | delete <name>>"),
+    usage=("!ent group <list | info <group> | new <name> | add <group> <eid ...> | "
+           "remove <group> <eid ...> | delete <group> | "
+           "set <group> <path> <value> | get <group> [<path>] | "
+           "unset <group> <path>>"
+           " | !ent group passive add <group> <passive_id> <when> "
+           "[target=PATH] [scope=exact|children|deep] [priority=<n>] "
+           "[extra_turns=on|off] [joiners=on|off] [group_turns=on|off] "
+           "[condition=<expr>] <formula ...>"
+           " | !ent group passive list <group>"
+           " | !ent group passive remove <group> <passive_id>"
+           " | !ent group passive <enable | disable> <group> <passive_id | all>"
+           " | !ent group passive priority <group> <passive_id> <n>"
+           " | !ent group passive condition <group> <passive_id> "
+           "[<expression ...> | -]"
+           " | !ent group passive data <group> <passive_id> "
+           "[<path> [<value ...> | -]]"
+           " | !ent group passive <extra_turns | joiners | group_turns> "
+           "<group> <passive_id> <on|off|default> | "
+           + effect_usage("!ent group passive effect <group> <passive_id>")),
     desc=(
         "Manage named entity groups in the active match. An entity can "
         "belong to any number of groups; group membership is stored "
@@ -24106,7 +26015,18 @@ registry.annotate_sub(
         "`new <name>` (create an empty group), "
         "`add <name> <eid> [eid ...]` (add entities), "
         "`remove <name> <eid> [eid ...]` (remove entities; aliases rm/del), "
-        "`delete <name>` (drop the group entirely; members are unaffected)."
+        "`delete <name>` (drop the group with its data and passives; members "
+        "are unaffected).\n"
+        "A group holds data of its own (#701): `set <group> <path> <value>` / "
+        "`get <group> [path]` / `unset <group> <path>`, and formulas and the "
+        "container commands name it `group:<name>` (`var_get('group:sq', "
+        "'ammo')`, `!ent var_add group:sq ammo -1`, `!clamp add group:sq "
+        "ammo min=0`). `modifiers`, `grants_unit_tags`, `watchers` and "
+        "`sprite_effects` in it reach every member, as a team's do, and "
+        "`passive add ...` gives every member a passive (self = the member). "
+        "The last member leaving fires the event `group_emptied` (payload "
+        "`group`); the data stays until the group is deleted. Who may read "
+        "it: team_data_visibility, by the members' teams."
     ),
 )
 registry.annotate_sub(
@@ -24369,7 +26289,9 @@ registry.annotate_sub(
     usage=_ENT_HP_USAGE,
     desc=("Set or change HP. A plain number SETS it (`!ent hp hero 20`), as "
           "do `max` (the unit's max_hp) and `=n` (the way to set a negative "
-          "value). A leading sign CHANGES it: `+5` heals, `-5` damages; a "
+          "value). `50%` is that share of max_hp (rounding_mode), set or, "
+          "signed (`-25%`), changed by. "
+          "A leading sign CHANGES it: `+5` heals, `-5` damages; a "
           "computed change is `-$(expr)` / `+$(expr)`, while a bare "
           "`$(expr)` sets. Clamps, var hooks and death apply as for any hp "
           "write; the reply names the final hp when a clamp or a death "
@@ -24386,6 +26308,7 @@ registry.annotate_sub(
     desc=("Deal damage through the damage pipeline (#25): the match's "
           "damage steps run (attacker steps, then defender steps), then "
           "each pool is lowered once and the unit's death is checked. "
+          "The amount may be a share of the pool's maximum: `10%`. "
           "`pool=` picks the var (default: damage_default_pool, the hp "
           "var), `tags=` the component's types, `packet_tags=` the hit's, "
           "`from=` the attacker. `!ent hp` stays a plain write that fires "
@@ -24586,6 +26509,36 @@ registry.annotate_sub(
         "dotted keys for nested dicts. **Vital variables** (HP/MaxHP/initiative "
         "equivalents defined by the game system) are protected and cannot be "
         "deleted. To remove without firing events, use !ent unset_var_silent."
+    ),
+)
+registry.annotate_sub(
+    "ent", "share",
+    usage="!ent share <<path[,path]> <eid> <eid ...> | list [<eid>]>",
+    desc=(
+        "Several units hold a var as one: `!ent share hp,max_hp ann bob` "
+        "makes one pool of the twins' hp, `!ent share ammo.shells gun crew` "
+        "one ammo box. A change on any of them (damage, a formula, a "
+        "command) is a change on all, and each one's own hooks run for it. "
+        "The tightest of their clamps holds, each read on its own unit: name "
+        "`max_hp` too when the maximum is one as well. It starts at the "
+        "value of the first unit named that has one. Naming a unit that "
+        "already shares it adds the others to its share. A unit that leaves "
+        "the match leaves the share, the others keep the value; a revive "
+        "joins it again. A blast over several sharers takes from the pool "
+        "for each (rule shared_pool_hits). A clone, template or prefab "
+        "keeps the shares between the units it holds, among the copies. "
+        "What the engine keeps for each unit (its team, body, size, seats) "
+        "isn't shared. `list` shows the shares; formulas: var_share(path, "
+        "ids), var_sharers(eid, path)."
+    ),
+)
+registry.annotate_sub(
+    "ent", "unshare",
+    usage="!ent unshare <path[,path] | all> <eid ...>",
+    desc=(
+        "Take units out of a shared var (`!ent share`), or out of every one "
+        "they share (`all`). Each keeps the value it holds now; the others "
+        "go on sharing. Formula: var_unshare(path, ids)."
     ),
 )
 registry.annotate_sub(
@@ -25472,12 +27425,76 @@ async def _follow_team_bindings(ctx: ReplyContext,
             posts.append((ck, dest.id, line))
 
 
+def _to_gm(mgr: MatchManager, ctx: ReplyContext, m: "Match", name: str,
+           args: List[str]) -> None:
+    """Queue what match `m` holds for its hosts (secret reminders, private
+    lines, hook and watcher errors) for its GM channels (#708), posted when
+    the command ends."""
+    lines = [m.reminder_line(r) for r in m.held_reminders] + m.held_says
+    if not lines:
+        return
+    m.held_reminders, m.held_says = [], []
+    posts = getattr(mgr, "_gm_posts", None)
+    if posts is None:
+        posts = mgr._gm_posts = []
+    who = ctx_user_name(ctx) if ctx_user(ctx) else None
+    posts.append((m.id, f"🎲 `{_command_label(name, args)}`"
+                        + (f" ({who})" if who else "") + ":", lines))
+
+
+async def _post_to_gm(ctx: ReplyContext, mgr: MatchManager) -> None:
+    """Post what this command queued for the GM channels (_to_gm): in the
+    reply where the command ran in one, else through `post_to_channel`."""
+    posts = getattr(mgr, "_gm_posts", None)
+    if not posts:
+        return
+    mgr._gm_posts = []
+    poster = getattr(ctx, "post_to_channel", None)
+    for mid, head, lines in posts:
+        m = mgr.matches.get(mid)
+        for ck in (m.gm_channels() if m is not None else ()):
+            at = _ChannelCtx(ctx, ck)
+            # A GM channel looking at another match names this one.
+            where = (f"**{m.name}** (`{mid}`) "
+                     if mgr.active_by_channel.get(ck) != mid else "")
+            if ck == ctx.channel_key:
+                await ctx.send("\n".join(lines))
+            elif poster is not None:
+                await poster(ck, _filter_unit_lines(
+                    "\n".join([where + head] + lines), at, mgr))
+
+
+async def _post_event_lines(ctx: ReplyContext, mgr: MatchManager) -> None:
+    """Post what the handlers of events from linked matches said (#693,
+    MatchManager.send_event) to every channel showing their match, one post
+    per match as that channel's view reads it. (A match no channel shows
+    kept them for its hosts already.)"""
+    posts, mgr._event_posts = mgr._event_posts, []
+    told: Dict[Tuple[str, str], List[str]] = {}
+    for mid, src, _name, lines in posts:
+        told.setdefault((mid, src), []).extend(lines)
+    poster = getattr(ctx, "post_to_channel", None)
+    for (mid, src), lines in told.items():
+        if poster is None or mid not in mgr.matches:
+            continue
+        for ck in [c for c, at in mgr.active_by_channel.items() if at == mid]:
+            shown = _filter_unit_lines("\n".join(lines),
+                                       _ChannelCtx(ctx, ck), mgr)
+            if shown.strip():
+                text = f"📨 From match `{src}`:\n{shown}"
+                if ck == ctx.channel_key:
+                    await ctx.send(text)
+                else:
+                    await poster(ck, text)
+
+
 async def _post_window_elsewhere(ctx: ReplyContext, mgr: MatchManager
                                  ) -> None:
     """Post the reaction windows this command opened to the team channels
     reactions._note_team_posts recorded (R5), each as its channel's view
     reads it, through the surface's `post_to_channel`. A surface without it
     (a replay, a simulation) posts nothing."""
+    await _post_event_lines(ctx, mgr)
     posts = getattr(mgr, "_window_posts", None)
     if not posts:
         return
@@ -25858,6 +27875,26 @@ def _team_data_readable(ctx: ReplyContext, m: "Match", team: str) -> bool:
     return pov is None or str(pov) == str(team)
 
 
+def _group_data_readable(ctx: ReplyContext, m: "Match", name: str) -> bool:
+    """Whether the caller may read group `name`'s data (#701): the
+    team_data_visibility rule by its members' teams, so a group with units
+    of two teams is open to both. A group with no members left is a
+    host's."""
+    return _acts_as_host(ctx, m) or _group_data_open(
+        m, name, _view_pov(ctx, m, []))
+
+
+def _group_data_open(m: "Match", name: str, pov: Optional[str]) -> bool:
+    """Whether a player under view `pov` (None = omniscient) reads group
+    `name`'s data."""
+    mode = str(m.rules.get("team_data_visibility", "own"))
+    if mode != "own":
+        return mode == "all"
+    return pov is None or any(
+        str(m.entities[i].team) == str(pov) for i in m.groups.get(name, ())
+        if i in m.entities)
+
+
 def _host_names_hidden(ctx: ReplyContext, m: "Match") -> bool:
     """Whether the caller, a host of `m`, may name units the channel's view
     hides (W16): the match var pov_host_names_hidden when it is a bool,
@@ -25927,15 +27964,16 @@ _ENT_CORPSE_SUBS = frozenset({"info", "get", "set_var", "unset_var", "tp",
                               "var_add", "clear_var", "var_move",
                               "var_copy"})
 # The `!ent` container commands that take a store in a unit's place (#436:
-# `team:<t>`, `zone:<name>`, `map:<name>`, `match`).
+# `team:<t>`, `group:<name>`, `zone:<name>`, `map:<name>`, `player:<name>`,
+# `match`).
 _ENT_STORE_SUBS = frozenset({"var_add", "clear_var", "var_move", "var_copy"})
 
 
 def _ent_store_end(ctx: ReplyContext, m: "Match", token: Any
                    ) -> Optional[Tuple[str, str]]:
-    """(kind, name) when `token` names a store (#436), checked: the zone or
-    map exists, and a non-host's view may see the zone and read the team's
-    data; None for a unit or corpse id."""
+    """(kind, name) when `token` names a store (#436), checked: the group,
+    zone or map exists, and a non-host's view may see the zone and read the
+    team's or group's data; None for a unit or corpse id."""
     ref = parse_store_ref(token)
     if ref is None:
         return None
@@ -25947,9 +27985,27 @@ def _ent_store_end(ctx: ReplyContext, m: "Match", token: Any
             raise NotFound(f"Zone '{name}' not found.")
     elif kind == "map" and name not in m.maps:
         raise NotFound(f"Map `{name}` not found.")
+    elif kind == "player":
+        uid = player_data.resolve(m, name)
+        if not player_data.readable(m, uid, ME_USER.get(),
+                                    _player_host(ctx, m)):
+            raise VTTError(player_data.not_readable(m))
     elif kind == "team" and not _team_data_readable(ctx, m, name):
         raise VTTError(f"team `{name}`'s data is hidden from this channel.")
+    elif kind == "group" and (name not in m.groups or
+                              not _group_data_readable(ctx, m, name)):
+        raise NotFound(_no_group_text(ctx, m, name))
     return ref
+
+
+def _no_group_text(ctx: ReplyContext, m: "Match", name: str) -> str:
+    """The refusal for a group that is missing, or whose data this view may
+    not read: one wording for both under a team view."""
+    if _acts_as_host(ctx, m) or _query_pov(ctx, m) is None:
+        return f"Group `{name}` not found."
+    return (f"Could not find a group named `{name}`. Either it does not "
+            f"exist, or this channel currently does not have permission to "
+            f"view it.")
 
 
 def _query_zone(ctx: ReplyContext, m: "Match", name: str) -> None:
@@ -26064,6 +28120,53 @@ def _coords_flag(args: List[str]) -> Optional[bool]:
     return None
 
 
+async def _camera_let_go(ctx: ReplyContext, m: "Match") -> None:
+    """A camera moved by hand stops following (#689), and says so."""
+    if m.channel_follow.pop(ctx.channel_key, None):
+        await ctx.send("🎥 The camera no longer follows a unit "
+                       "(`!map follow <eid> | turn` starts again).")
+
+
+async def _map_follow(ctx: ReplyContext, m: "Match", args: List[str]):
+    """`!map follow [<eid> | turn | off]` (#689): the channel's window, and
+    the map it shows while no `!map use` picked one, go with a unit."""
+    _check_tail(args, 2, (), "!map follow [<eid> | turn | off]")
+    ck, pov = ctx.channel_key, _view_pov(ctx, m, [])
+    word = args[1] if len(args) > 1 else ""
+    if word.lower() in ("off", "clear", "none"):
+        was = m.channel_follow.pop(ck, None)
+        return await ctx.send("🎥 The camera stays where it is now."
+                              if was else "The camera follows no unit here.")
+    if word:
+        # A unit of that id wins over the word (as `!ent focus`).
+        if word.lower() == "turn" and word not in m.entities:
+            m.channel_follow[ck] = "turn"
+        else:
+            m.channel_follow[ck] = f"unit:{_query_eid(ctx, m, word)}"
+    what = m.channel_follow.get(ck)
+    if not what:
+        return await ctx.send("The camera follows no unit here: `!map follow "
+                              "<eid>` a unit, `!map follow turn` whoever is "
+                              "acting.")
+    e = m.followed_unit(ck, pov)
+    line = "🎥 The camera follows " + (
+        "whoever is acting" + (
+            f", now {_unit_name_here(ctx, m, e.id)}" if e else "")
+        if what == "turn" else
+        _unit_name_here(ctx, m, e.id) if e else
+        f"`{what[len('unit:'):]}`, which this view doesn't see now") + "."
+    pinned = m.channel_maps.get(ck)
+    if pinned in m.maps:
+        line += (f" This channel stays on map `{pinned}` "
+                 f"(`!map use clear` lets it change maps too).")
+    if not word or e is None or not m.viewport_engaged(m.maps[e.map]) \
+            or not _viewport_enabled(ctx, m):
+        return await ctx.send(line)
+    await ctx.send(line)
+    return await ctx.send(_map_render_reply(
+        ctx, m, [], mp=m.channel_map(ck, pov)))
+
+
 def _map_render_reply(ctx: ReplyContext, m, args: List[str],
                       extra_hidden=None, mp=None) -> str:
     """Build the standard map reply for map `mp` (None = the channel's map
@@ -26074,7 +28177,7 @@ def _map_render_reply(ctx: ReplyContext, m, args: List[str],
     pov = _view_pov(ctx, m, args)
     hidden = (m.hidden_layers_of(mp) | extra_hidden) if extra_hidden else None
     viewport = m.resolve_viewport(
-        ctx.channel_key, enabled=_viewport_enabled(ctx, m), mp=mp)
+        ctx.channel_key, enabled=_viewport_enabled(ctx, m), mp=mp, pov=pov)
     legend = _legend_flag(m, args)
     coords = _coords_flag(args)
     title = m.map_heading(mp, pov)
@@ -26339,7 +28442,10 @@ _PREVIEW_USAGE = (
     "`cone <x> <y>|<eid> <dir> <length> [half_angle] [end=round|flat] "
     "[origin=cell|edge] [metric=<m>] [from=<eid>]` | "
     "`line <x1> <y1>|<eid> <x2> <y2>|<eid> [width=<n>]` | "
-    "`rect <x1> <y1> <x2> <y2>` | `cells:<...>` words [cover] [los | "
+    "`rect <x1> <y1> <x2> <y2>` | `connected <x> <y>|<eid> [same=<template"
+    "|tag:<filter>|data:<path>>] [edge=yes]` | `spread <x> <y>|<eid> <n> "
+    "[steps=<n>]` | `cells:<...>` words, or several with `minus` / `plus` / "
+    "`and` between them, [cover] [los | "
     "los=<kind>] [min_cover=<n|any>] "
     "[color=<r,g,b|#rrggbb>] [opacity=<0-100>] (`cover`, #647: each "
     "cell's covered share, as tenths digits in text and opacity in "
@@ -26601,14 +28707,29 @@ def _preview_cells(ctx, m, toks: List[str],
     return desc, sorted({(cx, cy) for (cx, cy) in cells if mp.in_bounds(cx, cy)})
 
 
-SHAPE_KINDS = ("burst", "cone", "line", "rect")
+# The two that flood from cell to cell (#690, #660), and their own options:
+# an option word of the other shapes' commands keeps its meaning there
+# (`!tile fill water rect 1 1 3 3 steps=4` writes the tile's `steps`).
+FLOOD_KINDS = ("connected", "spread")
+FLOOD_OPTIONS = {"connected": ("same", "edge"), "spread": ("same", "steps")}
+SHAPE_KINDS = ("burst", "cone", "line", "rect") + FLOOD_KINDS
 SHAPE_OPTIONS = ("from", "end", "origin", "metric", "width", "los",
                  "min_cover")
+# #720: the words between two shapes, read from left to right.
+SHAPE_JOINS = ("minus", "plus", "and")
 SHAPE_HELP = (
     "A shape (#594) is `rect <x1> <y1> <x2> <y2>`, `burst <x> <y>|<eid> "
     "<r> [metric]` (or `burst from=<eid> <r>`: from the whole body), "
     "`cone <x> <y>|<eid> <dir> <length> [half_angle]`, `line <x1> <y1> "
-    "<x2> <y2> [width=<n>]` or `cells:` words; options `los` / "
+    "<x2> <y2> [width=<n>]`, `connected <x> <y>|<eid>` (every cell "
+    "reached from there through cells of the same tile template, or by "
+    "`same=tag:<filter>` / `same=data:<path>`, or through what `los=<kind>` "
+    "lets pass; `edge=yes` adds the cells around that stopped it), "
+    "`spread <x> <y>|<eid> <n> [steps=<n>]` (the n nearest cells reached "
+    "through open ground, `los=move` unless given) or `cells:` words, "
+    "alone or put together from left to right: `burst 5 5 3 minus burst 5 "
+    "5 1` (a ring), `<shape> plus <shape>`, `<shape> and <shape>` (what "
+    "both cover); options `los` / "
     "`los=<kind>` (keep the cells a line of that kind reaches: sight, "
     "move, tag:<filter>, when:<expression> or a line_kinds name), "
     "`min_cover=<n|any>` (the cells the shape covers at least that much, "
@@ -26617,26 +28738,58 @@ SHAPE_HELP = (
 
 def _shape_stray(word: str) -> str:
     """The start of the refusal of an option a shape command doesn't take."""
-    near = difflib.get_close_matches(
-        word.split("=", 1)[0].lower(), [*SHAPE_OPTIONS, "map"], n=1,
-        cutoff=0.6)
+    key = word.split("=", 1)[0].lower()
+    kinds = [k for k, opts in FLOOD_OPTIONS.items() if key in opts]
+    if kinds:
+        return (f"Unexpected `{word}` (`{key}=` goes with "
+                + " and ".join(f"`{k}`" for k in kinds) + ")")
+    near = difflib.get_close_matches(key, [*SHAPE_OPTIONS, "map"], n=1,
+                                     cutoff=0.6)
     return f"Unexpected `{word}`" + (
         f" (did you mean `{near[0]}=`?)" if near else "")
+
+
+class ShapeWords(list):
+    """The words of a combined shape (#720): the first shape's, then `more`,
+    a (join word, words, options) for each that follows."""
+    more: List[Tuple[str, List[str], Dict[str, Any]]] = []
 
 
 def _shape_split(args: List[str]) -> Tuple[List[str], Dict[str, Any],
                                            List[str]]:
     """(the shape's words, its options, the other key=value words) of a
     command's arguments: the option words SHAPE_OPTIONS names, and a bare
-    `los` (sight)."""
+    `los` (sight). Of shapes put together (SHAPE_JOINS) the words are a
+    ShapeWords, each shape with its own options."""
+    cuts = [i for i, a in enumerate(args)
+            if i and a.lower() in SHAPE_JOINS]
+    if not cuts:
+        return _one_shape_split(args)
+    toks, kv, other = _one_shape_split(args[:cuts[0]])
+    out = ShapeWords(toks)
+    out.more = []
+    for i, j in zip(cuts, cuts[1:] + [len(args)]):
+        t, k, o = _one_shape_split(args[i + 1:j])
+        if not t:
+            raise VTTError(f"`{args[i]}` stands between two shapes; the one "
+                           f"after it is missing.")
+        out.more.append((args[i].lower(), t, k))
+        other += o
+    return out, kv, other
+
+
+def _one_shape_split(args: List[str]) -> Tuple[List[str], Dict[str, Any],
+                                               List[str]]:
     toks: List[str] = []
+    own = FLOOD_OPTIONS.get(next(
+        (a.lower() for a in args if "=" not in a), ""), ())
     kv: Dict[str, Any] = {}
     other: List[str] = []
     for a in args:
         if "=" in a and not _is_cells_word(a):
             k, v = a.split("=", 1)
             kl = k.lower()
-            if kl in SHAPE_OPTIONS:
+            if kl in SHAPE_OPTIONS or kl in own:
                 if kl in kv:
                     raise VTTError(f"`{kl}=` is given twice.")
                 kv[kl] = v
@@ -26668,6 +28821,24 @@ def _shape_cells(ctx, m, toks: List[str], kv: Dict[str, Any], mp: "Map", *,
     tail = f" {usage}" if usage else ""
     if not toks:
         raise VTTError(f"Missing the shape. {SHAPE_HELP}{tail}")
+    more = getattr(toks, "more", None)
+    if more:
+        # #720: each shape by itself, then put together from left to right.
+        if shares is not None:
+            raise VTTError("`cover` shows the share of one shape, and this "
+                           "puts several together.")
+        desc, got = "", set()
+        for join, words, opts in [("", list(toks), kv), *more]:
+            d, part = _shape_cells(ctx, m, words, opts, mp,
+                                   keep_voids=keep_voids, pov=pov,
+                                   usage=usage, fog_view=fog_view)
+            if not join:
+                desc, got = d, set(part)
+                continue
+            desc += f" {join} {d}"
+            got = (got - set(part) if join == "minus" else
+                   got | set(part) if join == "plus" else got & set(part))
+        return desc, sorted(got)
     los = kv.get("los")
     if isinstance(los, str):
         if los.strip().lower() in LOS_OFF_WORDS_CMD:
@@ -26727,6 +28898,18 @@ def _shape_cells(ctx, m, toks: List[str], kv: Dict[str, Any], mp: "Map", *,
         return " ".join(toks), sorted(cells, key=lambda c: (c[1], c[0]))
     if head not in SHAPE_KINDS:
         raise VTTError(f"Unknown shape `{toks[0]}`. {SHAPE_HELP}{tail}")
+    if head in FLOOD_KINDS:
+        bad = next((k for k in ("from", "end", "origin", "metric", "width",
+                                "min_cover") if kv.get(k) is not None), None)
+        if bad is not None:
+            raise VTTError(f"A {head} shape takes no `{bad}=` (its options: "
+                           f"los=, " + ", ".join(
+                               f"{k}=" for k in FLOOD_OPTIONS[head]) + ").")
+        if shares is not None:
+            raise VTTError("`cover` shows the share of a burst, cone, line "
+                           "or rect; this shape takes whole cells.")
+        return _flood_shape(ctx, m, toks, kv, los, mp, keep_voids, fog_view,
+                            usage or f"Usage: {_PREVIEW_USAGE}")
     if los is not None and head == "rect":
         raise VTTError("A rect has no centre for `los` to start from: use a "
                        "burst, a cone or a line.")
@@ -26781,6 +28964,81 @@ def _shape_cells(ctx, m, toks: List[str], kv: Dict[str, Any], mp: "Map", *,
 
 
 LOS_OFF_WORDS_CMD = ("false", "off", "no", "none")
+
+
+def _flood_shape(ctx, m, toks: List[str], kv: Dict[str, Any], los: Any,
+                 mp: "Map", keep_voids: bool, fog_view: bool, usage: str
+                 ) -> Tuple[str, List[Tuple[int, int]]]:
+    """The `connected` (#690) and `spread` (#660) shapes: cells_connected()
+    and cells_spread() in the area commands. From a unit's id, its whole
+    body. A preview (`fog_view`) floods what the channel's view sees."""
+    head = toks[0].lower()
+    caster = None
+    if len(toks) > 1 and not _is_number_word(toks[1]):
+        caster = _query_eid(ctx, m, toks[1])
+        e = m.entities[caster]
+        if e.map != mp.name:
+            raise VTTError(f"`{toks[1]}` is on map `{e.map}`, not "
+                           f"`{mp.name}`.")
+        starts, i = m.body_cells(e), 2
+        at = starts[0]
+        where = f"`{m.entity_display_name(e, _query_pov(ctx, m))}`"
+    else:
+        x, y, i = _preview_point(ctx, m, toks, 1, "the point", mp,
+                                 cmd=head, usage=usage)
+        if not (mp.in_rect(x, y) if keep_voids else mp.in_bounds(x, y)):
+            raise OutOfBounds(f"({x},{y}) {mp.off_text(x, y)}")
+        at, starts, where = (x, y), [(x, y)], f"({x},{y})"
+        caster = m.cell_occupant(x, y, mp=mp)
+    counts: Dict[str, Optional[int]] = {"count": None, "steps": None}
+    if head == "spread":
+        if i < len(toks):
+            counts["count"], i = toks[i], i + 1
+        counts["steps"] = kv.get("steps")
+        for k, v in counts.items():
+            if v is None:
+                continue
+            try:
+                counts[k] = int(v)
+            except ValueError:
+                counts[k] = -1
+            if counts[k] < 0:
+                raise VTTError(
+                    ("The number of cells of a `spread`" if k == "count"
+                     else "`steps=`") + f" is a whole number, 0 or more; "
+                    f"got `{v}`.")
+        if counts["count"] is None and counts["steps"] is None:
+            raise VTTError("A `spread` needs how many cells it fills: "
+                           "`spread <x> <y> <n>` (or steps=<n>, how far).")
+    if len(toks) > i:
+        raise VTTError(f"Unexpected `{' '.join(toks[i:])}` in a {head} "
+                       f"shape. {usage}")
+    same = kv.get("same")
+    if head == "connected" and same is None and los is None:
+        same = "template"
+    if head == "spread" and "los" not in kv:
+        los = "move"
+    edge = str(kv.get("edge", "no")).strip().lower()
+    if edge not in ("yes", "on", "true", *LOS_OFF_WORDS_CMD):
+        raise VTTError(f"`edge=` is yes or no, got `{kv['edge']}`.")
+    pov = _view_pov(ctx, m, []) if fog_view else None
+    cells = m.connected_cells(
+        mp, at, starts, same=same, los=los, caster=caster,
+        limit=int(m.rules.get("formula_cell_limit", 100000)),
+        voids=keep_voids, edge=edge not in LOS_OFF_WORDS_CMD,
+        seen=None if pov is None else (
+            lambda x, y: m._fog_terrain_visible(pov, x, y, mp)),
+        what=f"`{head}`", **counts)
+    how = [f"same={same}"] * (same is not None) + (
+        [] if los is None else ["los"] if los is True else [f"los={los}"])
+    desc = (f"area connected to {where}" if head == "connected" else
+            "spread" + (f" of {counts['count']} cell(s)"
+                        if counts["count"] is not None else "")
+            + f" from {where}" + (f" within {counts['steps']} step(s)"
+                                  if counts["steps"] is not None else ""))
+    if head == "spread" and how == ["los=move"]:
+        how = []
+    return desc + (f" ({', '.join(how)})" if how else ""), sorted(cells)
 
 
 def _shape_los(m, mp: "Map", cells: List[Tuple[int, int]],
@@ -26852,14 +29110,19 @@ async def _map_preview(ctx, m, args: List[str], mp: "Map"):
     kv = {a.split("=", 1)[0].lower(): a.split("=", 1)[1] for a in opts}
     # #647: `cover` shows each cell's share of the shape
     covering = any(t.lower() == "cover" for t in toks[1:])
-    toks = [t for i, t in enumerate(toks) if i == 0 or t.lower() != "cover"]
+    if covering:
+        kept = ShapeWords(t for i, t in enumerate(toks)
+                          if i == 0 or t.lower() != "cover")
+        kept.more = getattr(toks, "more", [])
+        toks = kept
     rgb, opacity = _mark_style(m, kv)
     shares: Optional[Dict[Tuple[int, int], float]] = {} if covering else None
     if toks and toks[0].lower() not in SHAPE_KINDS \
             and not _is_cells_word(toks[0]) and not _is_number_word(toks[0]):
         raise VTTError(f"Unknown preview shape `{toks[0]}`. Usage: "
                        f"{_PREVIEW_USAGE}")
-    if covering and toks and _is_cells_word(toks[0]):
+    if covering and toks and not getattr(toks, "more", None) \
+            and _is_cells_word(toks[0]):
         raise VTTError("`cover` shows the share of a burst, cone, line or "
                        "rect; `cells:` words name whole cells.")
     pov = _view_pov(ctx, m, [])
@@ -26953,7 +29216,8 @@ async def _show_marked_map(ctx, m, pov, cells, head: str, who: str,
             reply = await hook(m, pov, highlights=highlights, mp=mp)
             return await ctx.send(reply) if reply else None
     viewport = m.resolve_viewport(ctx.channel_key,
-                                  enabled=_viewport_enabled(ctx, m), mp=mp)
+                                  enabled=_viewport_enabled(ctx, m), mp=mp,
+                                  pov=pov)
     colorize = (bool(getattr(ctx, "supports_color", False))
                 and getattr(m, "color_enabled", True))
     mglyph = str(m.rules.get("preview_glyph", "*") or "*")
@@ -27192,6 +29456,69 @@ def _void_summary(m: "Match", mp: "Map", res: Dict[str, Any]) -> List[str]:
     return lines
 
 
+def _scroll_text(m: Match, s: Dict[str, Any]) -> str:
+    """What a scroll (Match.shift_map's summary) did beyond the sliding."""
+    unseen, bits = s["unseen"], []
+    if s["killed"]:
+        bits.append("killed " + m.view_names_text(s["killed"], unseen))
+    if s["carried"]:
+        bits.append("carried along: " + m.units_named_text(s["carried"]))
+    over = []
+    if s["dropped_tiles"]:
+        over.append(f"{s['dropped_tiles']} tile cell(s)")
+    if s["clipped_zone_cells"]:
+        over.append(f"{s['clipped_zone_cells']} zone cell(s)")
+    if s["dropped_corpses"]:
+        over.append("the corpses of " + m.view_names_text(
+            s["dropped_corpses"], unseen))
+    if over:
+        bits.append("over the edge went " + ", ".join(over))
+    if s["removed_zones"]:
+        bits.append("zones gone with their last cell: " + m.view_names_text(
+            s["removed_zones"], unseen, "zone"))
+    return ("; ".join(bits)[:1].upper() + "; ".join(bits)[1:] + "."
+            if bits else "")
+
+
+def _map_shift(ctx: ReplyContext, m: Match, mgr: MatchManager,
+               args: List[str], mp: Map) -> str:
+    """`!map shift <dir> [<n>] [fill=<prefab>] [carry=<selector>]` (#730)."""
+    usage = "!map shift <dir> [<n>] [fill=<prefab>] [carry=<selector>]"
+    words = [a for a in args[1:] if "=" not in a]
+    opts = {a.split("=", 1)[0].lower(): a.split("=", 1)[1]
+            for a in args[1:] if "=" in a}
+    if not 1 <= len(words) <= 2:
+        raise VTTError(f"Usage: `{usage}`.")
+    way = normalize_direction(words[0])
+    if way not in DIRECTION_VECTORS:
+        raise VTTError(f"`{words[0]}` is not a direction.")
+    n = _parse_count(words[1], usage) if len(words) > 1 else 1
+    notes: List[str] = []
+    carry: List[str] = []
+    if opts.get("carry"):
+        ids = [_resolve_eid(m, t) for t in opts["carry"].split(",") if t]
+        carry = ids if all(i in m.entities for i in ids) else \
+            _target_selector(ctx, m, notes)(
+                "entity", split_command_line(opts["carry"]), True)
+    fill = None
+    if opts.get("fill"):
+        fill = edge_filler(mgr, m, mp, *_get_prefab(mgr, opts["fill"],
+                                                    read=True))
+    dx, dy = DIRECTION_VECTORS[way]
+    s, log = m.shift_map(mp, dx * n, dy * n, carry, fill)
+    said = [f"Scrolled map `{mp.name}` {n} cell(s) {way}. "
+            + _scroll_text(m, s)]
+    if s.get("fill"):
+        res = s["fill"]
+        said[0] = (said[0].rstrip() + f" Prefab `{opts['fill']}` fills the "
+                   f"freed edge" + (": " + ", ".join(
+                       f"`{u}`" for u in res["units"]) if res["units"]
+                       else "") + ".")
+        notes += res["notes"] + res["log"]
+    return "\n".join([said[0].rstrip()] + notes + log + [
+        _map_render_reply(ctx, m, [], mp=mp)])
+
+
 async def _map_void(ctx: ReplyContext, m: "Match", args: List[str],
                     mp: "Map"):
     """`!map void list | add | remove ...`: the map's void cells."""
@@ -27380,18 +29707,22 @@ for _sub, _usage in (
         ("unseen", "!map unseen [show | blank_named | blank_unnamed | hidden | default] [map=<map>]"),
         ("ground", "!map ground [<template> | none] [map=<map>]"),
         ("mode", "!map mode [text|image|default]"),
-        ("scene", "!map scene [full] [list] [as=<team>] [hide=<layers>] [coords=on|off] [legend=on|off] [map=<map>]"),
+        ("scene", "!map scene [full] [list | describe] [as=<team>] [hide=<layers>] [coords=on|off] [legend=on|off] [map=<map>]"),
         ("image", "!map image [full] [as=<team>] [hide=<layers>] [coords=on|off] [legend=on|off] [map=<map>]"),
         ("color", "!map color <on|off>"),
-        ("teamcolor", "!map teamcolor <list | clear <team> | <team> <color> [ascii=<name>]>"),
+        ("teamcolor", "!map teamcolor <list | clear <team> | <team> <color> [ascii=<name>] [style=solid|dashed|dotted|double]>"),
         ("resize", "!map resize <w> <h> [anchor] [map=<map>]"),
+        ("shift", "!map shift <dir> [<n>] [fill=<prefab>] [carry=<selector>] [map=<map>]"),
         ("layer", "!map layer <list | <name> <on|off>> [map=<map>]"),
+        ("effect", " | ".join(f"{u} [map=<map>]" for u in effect_usage(
+            "!map effect").split(" | "))),
         ("autoupdate", "!map autoupdate [on|off]"),
         ("legend", "!map legend <on|off>"),
         ("coords", "!map coords [on|off|clear]"),
         ("pan", "!map pan <dir> [n] [map=<map>]"),
         ("center", "!map center <eid | <x> <y>> [map=<map>]"),
         ("view", "!map view <reset | <x> <y>> [map=<map>]"),
+        ("follow", "!map follow [<eid> | turn | off]"),
         ("new", "!map new <new_map> <w> <h> | !map new <new_map> "
                 "from=<prefab> [rotate=<deg>] [flip=<h|v>] [team=<team>] | "
                 "!map new <new_map> shape=<mask ...>"),
@@ -27670,16 +30001,9 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
         if len(args) < 4:
             raise VTTError("Usage: `!map var set <path> <value>`.")
         value = _parse_scalar(args[3], args[2])
-        setting = {m.map_var_name(k): k for k in MAP_SETTING_RULES}.get(
-            args[2].split(".")[0])
-        if setting is not None:
-            # A setting's var takes what its own command would store
-            # (`!match fog`, `!map border`, `!map background`, `!map
-            # layer`): a value it can't read used to fall back silently.
-            if "." in args[2]:
-                raise VTTError(f"`{args[2].split('.')[0]}` is the map's "
-                               f"{setting} setting: it holds one value.")
-            value = map_setting_value(setting, value)
+        # A setting's var takes what its own command would store: a value it
+        # can't read used to fall back silently.
+        setting, value = m.map_setting_write(mp, args[2], value)
         check_no_value_ancestor(mp.vars, args[2], "map var")
         if setting == "tags":
             note_stored_tags(m.system_name, mp.vars.get(args[2]), value,
@@ -27724,7 +30048,7 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
                    f"del / list.")
 
 
-@registry.command("map", access="all", usage="!map [full] [as=<team>] [hide=<layers>] [legend=on|off] [coords=on|off] [map=<map>] | !map cell <x> <y> [for=<eid>] | !map preview <burst|cone|line|rect> ... | !map ent_sight <eid> | !map pan <dir> [n] | !map center <eid|x y> | !map view <x y|reset> | !map legend on|off | !map resize <w> <h> [anchor] | !map color on|off | !map teamcolor <team> <color> [ascii=<name>]|clear|list | !map colors", desc="Render the ASCII map for the active match, from this channel's POV. On large maps a per-channel VIEWPORT shows a window you pan: `!map pan <up|down|left|right> [n]` (exact n tiles), `!map center <eid>` or `!map center <x> <y>` (camera to an entity/coord), `!map view <x> <y>` / `!map view reset` (set/clear the top-left). The viewport engages when either grid dimension exceeds viewport_width/height (default 28), on Discord by default (viewport_mode rule). `!map legend on|off` toggles a glyph→meaning key under the map. `!map preview burst|cone|line|rect ...` (a point is `x y` or a unit's id, read at its aoe_origin cell; `burst from=<eid> <r>` measures from the unit's whole body, as unit distances do) shows the cells an area shape would cover (marked with the preview_glyph rule's character on cells without a unit; graphics surfaces draw translucent squares above units, colour/opacity from the preview_color / preview_opacity rules or `color=` / `opacity=`) and lists the visible units inside — nothing happens to them. `!map ent_sight <eid>` marks the cells that unit sees right now (range + line of sight from its whole body, like can_see) and lists the units it sees; under a team POV players may ask about their own team's units only. `!map full` (host-gated) forces the omniscient view; `as=<team>` (host-only) previews what that team sees (`as=omniscient` = everything), without binding a channel. `!map cell <x> <y>` describes one cell as players read it (#526: its units, the tile's and each zone's description, its corpses); `!map cell <x> <y> full` (host-gated) reports everything at one cell the channel can see — units, tile data, zones, corpses, and where its movement / sight block settings come from; `for=<eid>` adds whether the cell blocks that unit (hidden layers are left out), and `dir=<dir>` judges it for a step entering the cell that way (the block conditions' move_dir / from_x / from_y: a one-way door). `!map resize <w> <h> [anchor]` (host-gated) changes the grid size. `!map color on|off` / `!map teamcolor <team> <color> [ascii=<name>]` (clear/list) / `!map colors` control colors (a colour is a text or CSS colour name, #rrggbb / #rgb or [r, g, b]; images draw it as it is, the text map as its `ascii=` / `ascii_color` name or the nearest text colour). GRAPHICS: `!map background <key> [stretch|tile|center]` / `clear` (host-gated) sets the map's background sprite (a map var); `!map scene` prints a textual summary of the graphics render model; `!map image [full]` posts a rendered PNG of the scene (Discord-only surface hook; `full` host-gated). `!map border on|off` / `color <name>` / `opacity <0-100>` / `clear` (host-gated) overrides the grid-line border rules for one map, in its map vars (borders draw above the ground, below tiles/entities). MAPS: `!map new|list|delete|rename|copy|use`; `!map attach <map> <eid>` makes a unit carry a map (a map vehicle: a ship's deck, a building's interior), `!map detach <map>` frees it; `!map var set|get|del|list` keeps free-form data per map, host-gated like `!match var` (the setting vars — fog, fog memory, background, borders, hidden layers — take the same values as their commands). `!map mode text|image` (host-gated) sets the per-match default render mode — `image` makes a plain `!map` and the auto-update board render graphically on Discord (text surfaces fall back to ASCII). Sprites are a parallel layer for gui.py / Discord image attachments — ASCII is unaffected.")
+@registry.command("map", access="all", usage="!map [full] [as=<team>] [hide=<layers>] [legend=on|off] [coords=on|off] [map=<map>] | !map cell <x> <y> [for=<eid>] | !map preview <burst|cone|line|rect> ... | !map ent_sight <eid> | !map pan <dir> [n] | !map center <eid|x y> | !map view <x y|reset> | !map legend on|off | !map resize <w> <h> [anchor] | !map color on|off | !map teamcolor <team> <color> [ascii=<name>] [style=<style>]|clear|list | !map colors", desc="Render the ASCII map for the active match, from this channel's POV. On large maps a per-channel VIEWPORT shows a window you pan: `!map pan <up|down|left|right> [n]` (exact n tiles), `!map center <eid>` or `!map center <x> <y>` (camera to an entity/coord), `!map view <x> <y>` / `!map view reset` (set/clear the top-left). The viewport engages when either grid dimension exceeds viewport_width/height (default 28), on Discord by default (viewport_mode rule). `!map legend on|off` toggles a glyph→meaning key under the map. `!map preview burst|cone|line|rect ...` (a point is `x y` or a unit's id, read at its aoe_origin cell; `burst from=<eid> <r>` measures from the unit's whole body, as unit distances do) shows the cells an area shape would cover (marked with the preview_glyph rule's character on cells without a unit; graphics surfaces draw translucent squares above units, colour/opacity from the preview_color / preview_opacity rules or `color=` / `opacity=`) and lists the visible units inside — nothing happens to them. `!map ent_sight <eid>` marks the cells that unit sees right now (range + line of sight from its whole body, like can_see) and lists the units it sees; under a team POV players may ask about their own team's units only. `!map full` (host-gated) forces the omniscient view; `as=<team>` (host-only) previews what that team sees (`as=omniscient` = everything), without binding a channel. `!map cell <x> <y>` describes one cell as players read it (#526: its units, the tile's and each zone's description, its corpses); `!map cell <x> <y> full` (host-gated) reports everything at one cell the channel can see — units, tile data, zones, corpses, and where its movement / sight block settings come from; `for=<eid>` adds whether the cell blocks that unit (hidden layers are left out), and `dir=<dir>` judges it for a step entering the cell that way (the block conditions' move_dir / from_x / from_y: a one-way door). `!map resize <w> <h> [anchor]` (host-gated) changes the grid size. `!map color on|off` / `!map teamcolor <team> <color> [ascii=<name>] [style=solid|dashed|dotted|double]` (clear/list; `style=`: how images draw the team's outlines, so teams tell apart without colour) / `!map colors` control colors (a colour is a text or CSS colour name, #rrggbb / #rgb or [r, g, b]; images draw it as it is, the text map as its `ascii=` / `ascii_color` name or the nearest text colour). GRAPHICS: `!map background <key> [stretch|tile|center]` / `clear` (host-gated) sets the map's background sprite (a map var); `!map scene` prints a textual summary of the graphics render model; `!map image [full]` posts a rendered PNG of the scene (Discord-only surface hook; `full` host-gated). `!map border on|off` / `color <name>` / `opacity <0-100>` / `clear` (host-gated) overrides the grid-line border rules for one map, in its map vars (borders draw above the ground, below tiles/entities). MAPS: `!map new|list|delete|rename|copy|use`; `!map attach <map> <eid>` makes a unit carry a map (a map vehicle: a ship's deck, a building's interior), `!map detach <map>` frees it; `!map var set|get|del|list` keeps free-form data per map, host-gated like `!match var` (the setting vars — fog, fog memory, background, borders, hidden layers — take the same values as their commands). `!map mode text|image` (host-gated) sets the per-match default render mode — `image` makes a plain `!map` and the auto-update board render graphically on Discord (text surfaces fall back to ASCII). Sprites are a parallel layer for gui.py / Discord image attachments — ASCII is unaffected.")
 async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     m = active_match(mgr, ctx)
     args, mapspec = _pop_map_opt(args)
@@ -27752,12 +30076,12 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # maps names them; a list or `all` runs it on each); anything else
     # reads or renders one map by the hierarchy (`!map center <eid>`
     # frames that unit's map).
-    writes = (sub == "resize"
+    writes = (sub in ("resize", "shift")
               or (sub == "void" and len(args) >= 2
                   and args[1].lower() != "list")
               or (sub in ("background", "border", "unseen", "ground")
                   and len(args) >= 2)
-              or (sub == "layer" and len(args) >= 2
+              or (sub in ("layer", "effect") and len(args) >= 2
                   and args[1].lower() != "list"))
     unit = None
     named = (args[1:2] if sub in ("center", "ent_sight")
@@ -27944,12 +30268,13 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         sub = args[1:]
         _check_options(sub, {"as", "hide", "coords", "legend"}, "!map scene")
         words = [a.lower() for a in sub if not _OPTION_WORD.match(a)]
-        usage = ("`!map scene [full] [list] [as=<team>] [hide=<layers>] "
+        usage = ("`!map scene [full] [list | describe] [as=<team>] "
+                 "[hide=<layers>] "
                  "[coords=on|off] [legend=on|off]`")
         want_full = bool(sub) and sub[0].lower() == "full"
         rest = words[1:] if want_full else words
-        if rest not in ([], ["list"]):
-            bad = rest[1] if rest[:1] == ["list"] else rest[0]
+        if rest not in ([], ["list"], ["describe"]):
+            bad = rest[1] if rest[0] in ("list", "describe") else rest[0]
             return await refuse(ctx, f"❌ Unexpected `{bad}` — usage: {usage}.")
         if want_full and not _acts_as_host(ctx, m):
             return await refuse(ctx, "❌ `!map scene full` (omniscient) is host-only.")
@@ -27971,6 +30296,9 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if scene.get("blank"):
             # A map the view hasn't seen: a blank board in both renderers.
             return await ctx.send(f"Scene: blank board — {scene['blank']}")
+        if rest == ["describe"]:
+            # The words a posted image carries for screen readers (#697).
+            return await ctx.send(m.describe_scene(scene, pov, mp))
         coords = _coords_flag(sub)
         if coords is not None:
             scene["coords"] = coords
@@ -27998,6 +30326,9 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 for r in m.settle_effects(m._read_effects(
                     m._rule_effect_items("team_sprite_effects"), None,
                     {"pov_team": pov}))) or "none")
+            + (", map look: " + ", ".join(
+                sprite_effect_text(r) for r in scene["map_effects"])
+               if scene.get("map_effects") else "")
             + (f", legend: {len(scene['legend'])} entr"
                f"{'y' if len(scene['legend']) == 1 else 'ies'}"
                if "legend" in scene else "") + "."] \
@@ -28024,6 +30355,8 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                              + (", a size per line"
                                 if p.get("label_fit") == "per_line" else "")
                              + ")")
+                if p.get("line"):
+                    what += f", {p['line']} outline"
                 act = ", acting" if p.get("active") else ""
                 # The team look (team_sprite_effects) is named once, in the
                 # header, not on every unit.
@@ -28101,7 +30434,8 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if args and args[0].lower() == "teamcolor":
         if len(args) < 2:
             return await refuse(ctx,
-                "❌ Usage: `!map teamcolor <team> <color> [ascii=<name>]` | "
+                "❌ Usage: `!map teamcolor <team> <color> [ascii=<name>] "
+                "[style=<style>]` | "
                 "`clear <team>` | `list`.")
         op = args[1].lower()
         if op == "list":
@@ -28109,8 +30443,11 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 return await ctx.send("No team colors set.")
             def _tc(c: Any) -> str:
                 if isinstance(c, dict):
-                    return (f"{_tc(c.get('color'))} (text map: "
-                            f"{c.get('ascii')})")
+                    more = [f"{w} {c[k]}" for k, w in (
+                        ("ascii", "text map:"), ("style", "outlines:"))
+                        if c.get(k)]
+                    return _tc(c.get("color")) + (
+                        f" ({', '.join(more)})" if more else "")
                 return json.dumps(c) if isinstance(c, list) else str(c)
             lines = ["Team colors:"] + [
                 f"  `{t}` → {_tc(c)}" for t, c in by_name(m.team_colors.items())]
@@ -28121,25 +30458,37 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if m.team_colors.pop(args[2], None) is None:
                 return await ctx.send(f"Team `{args[2]}` has no colour set.")
             return await ctx.send(f"Cleared team color for `{args[2]}`.")
-        # set: !map teamcolor <team> <color> [ascii=<name>]
+        # set: !map teamcolor <team> <color> [ascii=<name>] [style=<s>]
         targs, ascii_c = _ascii_option(args, 3)
+        usage = ("!map teamcolor <team> <color> [ascii=<name>] "
+                 "[style=solid|dashed|dotted|double]")
         if len(targs) < 3:
-            return await refuse(ctx, "❌ Usage: `!map teamcolor <team> <color> "
-                                  "[ascii=<name>]`.")
-        _check_tail(targs, 3, (), "!map teamcolor <team> <color> "
-                    "[ascii=<name>]")
+            return await refuse(ctx, f"❌ Usage: `{usage}`.")
+        _check_tail(targs, 3, ("style",), usage)
+        style = next((a.split("=", 1)[1].strip().lower() for a in targs[3:]
+                      if a.lower().startswith("style=")), None)
+        if style in ("-", "none", "clear"):
+            style = "solid"
+        if style is not None and style not in SPRITE_LINE_STYLES:
+            return await refuse(ctx, f"❌ `style=` is one of "
+                                  f"{', '.join(SPRITE_LINE_STYLES)}, got "
+                                  f"`{style}`.")
         from logic import color_ok as _cok
         team, color = targs[1], _colour_word(targs[2])
         if not _cok(color):
             return await refuse(ctx, f"❌ unknown color `{targs[2]}`. "
                                   f"{_color_guide()}")
         old = m.team_colors.get(team)
-        if ascii_c is None and isinstance(old, dict):
-            ascii_c = old.get("ascii")
-        m.team_colors[team] = ({"color": color, "ascii": ascii_c}
-                               if ascii_c not in (None, "-") else color)
+        if isinstance(old, dict):
+            ascii_c = old.get("ascii") if ascii_c is None else ascii_c
+            style = old.get("style") if style is None else style
+        more = {**({"ascii": ascii_c} if ascii_c not in (None, "-") else {}),
+                **({"style": style} if style not in (None, "solid") else {})}
+        m.team_colors[team] = {"color": color, **more} if more else color
         shown = json.dumps(color) if isinstance(color, list) else color
-        return await ctx.send(f"Team `{team}` renders in {shown}."
+        return await ctx.send(f"Team `{team}` renders in {shown}"
+                              + (f", its outlines {style}"
+                                 if "style" in more else "") + "."
                               + _colour_note(color, ascii_c
                                              if ascii_c != "-" else None))
     if args and args[0].lower() == "resize":
@@ -28177,6 +30526,20 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if log:
             msg = msg + "\n" + "\n".join(log)
         return await ctx.send(msg + "\n" + _map_render_reply(ctx, m, [], mp=mp))
+    if sub == "shift":
+        return await ctx.send(_map_shift(ctx, m, mgr, args, mp))
+    # ---- !map effect add|remove|list|clear (#696) ----
+    if args and args[0].lower() == "effect":
+        what = (f"map `{mp.name}`" if len(m.maps) > 1
+                else f"**{m.name}**'s map")
+        new, reply = edit_effects(
+            args[1:], m.map_setting(mp, "sprite_effects"), what,
+            effect_usage("!map effect"))
+        if new is not _UNCHANGED:
+            if new is not None:
+                check_map_effects(new, "The effect")
+            m.set_map_setting(mp, "sprite_effects", new)
+        return await ctx.send(reply)
     # ---- !map layer <name> on|off | !map layer list ----
     if args and args[0].lower() == "layer":
         if len(args) < 2:
@@ -28248,6 +30611,8 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(
             f"Auto-legend {'ON' if m.map_legend_enabled else 'OFF'} for "
             f"**{m.name}**.")
+    if args and args[0].lower() == "follow":
+        return await _map_follow(ctx, m, args)
     if args and args[0].lower() == "pan":
         if not m.viewport_engaged(mp):
             return await ctx.send(
@@ -28265,6 +30630,7 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return await refuse(ctx, "❌ step count must be an integer.")
         dx, dy = DIRECTION_VECTORS[canon]
         m.pan_view(ctx.channel_key, dx * n, dy * n, mp)
+        await _camera_let_go(ctx, m)
         return await ctx.send(_map_render_reply(ctx, m, [], mp=mp))
     if args and args[0].lower() == "center":
         if not m.viewport_engaged(mp):
@@ -28287,10 +30653,12 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             m.center_view(ctx.channel_key, cx, cy, mp)
         else:
             return await refuse(ctx, "❌ Usage: `!map center <eid>` or `!map center <x> <y>`.")
+        await _camera_let_go(ctx, m)
         return await ctx.send(_map_render_reply(ctx, m, [], mp=mp))
     if args and args[0].lower() == "view":
         if len(args) >= 2 and args[1].lower() in ("reset", "clear"):
             m.clear_view(ctx.channel_key, mp)
+            await _camera_let_go(ctx, m)
             return await ctx.send(_map_render_reply(ctx, m, [], mp=mp))
         if len(args) >= 3:
             try:
@@ -28298,6 +30666,7 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             except ValueError:
                 return await refuse(ctx, "❌ Usage: `!map view <x> <y>` | `!map view reset`.")
             m.set_view(ctx.channel_key, vx, vy, mp)
+            await _camera_let_go(ctx, m)
             return await ctx.send(_map_render_reply(ctx, m, [], mp=mp))
         return await refuse(ctx, "❌ Usage: `!map view <x> <y>` (top-left) | `!map view reset`.")
     # One-off `hide=zones,fog` arg: suppress extra layers for this render
@@ -28801,11 +31170,16 @@ def autoupdate_board_text(mgr: MatchManager, m: "Match", channel_key: str,
     is a message of its own, which the surface adds): the summary for a
     state board, then the roster, as a player of the channel reads them,
     whoever turned the board on: the channel's team view, private vars
-    hidden, formula text per formula_text_visibility for a player."""
+    hidden, formula text per formula_text_visibility for a player. In the
+    GM channel it is what a host reads."""
     pov = m.channel_pov(channel_key)
-    hidden = (str(m.rules.get("formula_text_visibility", "all")) == "host"
+    # The GM channel's board reads as a host's `!list` there (#708).
+    gm = channel_key in m.gm_channels()
+    hidden = (not gm
+              and str(m.rules.get("formula_text_visibility", "all")) == "host"
               and getattr(m, "owner", None) is not None)
-    tokens = [(VAR_READER, VAR_READER.set(VarReader(team=pov, host=False))),
+    tokens = [(VAR_READER, VAR_READER.set(
+                  None if gm else VarReader(team=pov, host=False))),
               (FORMULA_TEXT_HIDDEN, FORMULA_TEXT_HIDDEN.set(hidden)),
               (CURRENT_WORKSPACE, CURRENT_WORKSPACE.set(mgr)),
               (PARTIAL_CACHE, PARTIAL_CACHE.set({})),
@@ -30659,6 +33033,27 @@ def _roll_word_hint(word: str, terms: List[str]) -> str:
     return ""
 
 
+class _RollCtx:
+    """The caller's context for a roll with a reason: it ends a one-line
+    result and stands above a longer one."""
+
+    def __init__(self, inner: ReplyContext, why: str):
+        object.__setattr__(self, "_inner", inner)
+        object.__setattr__(self, "_why", why)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_inner"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(object.__getattribute__(self, "_inner"), name, value)
+
+    async def send(self, message: Any = None, *a: Any, **k: Any) -> Any:
+        if isinstance(message, str) and not isinstance(message, Refusal):
+            message = (f"💭 {self._why}\n{message}" if "\n" in message
+                       else f"{message} 💭 {self._why}")
+        return await self._inner.send(message, *a, **k)
+
+
 @registry.command(
     "roll", access="all",
     usage="!roll [<n>x] <dice_or_list ...> | !roll odds <dice> [<op> <n>]",
@@ -30731,6 +33126,9 @@ async def roll_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return await _refuse_ex(ctx, ex)
         return await ctx.send(_table_roll_reply(m, args[0], reps, adjust,
                                                 keep))
+    # `!roll 2d6 # attack`: the reply says what the roll is for (#722).
+    if COMMAND_REASON.get() and args[0].lower() != "odds":
+        ctx = _RollCtx(ctx, COMMAND_REASON.get())
     text = " ".join(args)
     if "," in text and args[0].lower() != "odds":
         # A list roll: one item per roll, `item:weight` weighted like a
@@ -31246,7 +33644,8 @@ def _sweep_line(group: List[str], subst: Any) -> List[str]:
     cut = len(group)
     if group and group[0].lower() == "foreach" and ";" in group:
         cut = group.index(";")
-    return [subst(t) for t in group[:cut]] + group[cut:]
+    return [Reason(subst(t.text)) if isinstance(t, Reason) else subst(t)
+            for t in group[:cut]] + group[cut:]
 
 
 def _split_foreach_commands(cmd_tokens: List[str]) -> List[List[str]]:
@@ -31349,10 +33748,14 @@ async def _run_container(ctx: ReplyContext, args: List[str],
                 f"macro_step_limit; the rest are skipped.")
     mgr._macro_depth = depth + 1
     token = _GATE_LINES.set(True)
+    # The packets a sweep deals are one attempt on its units (#706).
+    hits = SHARE_HITS.set([]) if label == "foreach" else None
     try:
         return await inner(ctx, args, mgr)
     finally:
         _GATE_LINES.reset(token)
+        if hits is not None:
+            SHARE_HITS.reset(hits)
         mgr._macro_depth = depth
         if owner:
             mgr._nest_budget = None
@@ -31448,7 +33851,7 @@ async def _foreach_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 t, eid, name, x, y, team, i, total, emap))
             # A refusal names the unit (and the line) it came from (#588).
             where = f"`{eid}`" + (f" line {j}" if len(commands) > 1 else "")
-            if await registry.dispatch_no_snapshot(
+            if await _run_script_line(
                     sub[0], sub[1:], _pos_ctx(ctx, where, sub, many),
                     mgr) == ASSERT_STOP:
                 return await _stop_after_assert(
@@ -31513,7 +33916,7 @@ async def _foreach_cells(ctx: ReplyContext, mgr: MatchManager, m: Match,
                 t, "", "", x, y, "", i, total, mp.name))
             where = f"({x},{y})" + (f" line {j}" if len(commands) > 1
                                     else "")
-            if await registry.dispatch_no_snapshot(
+            if await _run_script_line(
                     sub[0], sub[1:], _pos_ctx(ctx, where, sub, many),
                     mgr) == ASSERT_STOP:
                 return await _stop_after_assert(
@@ -31572,6 +33975,12 @@ def _restore_snapshot(mgr: MatchManager, mid: str, snapshot: Snapshot,
             and _is_transfer_label(x.label)
             for x in old.history.command_saves):
         notes.append(_TRANSFER_UNDO_NOTE)
+    if notes is not None and any(
+            x.sequence >= snapshot.sequence and (
+                _EVENT_OUT_MARK in str(x.label)
+                or _EVENT_IN_RE.fullmatch(str(x.label)))
+            for x in old.history.command_saves):
+        notes.append(_EVENT_UNDO_NOTE)
     new_match = Match.from_dict(snapshot.state)
     # A link to a match deleted since stays gone (deleting a match drops
     # it from every match's links).
@@ -31579,7 +33988,13 @@ def _restore_snapshot(mgr: MatchManager, mid: str, snapshot: Snapshot,
     # Transfer history pointer first so the truncate below targets the
     # same object we just attached to the new match.
     new_match.history = old.history
+    # What the undone commands changed in player data (#710), read before
+    # the truncation joins changes no snapshot tells apart any more.
+    people = new_match.history.take_player_log(snapshot.sequence)
     new_match.history.truncate_after(snapshot)
+    people_notes = player_data.take_back(new_match, people)
+    if notes is not None:
+        notes.extend(people_notes)
     # The approval queue is runtime-only (never in a snapshot), so a fresh
     # Match would silently DROP every queued player request on an undo. It
     # would also restart request ids at r1, and a Discord Approve button
@@ -31607,6 +34022,7 @@ def _restore_snapshot(mgr: MatchManager, mid: str, snapshot: Snapshot,
         for ck, views in old.channel_views.items() if isinstance(views, dict)}
     new_match.channel_maps = {ck: mn for ck, mn in old.channel_maps.items()
                               if mn in new_match.maps}
+    new_match.channel_follow = dict(old.channel_follow)
     # Each user's `!ent focus` (#400) is display state too.
     new_match.unit_focus = dict(old.unit_focus)
     # A snapshot `!history import`ed from ANOTHER match restores that board
@@ -31680,7 +34096,8 @@ def _bindings_token(args: List[str]) -> Optional[str]:
 def _describe_binding(meta: Dict[str, Any]) -> str:
     pov = meta.get("pov")
     label = meta.get("label")
-    bits = [f"POV {pov}" if pov and pov != "omniscient" else "POV omniscient"]
+    bits = ["the GM channel" if meta.get("gm") else
+            f"POV {pov}" if pov and pov != "omniscient" else "POV omniscient"]
     if label:
         bits.append(f"label '{label}'")
     return ", ".join(bits)
@@ -31736,6 +34153,14 @@ _TRANSFER_LABELS = ("!ent transfer", "transfer_entity")
 _TRANSFER_OUT_MARK = " [transfer_entity]"
 
 
+# ... or an event (emit(match=), #693).
+_EVENT_OUT_MARK = " [emit to a linked match]"
+_EVENT_IN_RE = re.compile(r"event .+ \(from [^\s()]+\)")
+_EVENT_UNDO_NOTE = (
+    "⚠️ This undid an event sent between matches on THIS match only: the "
+    "other match keeps its side (undo there separately).")
+
+
 def _is_transfer_label(label: Any) -> bool:
     """Whether an undo step moved a unit between matches (either side)."""
     label = str(label)
@@ -31773,8 +34198,11 @@ def _check_overwrite(full: str, shown: str, overwrite: bool) -> None:
 
 
 def _bindings_suffix(notes: List[str]) -> str:
-    warn = [n for n in notes if n == _TRANSFER_UNDO_NOTE]
-    rest = [n for n in notes if n != _TRANSFER_UNDO_NOTE]
+    def side(n: str) -> bool:
+        return n in (_TRANSFER_UNDO_NOTE, _EVENT_UNDO_NOTE) or n.startswith(
+            (player_data.TAKEN_BACK, player_data.LEFT_ALONE))
+    warn = [n for n in notes if side(n)]
+    rest = [n for n in notes if not side(n)]
     return ((" Channels: " + "; ".join(rest) + ".") if rest else "") + \
         "".join("\n" + w for w in warn)
 
@@ -32168,7 +34596,8 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             label = (f"a command of round {snap.round_at_snapshot}"
                      if _whole_board_read_blocked(ctx, m)
                      or _host_private_read_refusal(ctx, m, "x")
-                     else f"`{snap.shown_label()}`")
+                     else f"`{snap.shown_label()}`"
+                     + (f" ({snap.why})" if snap.why else ""))
             back = _undo_turns_back(ctx, m, snap)
             _restore_snapshot(mgr, mid, snap, bmode, notes)
             return await ctx.send(
@@ -32338,6 +34767,19 @@ def _authors_line(m: Match, lo: int, hi: Optional[int],
     return [f"{verb}: {', '.join(who)}"]
 
 
+_REASON_LINES_MAX = 10
+
+
+def _reason_lines(m: Match, lo: int) -> List[str]:
+    """A line per command from snapshot sequence `lo` on that was typed
+    with a reason (#722), the newest _REASON_LINES_MAX of them."""
+    said = [s for s in m.history.command_saves if s.sequence >= lo and s.why]
+    more = len(said) - _REASON_LINES_MAX
+    return ([f"(… {more} earlier reason(s))"] if more > 0 else []) + [
+        f"💭 `{formula_label(s.shown_label())}`: {s.why}"
+        for s in said[-_REASON_LINES_MAX:]]
+
+
 def _undo_changes_nothing(ctx, m: Match, snap: Snapshot) -> bool:
     """True when restoring `snap` would leave the board as it is (T13: an
     `!undo turn 1` at the start of a turn restores the state already
@@ -32353,7 +34795,8 @@ def _undo_changes_nothing(ctx, m: Match, snap: Snapshot) -> bool:
             "now", "undo", _diff_rule_text(ctx, m))
     except Exception:
         return False
-    return "(no differences)" in lines
+    return "(no differences)" in lines \
+        and not player_data.back_lines(m, snap.sequence)
 
 
 async def _offer_further(ctx, m: Match, kind: str, n: int,
@@ -32420,7 +34863,11 @@ async def _undo_preview(ctx, m: Match, snap: Snapshot, what: str):
                 f"(nothing restored yet):")
     if snap.note:
         lines.insert(1, f"📝 {snap.note}")
-    lines[1:1] = _authors_line(m, snap.sequence, None, undone=True)
+    people = player_data.back_lines(m, snap.sequence)
+    if people:
+        lines = [ln for ln in lines if ln != "(no differences)"] + people
+    lines[1:1] = (_authors_line(m, snap.sequence, None, undone=True)
+                  + _reason_lines(m, snap.sequence))
     later = sum(1 for x in (m.history.round_saves + m.history.turn_saves
                             + m.history.command_saves)
                 if x.sequence > snap.sequence)
@@ -32601,13 +35048,19 @@ def _diff_entity(eid: str, ea: Dict[str, Any], eb: Dict[str, Any],
 # command appends to it, so it would appear in every diff.
 _DIFF_SKIP_KEYS = frozenset({
     "round_number", "active_index", "turn_order", "rules", "entities",
-    "global_passives", "groups", "maps", "map_order", "vars", "team_data",
+    "global_passives", "groups", "group_data", "maps", "map_order", "vars",
+    "team_data", "var_shares", "player_writes",
     "outcome", "event_log", "turns_elapsed", "turn_vacated", "round_started",
     "rng_seed", "rng_pos", "round_acted", "turn_order_dirty",
     "extra_turns", "extra_turn", "side_key", "side_units", "side_skipped",
     "round_sides", "round_side_order", "suspended_side", "extra_side",
     "side_done",
 })
+
+
+# How that line names a field its key says little about.
+_DIFF_FIELD_WORDS = {"held_says": "private lines for the hosts",
+                     "held_reminders": "secret reminders for the hosts"}
 
 
 def _snap_turn_name(snap: Snapshot, ctx: ReplyContext, m: Match) -> str:
@@ -32844,9 +35297,18 @@ def _format_snapshot_diff(snap_a: Snapshot, snap_b: Snapshot,
     for name in by_name(set(ga) | set(gb), key=str):
         if not same_value(ga.get(name), gb.get(name)):
             group_lines.append(f"  group `{name}`: {ga.get(name)!r} -> {gb.get(name)!r}")
+    group_lines += _diff_flat("data", sa.get("group_data") or {},
+                              sb.get("group_data") or {}, "  ")
+    sha, shb = ({(r["path"], ", ".join(f"`{u}`" for u in r["units"]))
+                 for r in s.get("var_shares") or []} for s in (sa, sb))
+    share_lines = [f"  {'-' if s in sha else '+'} `{s[0]}`: {s[1]}"
+                   for s in sorted(sha ^ shb)]
     if group_lines:
         lines.append("- Groups:")
         lines.extend(group_lines)
+    if share_lines:
+        lines.append("- Shared vars:")
+        lines.extend(share_lines)
     # Match vars and team data.
     mv = _diff_flat("", sa.get("vars") or {}, sb.get("vars") or {}, "  ")
     if mv:
@@ -32856,13 +35318,15 @@ def _format_snapshot_diff(snap_a: Snapshot, snap_b: Snapshot,
     if td:
         lines.append("- Team data:")
         lines.extend(td)
+    lines.extend(player_data.waiting_lines(sb.get("player_writes")))
     # Global passives.
     gp_changes = _diff_named("global passive", sa.get("global_passives") or {},
                              sb.get("global_passives") or {})
     if gp_changes:
         lines.append("- Global passives:")
         lines.extend(gp_changes)
-    other = sorted([f"`{k}`" for k in set(sa) | set(sb)
+    other = sorted([_DIFF_FIELD_WORDS.get(k, f"`{k}`")
+                    for k in set(sa) | set(sb)
                     if k not in _DIFF_SKIP_KEYS and not same_value(sa.get(k), sb.get(k))]
                    + map_other)
     if other:
@@ -33188,7 +35652,8 @@ registry.annotate_sub(
     desc=(
         "Save this server's matches, game systems and channel bindings to a "
         "JSON file in its saves folder (plain names only; server "
-        "administrators). Each server has its own folder. By default "
+        "administrators); saved templates, prefabs and player data aren't "
+        "in it. Each server has its own folder. By default "
         "excludes per-match autosave history (which can be large); pass "
         "`include_history=yes` to bundle the round/turn/command/manual "
         "saves for full campaign backup."
@@ -34055,6 +36520,8 @@ def _clamp_store_refs(ctx: ReplyContext, m: "Match") -> List[Tuple[str, str]]:
                  if pov is None or m.zone_visible_to(z, pov, mp)]
     refs += [("team", t) for t in by_name(m.team_data)
              if _team_data_readable(ctx, m, t)]
+    refs += [("group", g) for g in by_name(m.group_data)
+             if _group_data_readable(ctx, m, g)]
     return refs
 
 
@@ -34063,6 +36530,8 @@ def _store_clamp_hidden(ctx: ReplyContext, m: "Match",
     """V44: a store clamp on a path the reader may not read: a zone's
     private data path, or a match / map var path for a non-host."""
     kind, name = ref
+    if kind == "player":
+        return True
     if kind in ("match", "map"):
         return not _acts_as_host(ctx, m)
     if kind == "zone":
@@ -34141,6 +36610,7 @@ registry.annotate_sub(
         "the legal side); 'hard' always enforces. Entity-level clamps "
         "completely override system-level clamps on the same path. In the "
         "unit's place a STORE (#364): `team:<t>` (team data), "
+        "`group:<name>` (a group's), "
         "`zone:<name>` (a zone's data; its definition's clamps, `!zone def "
         "clamp`, apply too, the zone's own winning), `map:<name>` (map vars) "
         "or `match` (match vars): a shared mana pool stops at 0, a door's "
@@ -34153,6 +36623,7 @@ registry.annotate_sub(
     "clamp", "remove",
     usage="!clamp remove <eid> <path>",
     desc=("Remove an entity-level clamp, or a store's own (`team:<t>`, "
+          "`group:<name>`, "
           "`zone:<name>`, `map:<name>`, `match`). Aliases: del, rm."),
 )
 registry.annotate_sub(
@@ -34169,7 +36640,8 @@ registry.annotate_sub(
     usage="!clamp list [eid]",
     desc=("List entity-level clamps for one entity (if eid given) or all, "
           "with the stores' clamps (#364) the channel may read; a store "
-          "(`team:<t>`, `zone:<name>`, `map:<name>`, `match`) lists its own "
+          "(`team:<t>`, `group:<name>`, `zone:<name>`, `map:<name>`, "
+          "`match`) lists its own "
           "and, for a zone, its definition's."),
 )
 
@@ -35311,9 +37783,16 @@ async def log_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
           else f"{len(m.event_log)}")
     lines = [f"**Event log** (showing {len(entries)} of {of}):"]
     show_by = _attribution_shown(m, "log")
+    said = None
     for e in entries:
         by = (f" — by {attribution_text(e['by'], e.get('approved_by'))}"
               if show_by and e.get("by") else "")
+        # A command's reason, once above what it did.
+        why = e.get("why")
+        why = (why, e.get("by"), e.get("round")) if why else None
+        if why and why != said:
+            lines.append(f"💭 {why[0]}")
+        said = why
         lines.append(f"`R{e.get('round')}` " + _render_event(m, e) + by)
     return await ctx.send("\n".join(lines))
 
@@ -35859,6 +38338,9 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             title, body = registry.help_for(["tile", "def"])
             return await ctx.send(f"**{title}**\n{body}")
         dsub = args[1].lower()
+        if dsub in _DEF_HISTORY:
+            return await _match_def_history(ctx, m, args[1:],
+                                            "tile_templates", "!tile def")
 
         if dsub in _GRANT_SUBS:
             # !tile def grant <name> <status> ... (#290)
@@ -36751,6 +39233,7 @@ registry.annotate_sub(
         "!tile def info <name> | "
         "!tile def copy <name> <new_name> | "
         "!tile def rename <name> <new_name> [templates=yes] | "
+        "!tile def history <name> [<n>] | !tile def revert <name> [<n>] | "
         "!tile def tags <name> <tag ...> | "
         "!tile def looks <name> [<json> | -] | "
         "!tile def variants <name> [<sprite ...> | -] | "
@@ -38681,6 +41164,9 @@ async def _zone_def_cmd(ctx: ReplyContext, args: List[str], m: Match):
         title, body = registry.help_for(["zone", "def"])
         return await ctx.send(f"**{title}**\n{body}")
     dsub = args[1].lower()
+    if dsub in _DEF_HISTORY:
+        return await _match_def_history(ctx, m, args[1:],
+                                        "zone_definitions", "!zone def")
     if dsub == "list":
         _check_tail(args, 2, (), "!zone def list")
         if not m.zone_definitions:
@@ -39416,9 +41902,12 @@ async def _status_level_edit(ctx: ReplyContext, args: List[str], m: Any,
             sdef.pop(STATUS_LEVELS_FIELD, None)
         return Refusal(f"❌ {ex}")
     levels[spec] = entry
+    whose = (("beside the records it holds itself, whose names win"
+              if root == ACTION_CHANGES_KEY else
+              f"that doesn't hold its own `{root}`"))
     return (f"`{name}` at level `{spec}`: {field} = {value!r} (read live by "
-            f"every instance at that level that doesn't hold its own "
-            f"`{root}`)." + _modifier_lines(m, field, value))
+            f"every instance at that level {whose})."
+            + _modifier_lines(m, field, value))
 
 
 def _match_program_check(m: Match):
@@ -40537,6 +43026,9 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"**{title}**\n{body}")
     m = active_match(mgr, ctx)
     sub = args[0].lower()
+    if sub in _DEF_HISTORY:
+        return await _match_def_history(ctx, m, args, "status_definitions",
+                                        "!status")
 
     reply = await _status_def_sub(ctx, args, m, "!status {sub}",
                                   _match_program_check(m))
@@ -41445,6 +43937,60 @@ async def mod_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     return await _help_fallback(ctx, ["mod"], args[0] if args else None)
 
 
+async def _define_func(ctx: ReplyContext, m: Match, name: str,
+                       params: List[str], defaults: Dict[str, Any],
+                       body: str) -> Any:
+    """Check and store formula function `name` (`!func def`, `!edit`)."""
+    # Validate the body BEFORE storing: the known functions are the
+    # match's and the name being defined (a recursive function), the
+    # known names its parameters. A call to a function not defined yet is
+    # stored with a warning, as on a system (user call: two functions
+    # may call each other, and a setup is typed in any order).
+    known = {name, *m.formula_functions}
+    missing: List[str] = []
+    while True:
+        try:
+            FormulaEngine._prepare(
+                body, "exec", known_funcs=frozenset(known | set(missing)),
+                known_params=frozenset(params))
+            break
+        except FormulaError as ex:
+            unknown = UNKNOWN_FUNC_RE.match(str(ex))
+            if unknown is None or unknown.group(1) in missing:
+                return await refuse(ctx,
+                                    f"❌ invalid function body: {ex}")
+            missing.append(unknown.group(1))
+    note = "".join(
+        f"\n⚠️ It calls `{x}`, which isn't built in or defined yet: "
+        f"`{name}` fails until `!func def {x} ...`."
+        + (" Did you mean " + " or ".join(f"`{c}`" for c in near) + "?"
+           if near else "")
+        for x in missing
+        for near in [near_functions(x, known | set(function_reference()))])
+    # Capture the prior definition (if any) so an overwrite can show
+    # the GM what changed — silently replacing a function is exactly
+    # the kind of edit that's easy to do by accident, so we surface
+    # the before/after.
+    prior = m.formula_functions.get(name)
+    _check_owner(m, "func", name, ctx)
+    try:
+        fn = m.define_formula_function(name, params, body,
+                                       defaults=defaults)
+    except (VTTError, DuplicateId) as ex:
+        return await _refuse_ex(ctx, ex)
+    _set_author(m, "func", name, ctx)
+    note_stored(body, "exec", False, params)
+    if prior is not None:
+        return await ctx.send(
+            f"Redefined formula function `{name}` (overwrote an "
+            f"existing definition).\n"
+            f"  was: `{prior.signature()}` → {prior.body}\n"
+            f"  now: `{fn.signature()}` → {fn.body}" + note
+        )
+    return await ctx.send(f"Defined formula function "
+                          f"`{fn.signature()}`." + note)
+
+
 @registry.command(
     "func",
     usage=("!func <def|remove|list|info|describe|rename> ..."),
@@ -41467,6 +44013,9 @@ async def func_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"**{title}**\n{body}")
     m = active_match(mgr, ctx)
     sub = args[0].lower()
+    if sub in _DEF_HISTORY:
+        return await _match_def_history(ctx, m, args, "formula_functions",
+                                        "!func")
 
     # ---- def <name> <params> <body> ----
     # params is one token: comma-separated identifiers, or one of
@@ -41485,43 +44034,7 @@ async def func_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             params, defaults = _func_params(params_token)
         except VTTError as ex:
             return await _refuse_ex(ctx, ex)
-        # Validate the body BEFORE storing — known_funcs is the current
-        # registry plus the name being defined (so a recursive function
-        # validates), and known_params is this function's parameters.
-        from formula import validate_program as _vp, FormulaError as _FE
-        known = frozenset(m.formula_functions.keys()) | {name}
-        try:
-            # Build the body validator with params allowed. validate_program
-            # doesn't take known_params, so use the lower-level path.
-            from formula import FormulaEngine as _FEng
-            _FEng._prepare(
-                body, "exec",
-                known_funcs=known,
-                known_params=frozenset(params),
-            )
-        except _FE as ex:
-            return await refuse(ctx, f"❌ invalid function body: {ex}")
-        # Capture the prior definition (if any) so an overwrite can show
-        # the GM what changed — silently replacing a function is exactly
-        # the kind of edit that's easy to do by accident, so we surface
-        # the before/after.
-        prior = m.formula_functions.get(name)
-        _check_owner(m, "func", name, ctx)
-        try:
-            fn = m.define_formula_function(name, params, body,
-                                           defaults=defaults)
-        except (VTTError, DuplicateId) as ex:
-            return await _refuse_ex(ctx, ex)
-        _set_author(m, "func", name, ctx)
-        note_stored(body, "exec", False, params)
-        if prior is not None:
-            return await ctx.send(
-                f"Redefined formula function `{name}` (overwrote an "
-                f"existing definition).\n"
-                f"  was: `{prior.signature()}` → {prior.body}\n"
-                f"  now: `{fn.signature()}` → {fn.body}"
-            )
-        return await ctx.send(f"Defined formula function `{fn.signature()}`.")
+        return await _define_func(ctx, m, name, params, defaults, body)
 
     # ---- rename <name> <new_name> ----
     if sub == "rename":
@@ -41748,6 +44261,7 @@ _ZONE_DEF_USAGE = (
     "!zone def grant_condition <name> [<formula ...>] | "
     "!zone def grant_bodies <name> <root|all|-> | "
     "!zone def rename <name> <new_name> [templates=yes] | "
+    "!zone def history <name> [<n>] | !zone def revert <name> [<n>] | "
     "!zone def copy <name> <new_name> | "
     "!zone def remove <name> [confirm] | "
     "!zone def list | !zone def info <name>"
@@ -42474,6 +44988,22 @@ def _shown_cmd(tokens: Any) -> str:
     return text.replace("`", "'")
 
 
+# Set while a line of a batch, sweep, macro or `!run` file runs: an `eval`
+# there that gives nothing says nothing (user call; a typed one prints
+# "= `None`").
+_SCRIPT_LINE: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "vtt_script_line", default=False)
+
+
+async def _run_script_line(name: str, args: List[str], ctx: ReplyContext,
+                           mgr: MatchManager) -> Any:
+    token = _SCRIPT_LINE.set(True)
+    try:
+        return await registry.dispatch_no_snapshot(name, args, ctx, mgr)
+    finally:
+        _SCRIPT_LINE.reset(token)
+
+
 class _PosCtx:
     """A container line's reply context (#588): a refusal sent through it
     gains the line's position in front of its first line, `full` (the
@@ -42622,8 +45152,11 @@ def _restore_all_matches(mgr: MatchManager, snap: Dict[str, Any],
     are left as they are unless deleted or replaced (comparing a big match
     nobody touched cost a serialization per run)."""
     # A reaction window the undone lines opened isn't posted (R5).
+    mgr._event_posts = []
     if getattr(mgr, "_window_posts", None):
         mgr._window_posts = []
+    if getattr(mgr, "_gm_posts", None):
+        mgr._gm_posts = []
     # A match deleted, restored or rerun by them is as it was: no news for
     # `!server audit`.
     audit = _AUDIT_NOTES.get()
@@ -42702,6 +45235,12 @@ def _dry_reaches_out(name: str, args: List[str]) -> Optional[str]:
     rollback can't undo: a rename or a replace told to rewrite the game
     system or the server's libraries too, a board. Previews are fine."""
     low = [str(a).lower() for a in args]
+    if name == "edit":
+        _place, opts, new = editor.parse(args)
+        if new is not None and ("template" in opts or "system" in opts):
+            return ("it stores a text outside the match, which a rollback "
+                    "can't undo")
+        return None
     if name == "search":
         reach = [w for w in low[1:] if w in _SEARCH_SCOPE_WORDS]
         if reach and "confirm" in low[1:] \
@@ -42862,6 +45401,276 @@ async def dry_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                                      + ["Rolled back."]))
 
 
+# ---- !at (#721) ------------------------------------------------------
+# A read on the match as it stood at a snapshot of its undo history. The
+# match of that moment stands in for the live one while the command runs,
+# then the live one (never touched) stands there again.
+
+# Whether an `!at` runs a command on a past state of the match.
+_READING_PAST: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "vtt_reading_past", default=False)
+# Commands that read nothing of the match's past: the bot, the server and
+# its libraries, the rules (a match follows its system as it is now), the
+# undo history, the requests waiting.
+_PAST_ELSEWHERE = frozenset({
+    "again", "approve", "as", "cancel", "deny", "dry", "help", "history",
+    "host", "match_toplevel", "mod", "owner", "pending", "prefab", "roll",
+    "run", "say", "search", "selector", "server", "simulate", "store",
+    "system", "template", "undo", "whoami"})
+# Reads that set how the channel shows the live match.
+_PAST_DISPLAY = frozenset({("map", "pan"), ("map", "center"),
+                           ("map", "view"), ("map", "use"),
+                           ("map", "follow"),
+                           ("map", "autoupdate"), ("list", "autoupdate"),
+                           ("state", "autoupdate"), ("ent", "focus")})
+
+
+def _past_refusal(name: str, args: List[str]) -> Optional[str]:
+    """Why `!at` can't run `!name args`, or None. The lines of a batch or
+    a sweep it runs are judged one by one."""
+    name = name.lower()
+    args = _canonical_sub(name, list(args))
+    sub = str(args[0]).lower() if args else ""
+    shown = f"`!{name}{' ' + sub if sub and name != 'eval' else ''}`"
+    if name == "at":
+        return Refusal("❌ `!at` can't run inside another `!at`.")
+    if name in ("batch", "foreach", "eval"):
+        return None
+    if name in _PAST_ELSEWHERE or (name, sub) == ("table", "roll") or (
+            name == "match" and sub not in ("outcome", "info")):
+        return Refusal(f"❌ `!at` can't run {shown}: it reads nothing of "
+                       f"this match's past.")
+    if (name, sub) in _PAST_DISPLAY:
+        return Refusal(f"❌ `!at` can't run {shown}: it sets how this "
+                       f"channel shows the match now.")
+    if not _guarded_read(name, args) \
+            and (name, sub) not in _UNGUARDED_READS:
+        return Refusal(f"❌ `!at` only reads, and {shown} changes the match "
+                       f"(`!undo` and `!history restore` go back to a "
+                       f"moment).")
+    return None
+
+
+_AT_KINDS = {"round": "round", "rounds": "round", "turn": "turn",
+             "turns": "turn", "command": "command", "commands": "command",
+             "save": "save", "saves": "save"}
+
+
+def _at_snapshot(m: Match, kind: str, which: str) -> Snapshot:
+    """The snapshot `!at <kind> <which>` names: a round by its number, a
+    turn or a command by the number `!history list` shows, a manual save by
+    its name; `-1` the last one, `-2` the one before it."""
+    h = m.history
+    if kind == "save":
+        if which in h.manual_saves:
+            return h.manual_saves[which]
+        near = near_names(which, h.manual_saves, 2, _SUGGEST_MAX)
+        raise VTTError(
+            f"No save `{which}`"
+            + ("; the closest: " + ", ".join(f"`{x}`" for x in near) + "."
+               if near else " (`!history list manual` shows them)."))
+    saves = {"round": h.round_saves, "turn": h.turn_saves,
+             "command": h.command_saves}[kind]
+    try:
+        n = int(which)
+    except ValueError:
+        raise VTTError(f"`{which}` isn't a number: `!at {kind} <n>` takes "
+                       + ("a round's number" if kind == "round" else
+                          f"the number `!history list {kind}s` shows")
+                       + ", or `-1` for the last one.")
+    if not saves:
+        raise VTTError(f"The undo history holds no {kind} snapshots.")
+    if n < 0:
+        if -n > len(saves):
+            raise VTTError(f"The undo history holds {len(saves)} {kind} "
+                           f"snapshot(s), so `-{len(saves)}` is the oldest.")
+        return saves[n]
+    for s in saves:
+        if (s.round_at_snapshot if kind == "round" else s.sequence) == n:
+            return s
+    if kind == "round":
+        have = ", ".join(str(r) for r in sorted(
+            {s.round_at_snapshot for s in saves})[-20:])
+        raise VTTError(f"The undo history holds no start of round {n} "
+                       f"(it holds: {have}).")
+    raise VTTError(f"The undo history holds no {kind} snapshot {n} "
+                   f"(`!history list {kind}s` shows their numbers, `-1` is "
+                   f"the last one).")
+
+
+def _past_match(mgr: MatchManager, live: Match, snap: Snapshot) -> Match:
+    """The match as it stood at `snap`, to stand in for `live` while a
+    command reads it: that moment's board under the rules, the hosts and
+    the channel settings of now, as an undo to it would have them."""
+    past = Match.from_dict(snap.state)
+    _drop_dead_links(mgr, past)
+    past.paused = None
+    past.channel_views = {
+        ck: {mn: copy.deepcopy(v) for mn, v in views.items()
+             if mn in past.maps}
+        for ck, views in live.channel_views.items()
+        if isinstance(views, dict)}
+    past.channel_maps = {ck: mn for ck, mn in live.channel_maps.items()
+                         if mn in past.maps}
+    past.channel_follow = dict(live.channel_follow)
+    past.bound_channels = copy.deepcopy(live.bound_channels)
+    past.unit_focus = dict(live.unit_focus)
+    past.system_name, past.uid = live.system_name, live.uid
+    past.id, past.name, past.owner = live.id, live.name, live.owner
+    past.cohosts = copy.deepcopy(live.cohosts)
+    past.access_overrides = copy.deepcopy(live.access_overrides)
+    past.access_limits = copy.deepcopy(live.access_limits)
+    if past.system_name in mgr.systems:
+        mgr.apply_system_rules(past)
+    return past
+
+
+def _at_moment(ctx: ReplyContext, m: Match, snap: Snapshot) -> str:
+    """The line `!at`'s reply opens with."""
+    r = snap.round_at_snapshot
+    if snap.kind == "round":
+        when = f"the start of round {r}"
+    elif snap.kind == "turn":
+        when = f"the start of {_snap_turn_name(snap, ctx, m)}'s turn, " \
+               f"round {r}"
+    elif snap.kind == "command":
+        label = _last_step_label(ctx, m, snap)
+        when = f"round {r}, before {label}" if label.startswith("`") \
+            else f"before {label}"
+    else:
+        when = f"the save `{snap.label}`, round {r}"
+    return f"🕰 **At {when}:**"
+
+
+class _PastCtx:
+    """The caller's context while `!at` runs a command: its first reply
+    opens with the moment it shows (a refusal keeps to itself), boards and
+    prompts of the live match stay out of it, and a surface that draws the
+    map itself (the GUI's canvas) draws that moment's."""
+
+    def __init__(self, inner: ReplyContext, head: str, past: Match):
+        def put(k: str, v: Any) -> None:
+            object.__setattr__(self, k, v)
+        put("_inner", inner)
+        put("_head", head)
+        put("refused", False)
+        for k in ("prompt_choice", "offer_resume", "offer_confirm",
+                  "offer_choice", "offer_actions", "offer_suggestions",
+                  "offer_editor", "post_picture",
+                  "set_autoupdate", "set_roster_autoupdate",
+                  "retire_server_boards", "post_to_channel"):
+            put(k, None)
+        mark = getattr(inner, "show_past_match", None)
+        for k in ("show_scene_view", "show_preview", "post_scene_image"):
+            fn = getattr(inner, k, None)
+            put(k, None if fn is None else self._drawing(
+                fn, mark, past, k == "post_scene_image"))
+
+    def _drawing(self, fn: Any, mark: Any, past: Match, posts: bool) -> Any:
+        def shown(*a: Any, **k: Any) -> Any:
+            out = fn(*a, **k)
+            if mark is not None:
+                mark(past)
+            return out
+
+        async def posted(*a: Any, **k: Any) -> Any:
+            await self.open()
+            return await shown(*a, **k)
+        return posted if posts else shown
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_inner"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(object.__getattribute__(self, "_inner"), name, value)
+
+    async def open(self) -> None:
+        """Say the moment by itself, before an image or when the command
+        said nothing."""
+        head = object.__getattribute__(self, "_head")
+        if head:
+            object.__setattr__(self, "_head", "")
+            await self._inner.send(head)
+
+    async def send(self, message: Any = None, *a: Any, **k: Any) -> Any:
+        head = object.__getattribute__(self, "_head")
+        if isinstance(message, Refusal):
+            object.__setattr__(self, "refused", True)
+        elif head and message is not None:
+            object.__setattr__(self, "_head", "")
+            message = Lines(f"{head}\n{message}")
+        return await self._inner.send(message, *a, **k)
+
+
+@registry.command(
+    "at", raw_args=True, snapshot=False, access="host_only",
+    usage=("!at <round <n> | turn <n> | command <n> | save <name>> "
+           "<command ...>"),
+    desc=(
+        "Run a command that reads on this channel's match as it stood at a "
+        "moment of its undo history, and change nothing: `!at round 3 map`, "
+        "`!at turn -1 ent info ogre`, `!at save before_boss list`. The "
+        "moment: the start of round n, a turn or a command by the number "
+        "`!history list turns` / `!history list commands` shows (a command "
+        "snapshot is the match right before that command), or a manual save "
+        "by its name; `-1` is the last snapshot of its kind, `-2` the one "
+        "before it, as `!undo turn 2` counts. The reply opens with the "
+        "moment it shows. Everything of the board is that moment's: units, "
+        "tiles, the fog and what each team had seen, whose turn it was; the "
+        "game system's rules, the hosts and this channel's view are "
+        "today's. Reads only: the listings and maps, `!ent info` / `dump`, "
+        "`!find`, `!dist`, `!log`, `!assert`, `!eval` (its writes are "
+        "refused), and a `!batch` or `!foreach` of them. Hosts only unless "
+        "`!host access` opens it; a player then reads what this channel's "
+        "view shows of that moment."),
+)
+async def at_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
+    if not args:
+        title, body = registry.help_for(["at"])
+        return await ctx.send(f"**{title}**\n{body}")
+    usage = registry._help["at"]["usage"]
+    kind = _AT_KINDS.get(str(args[0]).lower())
+    if kind is None:
+        raise VTTError(f"`{args[0]}` is no moment: `!at` reads at a `round`, "
+                       f"a `turn`, a `command` or a `save` — usage: "
+                       f"`{usage}`")
+    if len(args) < 3:
+        raise VTTError(f"`!at {' '.join(map(str, args))}` needs "
+                       + ("a number and " if len(args) < 2 and kind != "save"
+                          else "a save's name and " if len(args) < 2 else "")
+                       + f"the command to run — usage: `{usage}`")
+    if _READING_PAST.get():
+        return await ctx.send(_past_refusal("at", []))
+    m = active_match(mgr, ctx)
+    mid = m.id
+    name, rest = registry._resolve_alias(str(args[2]).lower().lstrip("!"),
+                                         list(args[3:]), mgr, ctx)
+    refusal = _past_refusal(name, rest) if name in registry._handlers else None
+    if refusal:
+        return await ctx.send(refusal)
+    snap = _at_snapshot(m, kind, str(args[1]))
+    head = _at_moment(ctx, m, snap)
+    past = _past_match(mgr, m, snap)
+    pctx = _PastCtx(ctx, head, past)
+    await _flush_formula_log(ctx)
+    tokens = [(v, v.set(x)) for v, x in (
+        (_READING_PAST, True), (_GATE_LINES, True),
+        (PARTIAL_CACHE, {}), (PRIVATE_SCAN, {}), (_QUERY_COMMAND, [None]))]
+    # Where the match stands among the server's (`!match list`'s order) is
+    # kept: the same key takes the past one and the live one back.
+    mgr.matches[mid] = past
+    try:
+        await registry.dispatch_no_snapshot(name, rest, pctx, mgr)
+        await _flush_formula_log(pctx)
+    finally:
+        mgr.matches[mid] = m
+        for v, tok in reversed(tokens):
+            v.reset(tok)
+        FORMULA_LOG_SINK.get().clear()
+    if not pctx.refused:
+        await pctx.open()
+
+
 # ---- !simulate (#230) ------------------------------------------------
 # A command run many times on throwaway copies of the match, each run with
 # its own RNG sequence, reporting what the runs did: var changes as
@@ -42897,6 +45706,93 @@ async def _sim_pass_windows(sctx: Any, mgr: MatchManager, mid: str) -> bool:
             await refuse(sctx, f"❌ {e}")
             break
     return did
+
+
+class _Sandbox:
+    """Play on every match of the server that is put back at the end
+    (`!simulate`, `!system tryout`): the states, the RNGs and the undo
+    counters as they were. `start(seed)` begins a run with its own rolls,
+    `restore()` puts back the matches the run reached."""
+
+    def __init__(self, mgr: MatchManager, mid: str):
+        self.mgr, self.mid = mgr, mid
+        self.touched: Set[str] = set()
+        self.dirty = False
+
+    def __enter__(self) -> "_Sandbox":
+        mgr = self.mgr
+        self.snap = _snapshot_all_matches(mgr)
+        self.rngs = {k: (x._rng.getstate() if x._rng is not None else None,
+                         x._rng_seed, x.rng_position())
+                     for k, x in mgr.matches.items()}
+        self.seqs = {k: x.history._seq for k, x in mgr.matches.items()}
+        self.tokens = [(_DRY_ACTIVE, _DRY_ACTIVE.set("simulate")),
+                       (STORED_TAGS, STORED_TAGS.set(None)),
+                       (MATCHES_TOUCHED, MATCHES_TOUCHED.set(self.touched))]
+        return self
+
+    def start(self, seed: str) -> None:
+        for k, x in self.mgr.matches.items():
+            x._rng = CountingRandom(f"{seed}/{k}")
+            x._rng_seed = effective_seed(x)
+        self.dirty = True
+        self.touched.clear()
+        self.touched.add(self.mid)
+
+    def restore(self) -> None:
+        # Only the matches this run reached; __exit__ puts every match back
+        # once at the end.
+        _restore_all_matches(self.mgr, self.snap, only=self.touched)
+
+    def __exit__(self, *exc: Any) -> None:
+        for var, token in reversed(self.tokens):
+            var.reset(token)
+        mgr = self.mgr
+        if self.dirty:  # a run's changes (or the untouched matches' check)
+            _restore_all_matches(mgr, self.snap)
+        for k, sq in self.seqs.items():
+            if k in mgr.matches:
+                mgr.matches[k].history._seq = sq
+        for k, (state, gen_seed, pos) in self.rngs.items():
+            x = mgr.matches.get(k)
+            if x is None:
+                continue
+            if state is None:
+                x._rng, x._rng_seed, x.rng_pos = None, None, pos
+            else:
+                x._rng = CountingRandom(gen_seed)
+                x._rng.setstate(state)
+                x._rng_seed = gen_seed
+
+
+async def _sim_command(name: str, rest: List[str], sctx: Any,
+                       mgr: MatchManager, mid: str, passes: bool) -> bool:
+    """One command of a sandboxed run with everything that follows a typed
+    one (auras, sizes, grants, watchers). `passes`: a reaction window it
+    leaves waiting closes as if its units passed; True when one did."""
+    cur = mgr.matches.get(mid)
+    if cur is not None:
+        cur._summon_count = 0
+    sink = FORMULA_LOG_SINK.set([])
+    try:
+        await registry.dispatch_no_snapshot(name, rest, sctx, mgr)
+        passed = passes and await _sim_pass_windows(sctx, mgr, mid)
+        cur = mgr.matches.get(mid)
+        if cur is not None:
+            _release_holds(cur)
+            cur.surface_log(cur.redraw_los_auras()[0])
+            cur.surface_log(cur.sync_touched_sizes())
+            if cur._grants_present():
+                cur.surface_log(cur.sync_zone_grants())
+            if cur.has_watchers():
+                for line in cur.fire_watchers():
+                    sctx.replies.append(str(line))
+                _release_holds(cur)
+        return passed
+    finally:
+        FORMULA_LOG_SINK.reset(sink)
+
+
 _SIM_LIST_CAP = 8           # values shown per distribution
 _SIM_LINE_CAP = 40          # unit / var / status lines shown
 
@@ -42912,6 +45808,7 @@ class _SimCtx:
         object.__setattr__(self, "replies", [])
         for k in ("prompt_choice", "offer_resume", "offer_confirm",
                   "offer_choice", "offer_actions", "offer_suggestions",
+                  "offer_editor", "post_picture",
                   "post_scene_image",
                   "show_scene_view", "set_autoupdate", "set_roster_autoupdate",
                   "retire_server_boards", "post_to_channel"):
@@ -43166,33 +46063,18 @@ async def simulate_cmd(ctx: ReplyContext, args: List[str],
     pre_outcome = m.outcome
     unread: Dict[str, str] = {}     # tally -> why its first miss couldn't
 
-    snap = _snapshot_all_matches(mgr)
-    rngs = {k: (x._rng.getstate() if x._rng is not None else None,
-                x._rng_seed, x.rng_position())
-            for k, x in mgr.matches.items()}
-    seqs = {k: x.history._seq for k, x in mgr.matches.items()}
     runs: List[Dict[str, Any]] = []
-    dirty = False
     budget = limit
     stopped = False
     errors: List[str] = []
     error_runs = 0
-    token = _DRY_ACTIVE.set("simulate")
-    tags_token = STORED_TAGS.set(None)
-    touched: Set[str] = set()
-    touch_token = MATCHES_TOUCHED.set(touched)
-    try:
+    with _Sandbox(mgr, mid) as box:
         for run in range(n):
             if budget <= 0:
                 stopped = True
                 break
-            for k, x in mgr.matches.items():
-                x._rng = CountingRandom(f"{seed}/{run}/{k}")
-                x._rng_seed = effective_seed(x)
+            box.start(f"{seed}/{run}")
             sctx = _SimCtx(ctx)
-            dirty = True
-            touched.clear()
-            touched.add(mid)
             rec: Dict[str, Any] = {"steps": 0, "met": False}
             failed = None
             for _step in range(steps):
@@ -43201,28 +46083,9 @@ async def simulate_cmd(ctx: ReplyContext, args: List[str],
                     break
                 budget -= 1
                 rec["steps"] += 1
-                cur = mgr.matches.get(mid)
-                if cur is not None:
-                    cur._summon_count = 0
-                sink = FORMULA_LOG_SINK.set([])
-                try:
-                    await registry.dispatch_no_snapshot(name, rest, sctx, mgr)
-                    if react_mode == "pass" and await _sim_pass_windows(
-                            sctx, mgr, mid):
-                        rec["passed"] = True
-                    cur = mgr.matches.get(mid)
-                    if cur is not None:
-                        _release_holds(cur)
-                        cur.surface_log(cur.redraw_los_auras()[0])
-                        cur.surface_log(cur.sync_touched_sizes())
-                        if cur._grants_present():
-                            cur.surface_log(cur.sync_zone_grants())
-                        if cur.has_watchers():
-                            for line in cur.fire_watchers():
-                                sctx.replies.append(str(line))
-                            _release_holds(cur)
-                finally:
-                    FORMULA_LOG_SINK.reset(sink)
+                if await _sim_command(name, rest, sctx, mgr, mid,
+                                      react_mode == "pass"):
+                    rec["passed"] = True
                 cur = mgr.matches.get(mid)
                 if cur is None:
                     break
@@ -43247,8 +46110,6 @@ async def simulate_cmd(ctx: ReplyContext, args: List[str],
                         break
             if stopped:
                 # Cut by the step limit part-way: the run isn't counted.
-                _restore_all_matches(mgr, snap)
-                dirty = False
                 break
             cur = mgr.matches.get(mid)
             if failed is None and cur is not None:
@@ -43287,33 +46148,12 @@ async def simulate_cmd(ctx: ReplyContext, args: List[str],
                 error_runs += 1
                 if len(errors) < 3 and bad[0] not in errors:
                     errors.append(bad[0])
-            # Only the matches this run reached go back now; the finally
-            # below puts every match back once at the end.
-            _restore_all_matches(mgr, snap, only=touched)
+            box.restore()
             if failed is not None:
                 return await refuse(ctx, f"{failed} Nothing was kept.")
             runs.append(rec)
             # Other servers' commands get a turn between runs.
             await asyncio.sleep(0)
-    finally:
-        MATCHES_TOUCHED.reset(touch_token)
-        STORED_TAGS.reset(tags_token)
-        _DRY_ACTIVE.reset(token)
-        if dirty:       # a run's changes (or the untouched matches' check)
-            _restore_all_matches(mgr, snap)
-        for k, sq in seqs.items():
-            if k in mgr.matches:
-                mgr.matches[k].history._seq = sq
-        for k, (state, gen_seed, pos) in rngs.items():
-            x = mgr.matches.get(k)
-            if x is None:
-                continue
-            if state is None:
-                x._rng, x._rng_seed, x.rng_pos = None, None, pos
-            else:
-                x._rng = CountingRandom(gen_seed)
-                x._rng.setstate(state)
-                x._rng_seed = gen_seed
     for k, src in enumerate(opts["tally"]):
         if src in unread and all(r["tally"][k] == _SIM_UNREAD for r in runs
                                  if len(r.get("tally", [])) > k):
@@ -43323,6 +46163,32 @@ async def simulate_cmd(ctx: ReplyContext, args: List[str],
     return await ctx.send(_sim_report(
         name, rest, runs, n, seed, steps, until, opts["tally"], pre,
         units, var_filter, errors, error_runs, stopped, limit, unread))
+
+
+async def _system_tryout(ctx: ReplyContext, args: List[str],
+                         mgr: MatchManager) -> Any:
+    """`!system tryout [<n>] [seed=<text>] [full]` (#712, tryout.py)."""
+    usage = "!system tryout [<n>] [seed=<text>] [full]"
+    limit = owner_limit("simulate_step_limit")
+    n, seed, full = min(100, limit), "", False
+    for w in args[1:]:
+        if w.lower().startswith("seed=") and len(w) > 5:
+            seed = w[5:]
+        elif w.lower() == "full":
+            full = True
+        else:
+            n = _parse_count(w, usage)
+            if not 1 <= n <= limit:
+                raise VTTError(f"The number of action uses is 1 to {limit} "
+                               f"(the owner limit simulate_step_limit).")
+    if _DRY_ACTIVE.get():
+        raise VTTError("`!system tryout` can't run inside `!"
+                       f"{_DRY_ACTIVE.get()}`.")
+    m = active_match(mgr, ctx)
+    _whole_view_only(ctx, m, "!system tryout", "formulas and unit ids")
+    from tryout import tryout
+    return await ctx.send(await tryout(ctx, mgr, m, n,
+                                       seed or new_rng_seed()[:8], full))
 
 
 def _sim_report(name: str, rest: List[str], runs: List[Dict[str, Any]],
@@ -43545,7 +46411,7 @@ async def _batch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         for i, sub in enumerate(parts):
             if not sub:
                 continue
-            if await registry.dispatch_no_snapshot(
+            if await _run_script_line(
                     sub[0], sub[1:], _pos_ctx(ctx, f"line {i + 1}", sub, many),
                     mgr) == ASSERT_STOP:
                 return await _stop_after_assert(
@@ -43559,7 +46425,7 @@ async def _batch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     for i, sub in enumerate(parts):
         token = _STRICT_BATCH.set(True)
         try:
-            result = await registry.dispatch_no_snapshot(
+            result = await _run_script_line(
                 sub[0], sub[1:], _pos_ctx(watch, f"line {i + 1}", sub, many),
                 mgr)
         except Exception:
@@ -44259,7 +47125,7 @@ async def _exec_macro(nodes, ctx, mgr, sc: "_Script",
                 await refuse(ctx, Refusal(f"parse error in `{line[:50]}`: "
                                           f"{ex}", (sc.where(node[2]),)))
                 continue
-            if toks and await registry.dispatch_no_snapshot(
+            if toks and await _run_script_line(
                     toks[0], toks[1:],
                     _pos_ctx(ctx, sc.where(node[2]), toks, sc.many),
                     mgr) == ASSERT_STOP:
@@ -44665,6 +47531,8 @@ async def macro_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"**{title}**\n{body}")
     m = active_match(mgr, ctx)
     sub = args[0].lower()
+    if sub in _DEF_HISTORY:
+        return await _match_def_history(ctx, m, args, "macros", "!macro")
 
     if sub in ("rename", "copy"):
         if await return_help_if_not_enough_args(ctx, args, 3, "macro", sub):
@@ -45146,6 +48014,8 @@ async def table_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"**{title}**\n{body}")
     m = active_match(mgr, ctx)
     sub = args[0].lower()
+    if sub in _DEF_HISTORY:
+        return await _match_def_history(ctx, m, args, "tables", "!table")
 
     if sub == "rename":
         if await return_help_if_not_enough_args(ctx, args, 3, "table", "rename"):
@@ -45320,6 +48190,26 @@ for _subs, _usage in (
     registry.annotate_sub('watch', *_subs, usage=_usage)
 
 
+# Earlier versions of definitions (#734), on every library that keeps them.
+for _root, _what in (("func", "formula function"), ("status", "status"),
+                     ("table", "table"), ("macro", "macro"),
+                     ("watch", "watcher")):
+    registry.annotate_sub(
+        _root, "history", usage=f"!{_root} history <name> [<n>]",
+        desc=(f"The earlier versions of a {_what}, newest first, each with "
+              f"the edit that replaced it, who made it and when; with a "
+              f"number, that version in full beside the definition as it "
+              f"stands. A command that changes or removes one keeps the "
+              f"version it replaced (an undo too), up to "
+              f"definition_history_limit."))
+    registry.annotate_sub(
+        _root, "revert", usage=f"!{_root} revert <name> [<n>]",
+        desc=(f"Bring back an earlier version of a {_what} (`!{_root} "
+              f"history <name>` numbers them; the newest one without a "
+              f"number), a removed one too. The version it replaces is kept "
+              f"in its place; an undo step."))
+
+
 def _watch_options(words: List[str]) -> Tuple[Dict[str, Any], Optional[str]]:
     """The options after a watcher's condition and effect (`!watch add`,
     `!system watch add`): once / once_each / each / tag=<filter>. Returns
@@ -45418,6 +48308,8 @@ async def watch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"**{title}**\n{body}")
     m = active_match(mgr, ctx)
     sub = args[0].lower()
+    if sub in _DEF_HISTORY:
+        return await _match_def_history(ctx, m, args, "watchers", "!watch")
 
     if sub == "add":
         if await return_help_if_not_enough_args(ctx, args, 4, "watch", "add"):
@@ -45591,7 +48483,8 @@ def _event_only_on_units(m: Match, name: str) -> bool:
                 or any(p.fires_on(hook) for p in m.held_passives(e)):
             return True
     return any(p.fires_on(hook)
-               for ps in m.team_passives.values() for p in ps.values())
+               for ps in (*m.team_passives.values(),
+                          *m.group_passives.values()) for p in ps.values())
 
 
 @registry.command(
@@ -45600,12 +48493,13 @@ def _event_only_on_units(m: Match, name: str) -> bool:
     desc=(
         "Fire a custom EVENT on the event bus. Every passive subscribed via "
         "`when` = `event:<name>` runs: global passives fire once; passing "
-        "`to=<eid>` ALSO fires that entity's team + own handlers (self = the "
+        "`to=<eid>` ALSO fires that entity's team, group and own handlers (self = the "
         "target) — a directed event. Any other `key=value` pairs form the "
         "event PAYLOAD, readable inside a handler with event_get(key[, "
         "default]) / event_has(key); the handler also sees `event_name`. "
         "Subscribe a handler with `!passive add <eid> <pid> event:<name> "
-        "\"<formula>\"` (or !gpassive / !team passive). The same event fires "
+        "\"<formula>\"` (or !gpassive / !team passive / !ent group passive). "
+        "The same event fires "
         "from formulas via emit(name, payload, target). Decouples cause from "
         "effect — the GM's extensible hook surface. Zones answer events too "
         "(#438): a zone (or zone definition) holding an `event:<name>` hook "
@@ -45651,9 +48545,9 @@ async def emit_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     tail = ("\n" + "\n".join(x for x in log if x)) if any(log) else ""
     if not fired and target is None and zone is None \
             and _event_only_on_units(m, name):
-        # An own or team passive never hears an event sent to nobody.
-        tail += (f"\n💡 A unit's own passives, its statuses' and its team's "
-                 f"answer an event sent to that unit: `!emit {name} "
+        # An own, team or group passive never hears an event sent to nobody.
+        tail += (f"\n💡 A unit's own passives, its statuses', its team's and "
+                 f"its groups' answer an event sent to that unit: `!emit {name} "
                  f"to=<id>`; a `!gpassive` answers every `{name}`.")
     return await ctx.send(
         f"Emitted `{name}`{at}; {fired} handler(s) fired.{tail}")
@@ -45667,6 +48561,120 @@ for _subs, _usage in (
         (('clear',), '!team clear <team> [path]'),
         (('passive',), '!team passive <add <team> <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] <formula ...> | remove <team> <pid> | list <team> | priority <team> <pid> <n> | extra_turns <team> <pid> <on|off|default> | joiners <team> <pid> <on|off|default> | group_turns <team> <pid> <on|off|default> | condition <team> <pid> [<expr ...> | -] | data <team> <pid> [<path> [<value ...> | -]] | enable <team> <pid|all> | disable <team> <pid|all> | effect <team> <pid> <add <name> <effect> [<field>=<value> ...] | remove <name> | list | clear>>')):
     registry.annotate_sub('team', *_subs, usage=_usage)
+
+
+async def _holder_passive(ctx: ReplyContext, args: List[str], m: "Match",
+                          kind: str, at: int) -> Any:
+    """`!team passive ...` and `!ent group passive ...` (#701): the passives
+    a team or a group gives its units. `at` is where the verb stands in
+    `args`; the holder's name and the passive's id follow it."""
+    head = ("team", "passive") if kind == "team" else ("ent", "group")
+    cmd = "!team passive" if kind == "team" else "!ent group passive"
+    noun = kind.capitalize()
+    psub = args[at].lower() if len(args) > at else ""
+    words = args[at + 1:]
+
+    async def short(n: int) -> bool:
+        return await return_help_if_not_enough_args(ctx, args, at + 1 + n,
+                                                    *head)
+    known = ("add", "remove", "del", "rm", "list", "priority", "extra_turns",
+             "joiners", "group_turns", "condition", "data", "enable",
+             "disable", "effect")
+    if psub not in known:
+        return await refuse(ctx, f"❌ Usage: `{cmd} <add|remove|list|priority|"
+                                 f"extra_turns|joiners|group_turns|condition|"
+                                 f"data|enable|disable|effect> ...`")
+    if await short({"add": 4, "list": 1, "condition": 2, "data": 2,
+                    "enable": 2, "disable": 2, "remove": 2, "del": 2,
+                    "rm": 2}.get(psub, 3)):
+        return
+    name = words[0]
+    if kind == "group" and name not in m.groups:
+        raise NotFound(f"Group `{name}` not found.")
+    held = m.holder_passives(kind)
+    if psub == "list":
+        _check_tail(args, at + 2, (), f"{cmd} list <{kind}>")
+        bucket = held.get(name) or {}
+        if not bucket:
+            return await ctx.send(f"{kind} `{name}` has no passives.")
+        lines = [f"{noun} passives for `{name}`:"]
+        for pid, p in bucket.items():
+            lines.append(_format_passive_line(pid, p))
+        return await ctx.send("\n".join(lines))
+    if psub in ("enable", "disable"):
+        _check_tail(args, at + 3, (), f"{cmd} {psub} <{kind}> "
+                                      f"<passive_id|all>")
+        if not held.get(name):
+            return await refuse(ctx, f"❌ {kind} `{name}` has no passives.")
+        return await ctx.send(_toggle_passives(
+            held[name], words[1], psub == "enable", f"{kind} `{name}`"))
+    pid = words[1]
+    if psub == "add":
+        target_val, scope_val, prio, xturns, joiners, gturns, cond, rest = \
+            _passive_opts(words[3:], words[2])
+        formula = normalize_body_source(" ".join(rest).strip())
+        try:
+            when = ",".join(passive_hooks(words[2].lower()))
+        except VTTError as ex:
+            return await _refuse_ex(ctx, ex)
+        if not formula:
+            return await refuse(ctx, "❌ passive formula cannot be empty.")
+        try:
+            _check_passive_formulas(formula, cond, m.formula_functions.keys())
+        except VTTError as ex:
+            return await _refuse_ex(ctx, ex)
+        if pid in (held.get(name) or {}):
+            return await refuse(ctx, f"❌ {kind} `{name}` already has passive "
+                                     f"`{pid}`.")
+        held.setdefault(name, {})[pid] = Passive(
+            id=pid, when=when, formula=formula, target=target_val,
+            scope=scope_val, priority=prio, extra_turns=xturns,
+            joiners=joiners, group_turns=gturns, condition=cond)
+        return await ctx.send(
+            f"Added {kind} passive `{pid}` ({when}) to `{name}`."
+            + _selfless_warning("", when, formula))
+    p = (held.get(name) or {}).get(pid)
+    if p is None:
+        return await refuse(ctx, f"❌ {kind} `{name}` has no passive `{pid}`.")
+    label = f"{noun} passive `{name}.{pid}`"
+    if psub in ("remove", "del", "rm"):
+        _check_tail(args, at + 3, (), f"{cmd} remove <{kind}> <passive_id>")
+        del held[name][pid]
+        if not held[name]:
+            del held[name]
+        return await ctx.send(f"Removed {kind} passive `{pid}` from "
+                              f"`{name}`.")
+    if psub == "effect":
+        # #624: sprite effects on every unit of the holder.
+        new, reply = edit_effects(
+            words[2:], p.sprite_effects, f"{kind} passive `{name}.{pid}`",
+            effect_usage(f"{cmd} effect <{kind}> <passive_id>"))
+        if new is not _UNCHANGED:
+            p.sprite_effects = new
+        return await ctx.send(reply)
+    if psub in ("condition", "data"):
+        _c, reply = _passive_field_edit(psub, p, words[2:], label,
+                                        m.formula_functions.keys())
+        return await ctx.send(reply)
+    if psub == "priority":
+        _check_tail(args, at + 4, (),
+                    f"{cmd} priority <{kind}> <passive_id> <n>")
+        p.priority = checked_priority(words[2], "priority")
+        return await ctx.send(f"{label} now has priority {p.priority} "
+                              f"(higher runs first).")
+    _check_tail(args, at + 4, (), f"{cmd} {psub} <{kind}> <passive_id> "
+                                  f"<on|off|default>")
+    if psub == "extra_turns":
+        p.extra_turns = _extra_turns_word(words[2], psub)
+        return await ctx.send(f"{label} on extra turns: "
+                              f"{_extra_turns_text(p.extra_turns)}.")
+    if psub == "joiners":
+        p.joiners = _joiners_word(words[2], psub)
+        return await ctx.send(f"{label} for joiners: "
+                              f"{_joiners_text(p.joiners)}.")
+    p.group_turns = _group_turns_word(words[2], psub)
+    return await ctx.send(f"{label} for group turns: "
+                          f"{_group_turns_text(p.group_turns)}.")
 
 
 @registry.command(
@@ -45777,145 +48785,207 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"Cleared all data + passives for team `{team}`.")
 
     if sub == "passive":
-        psub = args[1].lower() if len(args) >= 2 else ""
-        if psub == "add":
-            if await return_help_if_not_enough_args(ctx, args, 6, "team", "passive"):
-                return
-            team, pid, when = args[2], args[3], args[4]
-            target_val, scope_val, prio, xturns, joiners, gturns, cond, words = _passive_opts(args[5:], when)
-            formula = normalize_body_source(" ".join(words).strip())
-            try:
-                when = ",".join(passive_hooks(when.lower()))
-            except VTTError as ex:
-                return await _refuse_ex(ctx, ex)
-            if not formula:
-                return await refuse(ctx, "❌ passive formula cannot be empty.")
-            try:
-                _check_passive_formulas(formula, cond,
-                                        m.formula_functions.keys())
-            except VTTError as ex:
-                return await _refuse_ex(ctx, ex)
-            bucket = m.team_passives.setdefault(team, {})
-            if pid in bucket:
-                return await refuse(ctx, f"❌ team `{team}` already has passive `{pid}`.")
-            bucket[pid] = Passive(id=pid, when=when, formula=formula,
-                                  target=target_val, scope=scope_val,
-                                  priority=prio, extra_turns=xturns, joiners=joiners, group_turns=gturns,
-                                  condition=cond)
-            return await ctx.send(
-                f"Added team passive `{pid}` ({when}) to `{team}`."
-                + _selfless_warning("", when, formula))
-        if psub == "priority":
-            if await return_help_if_not_enough_args(ctx, args, 5, "team", "passive"):
-                return
-            _check_tail(args, 5, (),
-                        "!team passive priority <team> <passive_id> <n>")
-            team, pid = args[2], args[3]
-            p = m.team_passives.get(team, {}).get(pid)
-            if p is None:
-                return await refuse(ctx, f"❌ team `{team}` has no passive `{pid}`.")
-            p.priority = checked_priority(args[4], "priority")
-            return await ctx.send(f"Team passive `{team}.{pid}` now has "
-                                  f"priority {p.priority} (higher runs first).")
-        if psub == "effect":
-            # #624: sprite effects on every unit of the team.
-            if await return_help_if_not_enough_args(ctx, args, 5, "team", "passive"):
-                return
-            team, pid = args[2], args[3]
-            p = m.team_passives.get(team, {}).get(pid)
-            if p is None:
-                return await refuse(ctx, f"❌ team `{team}` has no passive `{pid}`.")
-            new, reply = edit_effects(
-                args[4:], p.sprite_effects, f"team passive `{team}.{pid}`",
-                effect_usage("!team passive effect <team> <passive_id>"))
-            if new is not _UNCHANGED:
-                p.sprite_effects = new
-            return await ctx.send(reply)
-        if psub in ("enable", "disable"):
-            if await return_help_if_not_enough_args(ctx, args, 4, "team", "passive"):
-                return
-            _check_tail(args, 4, (), f"!team passive {psub} <team> "
-                                     f"<passive_id|all>")
-            team = args[2]
-            if team not in m.team_passives:
-                return await refuse(ctx, f"❌ team `{team}` has no passives.")
-            return await ctx.send(_toggle_passives(
-                m.team_passives[team], args[3], psub == "enable",
-                f"team `{team}`"))
-        if psub in ("condition", "data"):
-            if await return_help_if_not_enough_args(ctx, args, 4, "team", "passive"):
-                return
-            team, pid = args[2], args[3]
-            p = m.team_passives.get(team, {}).get(pid)
-            if p is None:
-                return await refuse(ctx, f"❌ team `{team}` has no passive `{pid}`.")
-            _c, reply = _passive_field_edit(psub, p, args[4:],
-                                            f"Team passive `{team}.{pid}`",
-                                            m.formula_functions.keys())
-            return await ctx.send(reply)
-        if psub == "extra_turns":
-            if await return_help_if_not_enough_args(ctx, args, 5, "team", "passive"):
-                return
-            _check_tail(args, 5, (), "!team passive extra_turns <team> "
-                                     "<passive_id> <on|off|default>")
-            team, pid = args[2], args[3]
-            p = m.team_passives.get(team, {}).get(pid)
-            if p is None:
-                return await refuse(ctx, f"❌ team `{team}` has no passive `{pid}`.")
-            p.extra_turns = _extra_turns_word(args[4], "extra_turns")
-            return await ctx.send(f"Team passive `{team}.{pid}` on extra "
-                                  f"turns: {_extra_turns_text(p.extra_turns)}.")
-        if psub == "joiners":
-            if await return_help_if_not_enough_args(ctx, args, 5, "team", "passive"):
-                return
-            _check_tail(args, 5, (), "!team passive joiners <team> "
-                                     "<passive_id> <on|off|default>")
-            team, pid = args[2], args[3]
-            p = m.team_passives.get(team, {}).get(pid)
-            if p is None:
-                return await refuse(ctx, f"❌ team `{team}` has no passive `{pid}`.")
-            p.joiners = _joiners_word(args[4], "joiners")
-            return await ctx.send(f"Team passive `{team}.{pid}` for "
-                                  f"joiners: {_joiners_text(p.joiners)}.")
-        if psub == "group_turns":
-            if await return_help_if_not_enough_args(ctx, args, 5, "team", "passive"):
-                return
-            _check_tail(args, 5, (), "!team passive group_turns <team> "
-                                     "<passive_id> <on|off|default>")
-            team, pid = args[2], args[3]
-            p = m.team_passives.get(team, {}).get(pid)
-            if p is None:
-                return await refuse(ctx, f"❌ team `{team}` has no passive `{pid}`.")
-            p.group_turns = _group_turns_word(args[4], "group_turns")
-            return await ctx.send(f"Team passive `{team}.{pid}` for "
-                                  f"group turns: {_group_turns_text(p.group_turns)}.")
-        if psub in ("remove", "del", "rm"):
-            if await return_help_if_not_enough_args(ctx, args, 4, "team", "passive"):
-                return
-            team, pid = args[2], args[3]
-            bucket = m.team_passives.get(team, {})
-            if bucket.pop(pid, None) is None:
-                return await refuse(ctx, f"❌ team `{team}` has no passive `{pid}`.")
-            return await ctx.send(f"Removed team passive `{pid}` from `{team}`.")
-        if psub == "list":
-            if await return_help_if_not_enough_args(ctx, args, 3, "team", "passive"):
-                return
-            bucket = m.team_passives.get(args[2], {})
-            if not bucket:
-                return await ctx.send(f"team `{args[2]}` has no passives.")
-            lines = [f"Team passives for `{args[2]}`:"]
-            for pid, p in bucket.items():
-                lines.append(_format_passive_line(pid, p))
-            return await ctx.send("\n".join(lines))
-        return await refuse(ctx, "❌ Usage: `!team passive <add|remove|list|priority|extra_turns|condition|data|enable|disable|effect> ...`")
+        return await _holder_passive(ctx, args, m, "team", 1)
 
     return await _help_fallback(ctx, ["team"], args[0] if args else None)
+
+
+_PLAYER_SHOWN = 4           # values `!player list` shows per player
+
+
+def _player_host(ctx: ReplyContext, m: Optional[Match]) -> bool:
+    """Whether the caller reads and writes every player's data: a host of
+    the channel's match; with no match there, an administrator or a holder
+    of the `gm` capability."""
+    if m is not None:
+        return ctx_is_admin(ctx) or _acts_as_host(ctx, m)
+    return ctx_is_admin(ctx) or ctx_can(ctx, "gm")
+
+
+def _player_line(data: Dict[str, Any]) -> str:
+    """A player's data on one line of `!player list`."""
+    items = list(_hide_formula_fields(data).items())
+    out = [f"{k} {brief_value(v, 40)}" for k, v in items[:_PLAYER_SHOWN]]
+    if len(items) > _PLAYER_SHOWN:
+        out.append(f"+{len(items) - _PLAYER_SHOWN} more")
+    return ", ".join(out) or "nothing yet"
+
+
+@registry.command(
+    "player",
+    usage="!player <get|set|add|unset|list|new|remove> ...",
+    desc=(
+        "What belongs to a person and outlives their characters and "
+        "matches (hero points, a win count, preferences, notes), kept for "
+        "the whole server. A player is named by the name shown, an @mention, "
+        "the user id, or `me`. Formulas reach the same data with the var "
+        "functions: `var_get('player:ana', 'hero_points', 0)`, "
+        "`var_add('player:me', 'wins', 1)`, `player:me` being whoever typed "
+        "the command. Hosts read and write everyone's; players read their "
+        "own (player_data_visibility) and write the paths "
+        "player_own_paths names (`notes`) without a host's approval. "
+        "Undoing a command takes back what it changed here."
+    ),
+)
+async def player_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
+    if not args:
+        title, body = registry.help_for(["player"])
+        return await ctx.send(f"**{title}**\n{body}")
+    mid = mgr.active_by_channel.get(ctx.channel_key)
+    m = mgr.matches.get(mid) if mid is not None else None
+    sub = args[0].lower()
+    host, me = _player_host(ctx, m), ME_USER.get()
+
+    if sub == "list":
+        path = args[1] if len(args) > 1 else ""
+        rows = []
+        for uid, name in by_name(player_data.records(mgr, m).items(),
+                                 key=lambda kv: kv[1]):
+            if not player_data.readable(m, uid, me, host):
+                continue
+            who = f"- `{name}`" + (f" ({uid})" if host and uid != name
+                                   else "")
+            if path:
+                found, v = player_data.read(m, uid, path)
+                if found:
+                    num = v if isinstance(v, (int, float)) \
+                        and not isinstance(v, bool) else None
+                    rows.append((num is None, -(num or 0), f"{who}: "
+                                 + brief_value(_hide_formula_at(path, v), 80)))
+            else:
+                rows.append((False, 0, f"{who}: " + _player_line(
+                    player_data.root(m, uid))))
+        if path:
+            rows.sort(key=lambda r: r[:2])
+        if not rows:
+            if not player_data.readable(m, me or "", me or "", host):
+                raise VTTError(player_data.not_readable(m))
+            return await ctx.send(
+                f"No player you can read has a `{path}`." if path else
+                "No player data yet." if host else
+                "You have no player data yet.")
+        return await ctx.send("\n".join(
+            [f"**Player data{f': {path}' if path else ''}**"]
+            + [r[2] for r in rows]))
+
+    if sub == "get":
+        uid = player_data.resolve(m, args[1] if len(args) > 1 else "me")
+        if not player_data.readable(m, uid, me, host):
+            raise VTTError(player_data.not_readable(
+                m, "`!player get me` shows your own."))
+        name = player_data.name_of(mgr, m, uid)
+        path = args[2] if len(args) > 2 else ""
+        if not path:
+            data = player_data.root(m, uid)
+            if not data:
+                return await ctx.send(f"player `{name}` has no data.")
+            shown = json.dumps(_hide_formula_fields(data), indent=2,
+                               sort_keys=True, ensure_ascii=False)
+            return await ctx.send(f"**player `{name}`**\n```json\n{shown}\n"
+                                  f"```")
+        found, v = player_data.read(m, uid, path)
+        if not found:
+            return await ctx.send(f"player `{name}`.{path} is unset.")
+        return await ctx.send(f"player `{name}`.{path} = "
+                              f"{_hide_formula_at(path, v)!r}")
+
+    need = {"set": 4, "add": 4, "unset": 3, "new": 2, "remove": 2}.get(sub)
+    if need is None:
+        return await _help_fallback(ctx, ["player"], args[0])
+    if await return_help_if_not_enough_args(ctx, args, need, "player", sub):
+        return
+    path = args[2] if len(args) > 2 else ""
+    uid = None if sub == "new" else player_data.resolve(m, args[1])
+    # One of the caller's own paths: theirs to write, and no undo step of
+    # the match (a host's `!undo` would take back somebody's note).
+    own = uid is not None and uid == me and player_data.is_own_path(m, path)
+    # With a match the access gate decided who may.
+    if m is None and not host and not own:
+        raise VTTError("With no match in this channel, only an administrator "
+                       "writes player data (your own "
+                       + ", ".join(f"`{p}`" for p in
+                                   player_data.own_paths(m)) + " aside).")
+    mark = "own" if own else "typed"
+    if sub == "new":
+        uid, name, fresh = player_data.add_record(m, " ".join(args[1:]))
+        shown = f'"{name}"' if " " in name else name
+        reply = (f"👤 `{name}` has player data now: `!player set "
+                 f"{shown} <path> <value>`, "
+                 f"`player:{name}` in formulas." if fresh else
+                 f"`{name}` has player data already.")
+    elif sub == "remove":
+        name = player_data.name_of(mgr, m, uid)
+        if not player_data.remove_record(m, uid):
+            raise NotFound(f"player `{name}` has no data.")
+        reply = f"Removed player `{name}`'s data." + (
+            "" if m is not None else " There is no match in this channel, so "
+            "`!undo` can't bring it back.")
+    elif sub == "unset":
+        name = player_data.name_of(mgr, m, uid)
+        if not player_data.delete(m, args[1], path, mark):
+            raise NotFound(f"player `{name}` has no `{path}`.")
+        reply = f"Cleared player `{name}`.{path}."
+    else:
+        name = player_data.name_of(mgr, m, uid)
+        found, was = player_data.read(m, args[1], path)
+        if sub == "set":
+            value = _parse_scalar(" ".join(args[3:]), path)
+        else:
+            delta = _parse_scalar(args[3])
+            if isinstance(delta, bool) or not isinstance(delta, (int, float)):
+                raise VTTError(f"`{args[3]}` isn't a number to add.")
+            if found and (isinstance(was, bool)
+                          or not isinstance(was, (int, float))):
+                raise VTTError(f"player `{name}`.{path} is "
+                               f"{brief_value(was)}, not a number.")
+            value = (was if found else 0) + delta
+        if own and not host:
+            player_data.check_own_size(m, uid, path, value)
+        value = player_data.write(m, args[1], path, value, mark)
+        reply = f"player `{name}`.{path} = {value!r}" + (
+            f" (was {brief_value(was, 40)})"
+            if found and not same_value(was, value) else "")
+    # A write with no match to hold it is done already.
+    notes, mgr._player_notes = mgr._player_notes, []
+    for n in notes:
+        audit_note(n)
+    return await ctx.send(reply)
+
+
+registry.annotate_sub(
+    "player", "get", usage="!player get [<player>] [<path>]",
+    desc="A player's data (your own without a name), or one value of it.")
+registry.annotate_sub(
+    "player", "set", usage="!player set <player> <path> <value ...>",
+    desc=("Write a value (a number, `true`, JSON, else text): `!player set "
+          "ana hero_points 3`. The record is made with the first write. A "
+          "player writes their own `notes` (player_own_paths, up to "
+          "player_own_limit characters) without a host's approval: `!player "
+          "set me notes owes Bram 20 gold`."))
+registry.annotate_sub(
+    "player", "add", usage="!player add <player> <path> <number>",
+    desc="Add to a number (0 when unset).")
+registry.annotate_sub(
+    "player", "unset", usage="!player unset <player> <path>",
+    desc="Delete one value.")
+registry.annotate_sub(
+    "player", "list", usage="!player list [<path>]",
+    desc=("Every player whose data you may read, or one value of each, the "
+          "highest number first: `!player list wins`."))
+registry.annotate_sub(
+    "player", "new", usage="!player new <name ...>",
+    desc=("Start a record for someone who hasn't typed a command since the "
+          "bot started: an @mention, or a name (a person at a table played "
+          "from one screen)."))
+registry.annotate_sub(
+    "player", "remove", usage="!player remove <player>",
+    desc="Delete a player's record with everything in it.")
 
 
 @registry.command(
     "eval",
     raw_args=True,
-    usage='!eval [--trace] [--as <eid>] "<formula>" | !eval [--trace] --as-passive <eid> <pid>',
+    usage='!eval [--trace] [--as <eid>] "<formula>" | !eval show [--as <eid>] "<formula>" | !eval [--trace] --as-passive <eid> <pid>',
     desc=("Evaluate a formula against the active match (for testing). "
           "`this` = current-turn entity. By default `self` is unbound; "
           "pass `--as <eid>` as the first two args to bind `self` (and "
@@ -45931,7 +49001,10 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
           "lists what the formula did, in order: each `entity[x].path` / "
           "`match.path` read with its value, and every var write and "
           "delete the eval caused (old → new), including those made "
-          "through functions and by the passives they set off (marked ↳)."),
+          "through functions and by the passives they set off (marked ↳). "
+          "`!eval show \"<formula>\"` works it out step by step: "
+          "`roll('1d20') + str + 2`, `14 + 3 + 2`, `19`; of a program, its "
+          "last line and its locals."),
 )
 async def eval_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if not args:
@@ -45949,6 +49022,15 @@ async def eval_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         args = args[1:]
         if not args:
             raise VTTError('Usage: `!eval --trace [--as <eid>] "<formula>"`.')
+    # `show`, as `--show` or after the `--as` prefix too.
+    show = False
+    at = {"--as": 2}.get(args[0], 0)
+    if args[at:] in (["show"], ["--show"]):
+        raise VTTError('Usage: `!eval show [--as <eid>] "<formula>"`.')
+    if len(args) > at + 1 and args[at] in ("show", "--show"):
+        show, args = True, args[:at] + args[at + 1:]
+        if trace is not None or args[0] == "--as-passive":
+            raise VTTError('Usage: `!eval show [--as <eid>] "<formula>"`.')
     # Optional `--as <eid>` prefix binds `self` for the evaluation, so a
     # GM can test a passive body (which references entity[self]) without
     # actually attaching it to an entity and advancing a turn.
@@ -45992,6 +49074,8 @@ async def eval_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     src = normalize_body_source(src)
     eval_ctx = EvalCtx(this=m.current_entity_id(), target=self_id)
     engine = FormulaEngine(m)
+    if show:
+        return await _eval_show(ctx, m, mgr, engine, src, eval_ctx)
     if trace is not None:
         engine.trace_reads = True
         token = VAR_TRACE.set(trace)
@@ -46011,7 +49095,48 @@ async def eval_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if val is None and engine.affected_entities:
         ids = ", ".join(f"`{eid}`" for eid in engine.affected_entities)
         return await ctx.send(f"Affected {len(engine.affected_entities)} entit{'y' if len(engine.affected_entities) == 1 else 'ies'}: {ids}")
+    if isinstance(val, str) and val[:4] == "```\n" and val[-4:] == "\n```":
+        return await ctx.send(val)              # a table (columns())
+    if val is None and _SCRIPT_LINE.get():
+        return
     return await ctx.send(f"= `{val!r}`")
+
+
+async def _eval_show(ctx: ReplyContext, m: Match, mgr: MatchManager,
+                     engine: Any, src: str, eval_ctx: Any) -> None:
+    """`!eval show`: the formula's last statement worked out step by step,
+    then the locals a program made and the units it changed."""
+    from working import Working, short
+    work = engine.working = Working(src)
+    names: Dict[str, Any] = {}
+    try:
+        val = _eval_all_or_nothing(m, mgr, engine, src, eval_ctx,
+                                   locals_out=names)
+    except FormulaError as ex:
+        done = work.steps()
+        return await refuse(ctx, f"❌ {ex}" + (
+            "\nWorked out so far:\n" + _working_text(done)
+            if len(done) > 1 else ""))
+    lines = work.steps()
+    if lines:
+        text = _working_text(lines)
+        if lines[-1] != short(val) and val is not None:
+            text += f"\n→ `{short(val)}`"
+    else:
+        text = "" if val is None else f"= `{val!r}`"
+    out = [text] if text else []
+    if names:
+        out.append("Locals: " + ", ".join(
+            f"`{k}` = `{short(v)}`" for k, v in names.items()))
+    if engine.affected_entities:
+        out.append("Affected: " + ", ".join(
+            f"`{e}`" for e in engine.affected_entities))
+    return await ctx.send("\n".join(out) or "= `None`")
+
+
+def _working_text(lines: List[str]) -> str:
+    return "\n".join(("→ " if i else "") + f"`{ln}`"
+                     for i, ln in enumerate(lines))
 
 
 def _call_function(m: Match, mgr: MatchManager, fname: str,
@@ -46029,7 +49154,7 @@ def _call_function(m: Match, mgr: MatchManager, fname: str,
 
 
 def _eval_all_or_nothing(m: Match, mgr: MatchManager, engine: Any,
-                         src: str, eval_ctx: Any) -> Any:
+                         src: str, eval_ctx: Any, **kw: Any) -> Any:
     """Run `!eval`'s formula all or nothing, as an action body runs (user
     call, L35): a formula refused part-way (a limit, a refused write)
     puts the match back as it was, the other matches too when it sent a
@@ -46043,7 +49168,7 @@ def _eval_all_or_nothing(m: Match, mgr: MatchManager, engine: Any,
         # serialization of the match, and its refusal changed nothing. It
         # reads the vars as its caller may (#70: private vars).
         with m.private_view(VAR_READER.get()):
-            return engine.eval_program(src, eval_ctx)
+            return engine.eval_program(src, eval_ctx, **kw)
     pre = m.to_dict(include_history=False)
     mark = m.history.mark()
     cross: Dict[str, Any] = {"snap": None}
@@ -46061,7 +49186,7 @@ def _eval_all_or_nothing(m: Match, mgr: MatchManager, engine: Any,
     prev_view = getattr(m, "_view_templates", None)
     m._view_templates = TEMPLATE_VIEWER.get()
     try:
-        return engine.eval_program(src, eval_ctx)
+        return engine.eval_program(src, eval_ctx, **kw)
     except FormulaError as ex:
         live = mgr.matches.get(m.id, m)
         _rollback_match(live, mgr, pre)
@@ -46779,6 +49904,21 @@ def _amount_arg(raw: str, what: str) -> float:
     return int(v) if v == int(v) else v
 
 
+def _packet_amount(m: Match, kind: str, eid: str, word: str,
+                   tail: List[str]) -> float:
+    """The amount a typed packet deals or heals: a number, or `10%` of the
+    maximum of the pool it goes to, unrounded (the pool's total is, when
+    it is written)."""
+    import damage as _damage
+    if _PERCENT_WORD.fullmatch(word):
+        pool = next((t.split("=", 1)[1] for t in tail
+                     if t.lower().startswith("pool=")), None)
+        share = _percent_of_max(m, m.entities[eid], word,
+                                _damage.resolve_pool(m, pool, kind))
+        return int(share) if share.denominator == 1 else float(share)
+    return _amount_arg(word, "the amount")
+
+
 def _packet_line(m: Match, kind: str, eid: str,
                  res: Dict[str, Any]) -> str:
     """`hero` takes 18 damage and 5 stamina damage (hp 40 → 22)."""
@@ -46811,14 +49951,17 @@ async def _ent_packet(ctx: ReplyContext, m: Match, sub: str,
     eid = _resolve_eid(m, args[1])
     if eid not in m.entities:
         raise NotFound(f"Entity '{eid}' not found.")
-    amount = _amount_arg(args[2], "the amount")
     tail = list(args[3:])
+    amount = _packet_amount(m, kind, eid, args[2], tail)
     spread = next((t for t in tail if t.lower() == "spread"
                    or t.lower().startswith("spread=")), None)
     if spread is not None:
         if kind != "damage":
             raise VTTError("`spread` divides damage across body parts: "
                            "`!ent damage <id> <n> spread[=<mode>]`.")
+        if _PERCENT_WORD.fullmatch(args[2]):
+            amount = _damage._rounded(amount, str(
+                m.rules.get("damage_rounding", "floor")))
         return await _ent_spread(ctx, m, mgr, eid, amount, spread,
                                  [t for t in tail if t is not spread])
     opts, quiet = _packet_kwargs(ctx, m, tail,
@@ -47178,7 +50321,7 @@ async def _packet_root(ctx: ReplyContext, args: List[str],
         dealer = None if args[1] in ("-", "none") else _query_eid(ctx, m,
                                                                   args[1])
         target = _query_eid(ctx, m, args[2])
-        amount = _amount_arg(args[3], "the amount")
+        amount = _packet_amount(m, kind, target, args[3], list(args[4:]))
         opts, _q = _packet_kwargs(ctx, m, list(args[4:]),
                                   ("pool", "tags", "packet_tags"))
         trace: List[Dict[str, Any]] = []
@@ -47368,7 +50511,7 @@ def _reaction_hold_refusal(ctx: ReplyContext, mgr: MatchManager,
     """The refusal for a held command while the channel's match has a
     reaction window open (reaction_hold_commands), else None. An expired
     window doesn't hold: the command closes it first."""
-    if not _reaction_held(name, args):
+    if _READING_PAST.get() or not _reaction_held(name, args):
         return None
     mid = mgr.active_by_channel.get(ctx.channel_key)
     m = mgr.matches.get(mid) if mid is not None else None
@@ -47564,14 +50707,94 @@ def _textless_bodies(vars_: Any, at: str = "") -> List[Tuple[str, Any]]:
     return out
 
 
-def _action_tags_text(act: Any, private_in: Optional[Match] = None) -> str:
+def _change_shown(m: Match, change: Any, pov: Optional[str]) -> bool:
+    """Whether this reader's view sees the effect that changed an action
+    (#702): its status, its container, or the team, group, map or match
+    data holding it."""
+    e = m.entities.get(change.unit)
+    if change.kind == "status":
+        return e is not None and m.status_visible_to(
+            change.name, e.status.get(change.name), pov, eid=e.id)
+    if change.kind == "var":
+        return not _path_private(m, e, f"{change.name}.{ACTION_CHANGES_KEY}"
+                                 if change.name != ACTION_CHANGES_KEY
+                                 else change.name)
+    reader = VAR_READER.get()
+    if reader is None or reader.host:
+        return True
+    if change.kind == "team":
+        mode = str(m.rules.get("team_data_visibility", "own"))
+        return mode == "all" or (mode == "own"
+                                 and pov in (None, change.name))
+    if change.kind == "group":
+        return _group_data_open(m, change.name, pov)
+    return True
+
+
+def _action_change_lines(m: Match, act: Any, pov: Optional[str],
+                         held: Dict[str, Any]) -> List[str]:
+    """`!action info`'s lines about the effects on an action (#702): what
+    each changed, and what one couldn't. `held`: a copy of what its
+    `source` holds, on which the changes there are tried. An effect the
+    view can't see stays unnamed."""
+    out: List[str] = []
+    hidden = 0
+    unfit: Dict[int, List[str]] = {}
+    for hit in act.changes:
+        apply_leaves(held, hit.source, False,
+                     unfit.setdefault(id(hit), []))
+    signs = {"set": "=", "mul": "×", "add": "+", "prepend": "before:",
+             "append": "after:"}
+
+    def value(leaf: Any) -> str:
+        v = leaf.value
+        if v is None:
+            return "none"
+        if isinstance(v, str) and leaf.word == "set" \
+                and leaf.segs[-1] in _FORMULA_FIELD_KEYS | {"cooldown"}:
+            v = formula_text(v)
+        text = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+        return text if len(text) <= 80 else text[:79] + "…"
+    for hit in act.changes:
+        if not _change_shown(m, hit.change, pov):
+            hidden += 1
+            continue
+        bits = [f"+tag `{t}`" for t in hit.tags_added]
+        bits += [f"-tag `{t}`" for t in hit.tags_removed]
+        for pre, leaves in (("", hit.own), ("source.", hit.source)):
+            for x in leaves:
+                bits.append(f"`{pre}{x.path}` " + (
+                    f"- {-x.value}" if x.word == "add" and x.value < 0
+                    else f"{signs[x.word]} {value(x)}"))
+        desc = hit.change.rec.get("description")
+        if bits or not hit.problems:
+            out.append(f"Changed by:  `{hit.change.label}`: "
+                       + ("; ".join(bits) or "nothing here")
+                       + (f" ({desc})" if isinstance(desc, str) and desc
+                          else ""))
+        out += [f"⚠️ `{hit.change.label}`: {formula_text(p)}"
+                for p in hit.problems + unfit[id(hit)]]
+    if hidden:
+        out.append("Changed by:  an effect this view can't see")
+    return out
+
+
+def _action_tags_text(act: Any, private_in: Optional[Match] = None,
+                      m: Optional[Match] = None,
+                      pov: Optional[str] = None) -> str:
     """An action's final tags, each with where it came from (a private
-    container's path as private_var_text, when `private_in` is its match)."""
+    container's path as private_var_text, when `private_in` is its match;
+    an effect the view can't see, in `m`, as `an effect`)."""
     if not act.tags:
         return "(none)"
     out = []
+    unseen = {h.change.label for h in act.changes
+              if m is not None and not _change_shown(m, h.change, pov)}
     for t in act.tags:
         src = act.tag_sources.get(t, "")
+        if src in unseen:
+            out.append(f"`{t}` (from an effect)")
+            continue
         where = ("own" if src == act.full_path
                  else (f"from `{_private_text(private_in)}`"
                        if private_in is not None else f"from `{src}`")
@@ -47651,7 +50874,7 @@ def _flat_system_dict(mgr: MatchManager, s: GameSystem) -> Dict[str, Any]:
     """System `s` as a root holding every value it inherits (what `!system
     parent <s> none` would leave), without changing it."""
     flat = GameSystem(s.name, {})
-    for key in RULES_REGISTRY:
+    for key in mgr.rule_keys(s):
         if mgr.system_value_source(s, key) is not None:
             flat.set(key, mgr.system_value(s, key))
     for kind in SYSTEM_LIBRARIES:
@@ -47889,7 +51112,21 @@ def _imported_system(mgr: MatchManager, raw: Any,
     if not isinstance(settings, dict):
         raise VTTError(f"`{raw['name']}`: `settings` isn't an object.")
     kept: Dict[str, Any] = {}
+    own_rules = raw.get("custom_rules")
     for key, rec in settings.items():
+        if key.startswith(CUSTOM_RULE_PREFIX):
+            # A custom rule's value (#715): judged by the file's own record
+            # of the rule; one the parent declares is judged when read.
+            value = rec.get("value") if isinstance(rec, dict) else rec
+            rname = key[len(CUSTOM_RULE_PREFIX):]
+            if isinstance(own_rules, dict) and rname in own_rules:
+                try:
+                    custom_rule_value(rname, checked_custom_rule(
+                        rname, own_rules[rname]), value)
+                except VTTError as ex:
+                    raise VTTError(f"`{raw['name']}`: {ex}")
+            kept[key] = {"value": value}
+            continue
         if key not in RULES_REGISTRY:
             notes.append(f"`{raw['name']}`: dropped the rule `{key}`, which "
                          f"this build doesn't have.")
@@ -48032,6 +51269,16 @@ def _check_imported_libraries(sname: str, d: Dict[str, Any]) -> None:
                 lib(key)[step_name] = _damage.normalize_step(kind, step)
             except VTTError as ex:
                 raise VTTError(f"{own}: {kind} step `{step_name}`: {ex}")
+    for rname, spec in lib("custom_rules").items():
+        try:
+            lib("custom_rules")[rname] = checked_custom_rule(rname, spec)
+        except VTTError as ex:
+            raise VTTError(f"{own}: {ex}")
+    for kind in ("system_data", "private_data"):
+        for path in lib(kind):
+            why = system_data_path_problem(path)
+            if why:
+                raise VTTError(f"{own}: rulebook data `{path}`: {why}.")
     known = frozenset(lib("formula_functions"))
     settings = d.get("settings") or {}
     for where, src, mode, params, action_mode in _system_formula_slots(
@@ -48382,10 +51629,11 @@ def _zone_action_far(ctx: ReplyContext, m: Match, e: Entity,
     """After "no action `open`": the nearest zone the unit's team and the
     channel's view see that grants an action of the name, when the unit
     stands past its reach ("" when none does)."""
-    from action import (zone_action_list, zone_action_reach,
-                        zone_reach_distance)
+    from action import (action_finisher, zone_action_list,
+                        zone_action_reach, zone_reach_distance)
     if not e.is_alive or e.is_glued_part or e.is_hidden_rider:
         return ""
+    finish, _ = action_finisher(e, m.rules)
     mp = m.map_of(e)
     views = {str(t) for t in (m.body_team(e), _query_pov(ctx, m))
              if t not in (None, "")}
@@ -48396,7 +51644,8 @@ def _zone_action_far(ctx: ReplyContext, m: Match, e: Entity,
             continue
         dist = zone_reach_distance(m, e, zn)
         if dist is not None and (best is None or dist < best[0]):
-            best = (dist, zn, max(zone_action_reach(m, zn, a) for a in acts))
+            best = (dist, zn, max(zone_action_reach(m, zn, finish(a))
+                                  for a in acts))
     if best is None or best[0] <= best[2]:
         return ""
     dist, zn, reach = best
@@ -48481,9 +51730,13 @@ async def _action_info(
         lines.append(f"Bare words:  fill `{act.default_arg}=` "
                      f"(`!action {actor_id} {act.name} <words ...>`)")
     lines += [
-        f"Tags:        {_action_tags_text(act, m if private else None)}",
+        f"Tags:        {_action_tags_text(act, m if private else None, m, pov)}",
         f"Description: {desc}",
     ]
+    if act.changes:
+        eff, seen, _ = _action_eval_actor(m, actor_id, act, via)
+        lines += _action_change_lines(m, act, pov, make_source(
+            m.entities[eff], seen).stored().whole())
     for key, label in (("target_requires_tags", "Target must match:"),
                        ("target_refuses_tags", "Target can't match:"),
                        ("actor_requires_tags", "Actor must match:"),
@@ -48740,7 +51993,7 @@ async def _run_action_dispatch_impl(
             return await refuse(ctx, "❌ " + "\n".join(lines))
         action = matches[0]
     # Pull out any pre-supplied mid-body choice answers FIRST. `answer=`
-    # tokens feed choose()/choose_number() in order (a repeatable token,
+    # tokens feed choose() and its family in order (a repeatable token,
     # so they bypass the last-write-wins args dict); the rest go through
     # normal target + args parsing. The reserved 'cancel' value aborts at
     # that prompt.
@@ -48832,13 +52085,22 @@ async def _run_action_dispatch_impl(
     import reactions
     if (m.reaction_exchange is None and m._action_depth == 0
             and (action.prepare or reactions.has_holders(m))):
+        _forget_choice(ctx)
+
+        async def menu(nc: Any) -> bool:
+            return await _offer_choice_menu(
+                ctx, m, nc, "action",
+                [actor_id, requested_name] + list(tail_tokens),
+                bool(getattr(action, "private_choice", False)))
         try:
             return await reactions.begin(
                 ctx, mgr, m, action, actor_id=actor_id,
                 eff_actor_id=eff_actor_id, target=target_value,
                 args=args_dict, answers=answers, extra_ctx=extra_ctx,
                 via=via,
-                rider_mode=(bool(via) and eff_actor_id == actor_id))
+                rider_mode=(bool(via) and eff_actor_id == actor_id),
+                offer=(menu if callable(getattr(ctx, "offer_choice", None))
+                       else None))
         except FormulaError as fe:
             if not FORMULA_TEXT_HIDDEN.get():
                 return await refuse(ctx, f"❌ action `{action.name}`: {fe}")
@@ -48853,10 +52115,7 @@ async def _run_action_dispatch_impl(
     # The target as the checks left it (immune / misfit units dropped),
     # for the action_used_message_format line.
     tout: Dict[str, Any] = {}
-    try:
-        ctx.choice_needed = None
-    except Exception:
-        pass
+    _forget_choice(ctx)
     try:
         ok, fail_info = await run_action(
             action, actor_id=eff_actor_id, target=target_value,
@@ -48887,36 +52146,17 @@ async def _run_action_dispatch_impl(
         reason, message = fail_info
         tag = f"[{reason}] " if reason else ""
         nc = getattr(ctx, "choice_needed", None)
-        offer = getattr(ctx, "offer_choice", None)
         private = bool(getattr(action, "private_choice", False))
-        areq = APPROVED_REQUEST.get()
-        approved = areq is not None and _RUN_DEPTH.get() == areq["depth"]
-        if reason == "needs_choice" and nc is not None \
-                and callable(offer) and _may_offer() \
-                and (_RUN_DEPTH.get() <= 1 or approved):
-            # #633: a menu of the options; a pick runs the command again
-            # with the answer added, as a typed command. The menu comes
-            # alone (L146: a ❌ refusal above every menu told the user to
-            # pass `answer=` next to the menu that asks; L145: it listed a
-            # private choice's options to the channel). An approved
-            # request's menu is the requester's, posted in their channel,
-            # its pick running without a second approval (L130), and so is
-            # the next menu of the same action.
-            carried = (areq if approved else MENU_APPROVAL.get()
-                       if _RUN_DEPTH.get() <= 1 else None)
-            kw: Dict[str, Any] = {}
-            if carried is not None:
-                kw["approval"] = {k: carried.get(k) for k in
-                                  ("by", "user", "user_name", "channel_key")}
-            await offer(m, nc.prompt, nc.options, nc.lo, nc.hi, "action",
-                        [actor_id, requested_name] + list(tail_tokens),
-                        private, **kw)
-            return None
-        if reason == "needs_choice" and private and nc is not None:
-            # A private choice's options stay out of what others read.
-            message = (f"this action needs a choice ('{nc.prompt}') but no "
-                       f"answer was supplied — pass it as an "
-                       f"`answer=<value>` token.")
+        if reason == "needs_choice" and nc is not None:
+            if await _offer_choice_menu(
+                    ctx, m, nc, "action",
+                    [actor_id, requested_name] + list(tail_tokens),
+                    private):
+                return None
+            if private:
+                # A private choice's options stay out of what others read.
+                from action import choice_unasked_text
+                message = choice_unasked_text(nc, private=True)
         await refuse(ctx, f"❌ action `{action.name}`: {tag}{message}")
         return None
     m = mgr.matches.get(m.id, m)
@@ -48925,6 +52165,44 @@ async def _run_action_dispatch_impl(
         action.target_type, tout.get("target", target_value), m))
     if line:
         return await ctx.send(line)
+
+
+async def _offer_choice_menu(ctx: "ReplyContext", m: "Match", nc: Any,
+                             name: str, args: List[str],
+                             private: bool = False) -> bool:
+    """#633: post the menu of a choice nothing answered (`nc`, a
+    ChoiceNeeded), where the surface has menus and one may be posted now;
+    a pick runs `!<name> <args>` again with the answer added, as a typed
+    command. False when none was posted (the refusal says it all then).
+
+    The menu comes alone (L146: a ❌ refusal above every menu told the user
+    to pass `answer=` next to the menu that asks; L145: it listed a private
+    choice's options to the channel). An approved request's menu is the
+    requester's, posted in their channel, its pick running without a second
+    approval (L130), and so is the next menu of the same command."""
+    offer = getattr(ctx, "offer_choice", None)
+    areq = APPROVED_REQUEST.get()
+    approved = areq is not None and _RUN_DEPTH.get() == areq["depth"]
+    if not callable(offer) or not _may_offer() \
+            or not (_RUN_DEPTH.get() <= 1 or approved):
+        return False
+    carried = (areq if approved else MENU_APPROVAL.get()
+               if _RUN_DEPTH.get() <= 1 else None)
+    kw: Dict[str, Any] = {}
+    if carried is not None:
+        kw["approval"] = {k: carried.get(k) for k in
+                          ("by", "user", "user_name", "channel_key")}
+    await offer(m, nc, name, _reasoned(args), private, **kw)
+    return True
+
+
+def _forget_choice(ctx: "ReplyContext") -> None:
+    """Before a command that may ask: no choice is left over from another
+    one's refusal."""
+    try:
+        ctx.choice_needed = None
+    except Exception:
+        pass
 
 
 # ---- Automated Help command (shows available commands----------------------------------------------------------
@@ -48966,6 +52244,13 @@ def _rule_value_text(ctx: ReplyContext, mgr: MatchManager, name: str,
     (logic.SECRET_RULES) with a value, unless the caller is an administrator
     or a host of the channel's match, and for a formula-valued rule while
     formula_text_visibility hides formulas from the caller."""
+    if name.startswith(CUSTOM_RULE_PREFIX):
+        rname = name[len(CUSTOM_RULE_PREFIX):]
+        if FORMULA_TEXT_HIDDEN.get() and any(
+                (x.custom_rules.get(rname) or {}).get("type") == "formula"
+                for x in mgr.systems.values()):
+            return HIDDEN_FORMULA_TEXT
+        return _clip(repr(value), width)
     if name in FORMULA_RULES and value not in (None, "") \
             and FORMULA_TEXT_HIDDEN.get():
         return HIDDEN_FORMULA_TEXT
@@ -48978,16 +52263,39 @@ def _rule_value_text(ctx: ReplyContext, mgr: MatchManager, name: str,
     return _clip(repr(_hide_rule_fields(name, value)), width)
 
 
-def _help_rule(ctx: ReplyContext, mgr: MatchManager, name: str) -> str:
-    """`!help rule <rule>`: one gamerule in full, with its value on this
-    channel's match (else the channel's default system) and its source."""
-    spec = RULES_REGISTRY.get(name)
-    if spec is None:
-        near = near_rules(name)
-        raise NotFound(f"No gamerule `{name}`"
-                       + (f" — did you mean {', '.join(f'`{n}`' for n in near)}?"
-                          if near else "; `!help find <word>` searches them."))
-    schema = spec.get("schema") or {}
+def _channel_system(ctx: ReplyContext, mgr: MatchManager) -> Any:
+    """The system the channel reads: its match's, else its default."""
+    mid = mgr.active_by_channel.get(ctx.channel_key)
+    m = mgr.matches.get(mid) if mid is not None else None
+    return mgr.systems.get(m.system_name if m is not None
+                           else mgr.effective_system_name(ctx.channel_key))
+
+
+def _help_custom_rule(ctx: ReplyContext, mgr: MatchManager, s: Any,
+                      name: str) -> str:
+    """`!help rule` of a rule the system declares itself (#715)."""
+    spec = mgr.custom_rule(s, name)
+    key = CUSTOM_RULE_PREFIX + name
+    src = mgr.system_value_source(s, key)
+    lines = [f"**`{name}`** — {spec.get('description') or '(no description)'}",
+             f"A custom rule of `{_custom_home(mgr, s, name)}` (the engine "
+             f"itself does nothing with it: formulas read it with "
+             + (f"`rule_eval('{name}', ...)`)." if spec["type"] == "formula"
+                else f"`rule_get('{name}')`)."),
+             f"Allowed: {_custom_type_text(spec)}",
+             f"Default: `{_rule_shown(spec['default'], spec)}`",
+             f"System `{s.name}`: "
+             f"`{_rule_shown(mgr.system_value(s, key), spec, 200)}` ("
+             + ("the default" if src is None else "set by this system"
+                if src == s.name else f"inherited from `{src}`") + ")"]
+    clash = _custom_clash(mgr, s, name)
+    return "\n".join(lines + ([clash] if clash else []))
+
+
+def rule_allowed(name: str) -> str:
+    """The values a gamerule takes, for `!help rule` and the reference
+    pages (tools/make_reference.py)."""
+    schema = RULES_REGISTRY[name].get("schema") or {}
     t = schema.get("type")
     allowed = t or "?"
     if t == "enum":
@@ -49001,12 +52309,43 @@ def _help_rule(ctx: ReplyContext, mgr: MatchManager, name: str) -> str:
         allowed += f", a formula {schema['formula']}"
     if schema.get("ceiling"):
         allowed += " (capped by the bot owner's ceiling)"
+    return allowed
+
+
+def rule_notes(name: str) -> List[str]:
+    """What setting a rule does beyond the value itself."""
+    notes = []
+    if name in VAR_NAME_RULES:
+        notes.append("Names a unit var: changing it renames that var on "
+                     "every unit of the system's matches.")
+    if name in MERGE_RULES:
+        notes.append("A child system merges its entries over its parent's.")
+    return notes
+
+
+def _help_rule(ctx: ReplyContext, mgr: MatchManager, name: str,
+               system: Any = None) -> str:
+    """`!help rule <rule>`: one gamerule in full, with its value on this
+    channel's match (else the channel's default system) and its source; a
+    custom rule (#715) of that system, or of `system`, says so."""
+    home = system or _channel_system(ctx, mgr)
+    key = mgr.rule_key(home, name) if home is not None else None
+    if key is not None and key.startswith(CUSTOM_RULE_PREFIX):
+        return _help_custom_rule(ctx, mgr, home,
+                                 key[len(CUSTOM_RULE_PREFIX):])
+    spec = RULES_REGISTRY.get(name)
+    if spec is None:
+        near = near_rules(name, own=mgr.system_library(home, "custom_rules")
+                          if home is not None else ())
+        raise NotFound(f"No gamerule `{name}`"
+                       + (f" — did you mean {', '.join(f'`{n}`' for n in near)}?"
+                          if near else "; `!help find <word>` searches them."))
     mid = mgr.active_by_channel.get(ctx.channel_key)
     m = mgr.matches.get(mid) if mid is not None else None
     sysobj = mgr.systems.get(m.system_name if m is not None
                              else mgr.effective_system_name(ctx.channel_key))
     lines = [f"**`{name}`** — {spec.get('desc', '')}",
-             f"Allowed: {allowed}",
+             f"Allowed: {rule_allowed(name)}",
              f"Default: `{_clip(repr(DEFAULT_SYSTEM_SETTINGS.get(name)), 80)}`"]
     if m is not None:
         lines.append(f"On match `{m.id}`: "
@@ -49020,12 +52359,12 @@ def _help_rule(ctx: ReplyContext, mgr: MatchManager, name: str) -> str:
             + ("the engine default" if src is None else
                "set by this system" if src == sysobj.name else
                f"inherited from `{src}`") + ")")
-    if name in VAR_NAME_RULES:
-        lines.append("Names a unit var: changing it renames that var on "
-                     "every unit of the system's matches.")
-    if name in MERGE_RULES:
-        lines.append("A child system merges its entries over its parent's.")
-    return "\n".join(lines)
+    if spec.get("needs"):
+        unmet = mgr.rule_need(sysobj, name) if sysobj is not None else None
+        lines.append(f"Does something only with {mgr.rule_need_text(name)}."
+                     if unmet is None else f"⚠️ It does nothing here: it "
+                                           f"needs {unmet}.")
+    return "\n".join(lines + rule_notes(name))
 
 
 def _help_find(ctx: ReplyContext, mgr: MatchManager, words: List[str]) -> str:
@@ -49072,6 +52411,16 @@ def _help_find(ctx: ReplyContext, mgr: MatchManager, words: List[str]) -> str:
             rules.append((name_hit(name),
                           f"- `{name}` = `{_rule_value_text(ctx, mgr, name, val, 40)}` — "
                           f"{_clip(spec.get('desc'), 110)}"))
+    home = _channel_system(ctx, mgr)
+    for name, spec in (mgr.system_library(home, "custom_rules").items()
+                       if home is not None else ()):
+        if hit(name, spec.get("description") or ""):
+            val = mgr.system_value(home, CUSTOM_RULE_PREFIX + name)
+            rules.append((name_hit(name),
+                          f"- `{name}` = `{_rule_shown(val, spec, 40)}` — "
+                          f"custom rule of `{_custom_home(mgr, home, name)}`"
+                          + (f": {_clip(spec['description'], 110)}"
+                             if spec.get("description") else "")))
     if not cmds and not rules and not funcs:
         return (f"🔎 Nothing matches `{' '.join(words)}`. Try fewer or "
                 f"shorter words.")
@@ -49111,6 +52460,16 @@ def _func_doc_body(ref: Dict[str, Any]) -> str:
     return doc or "(no description)"
 
 
+def function_notes(ref: Dict[str, Any]) -> str:
+    """What a formula function may do and where it works."""
+    notes = [_FUNC_KINDS[ref["kind"]]]
+    if ref["kind"] == "pure" or ref["in_args"]:
+        notes.append("usable in `$()`")
+    if ref["loopable"]:
+        notes.append("loopable (`for x in ...`)")
+    return "; ".join(notes)
+
+
 def _help_function(m: Optional[Match], name: str) -> str:
     """`!help function <name>`: a built-in formula function's signature,
     description and what it may do, or the match's own `!func`."""
@@ -49127,12 +52486,7 @@ def _help_function(m: Optional[Match], name: str) -> str:
                 " Did you mean " + ", ".join(f"`{n}`" for n in near) + "?"
                 if near else " `!help functions` lists them.")
         return Refusal(f"❌ No formula function `{name}`.{hint}")
-    notes = [_FUNC_KINDS[ref["kind"]]]
-    if ref["kind"] == "pure" or ref["in_args"]:
-        notes.append("usable in `$()`")
-    if ref["loopable"]:
-        notes.append("loopable (`for x in ...`)")
-    return (f"**`{ref['signature']}`** — {'; '.join(notes)}.\n"
+    return (f"**`{ref['signature']}`** — {function_notes(ref)}.\n"
             f"{_func_doc_body(ref)}")
 
 
@@ -49314,7 +52668,7 @@ _FI_KIND_NOUN = {"function": "function", "status": "status", "table": "table",
                  "zone_def": "zone definition",
                  "tile_template": "tile template", "template": "template",
                  "prefab": "prefab", "zone": "zone", "map": "map",
-                 "selector": "selector"}
+                 "selector": "selector", "rule": "custom rule"}
 _FI_KIND_QUERY = {"function": "call:{n}"}
 
 
@@ -49345,14 +52699,17 @@ def _fi_formulas_opt(ctx: ReplyContext, args: List[str]) -> bool:
 
 
 def _fi_server_follow(ctx: ReplyContext, mgr: MatchManager, noun: str,
-                      old: str, new: str) -> List[str]:
+                      old: str, new: str, only: Optional[Set[str]] = None,
+                      library: bool = True) -> List[str]:
     """After renaming template or prefab (`noun`) `old`: rewrite the stored
     formulas and command texts naming it in every match (an undo step each,
     as `!search ... replace= server`), every system (parents first, so a
     child inherits the rewrite) and the library entries the caller may edit.
     A bare word of that spelling in a macro stays: units are named after
     their template. Returns the reply's lines; what still names it is
-    _fi_renamed_note's to list."""
+    _fi_renamed_note's to list. `only`: the systems (and the matches on
+    them) to follow in, for a custom rule (#715), which each system reads
+    from its own chain; `library` off lists the library entries."""
     kind = _MENTION_KINDS[noun]
     rewrites: List[Any] = []
     left: List[Any] = []
@@ -49368,6 +52725,8 @@ def _fi_server_follow(ctx: ReplyContext, mgr: MatchManager, noun: str,
         return plan
     changed = False
     for mid, mm in by_name(mgr.matches.items()):
+        if only is not None and mm.system_name not in only:
+            continue
         plan = follow(list(_fi_prefixed(f"match `{mid}` ",
                                         formula_index.match_slots(mm))),
                       _fi_funcs(mm, None))
@@ -49375,12 +52734,18 @@ def _fi_server_follow(ctx: ReplyContext, mgr: MatchManager, noun: str,
             continue
         changed = True
         _note_other_match(mgr, mid)
+        if (touched := getattr(mgr, "_journal_touched", None)) is not None:
+            # The command's own match too: with a system edit beside it, its
+            # journal takes the match's new state before the systems.
+            touched.add(mid)
         log += formula_index.apply_plan(plan)
         for fname, param in plan.defaults:
             if fname in mm.formula_functions:
                 mm.formula_functions[fname].defaults[param] = new
     for sy in by_name(mgr.systems.values(),
                      key=lambda x: (len(mgr.system_chain(x)), x.name)):
+        if only is not None and sy.name not in only:
+            continue
         plan = follow(list(_fi_prefixed(
             f"system `{sy.name}` ", formula_index.system_slots(mgr, sy))),
             _fi_funcs(None, mgr.system_library(sy, "formula_functions")))
@@ -49393,7 +52758,7 @@ def _fi_server_follow(ctx: ReplyContext, mgr: MatchManager, noun: str,
             mgr.system_library_write(sy, "formula_functions", lib)
         if plan.rewrites:
             mgr.refresh_match_rules(sy.name)
-    done, listed = _fi_rewrite_library(ctx, mgr, kind, old, new, True,
+    done, listed = _fi_rewrite_library(ctx, mgr, kind, old, new, library,
                                        left=left)
     jstate = _JOURNAL_AS_STATE.get()
     if changed and jstate is not None:
@@ -49407,8 +52772,9 @@ def _fi_server_follow(ctx: ReplyContext, mgr: MatchManager, noun: str,
         [])
     out = [text] if text else [f"No stored formula named {noun} `{old}`."]
     if listed:
-        out.append("⚠️ Server templates / prefabs left as written (saved by "
-                   "someone else):")
+        out.append("⚠️ Server templates / prefabs left as written "
+                   + ("(saved by someone else):" if library else
+                      "(`templates=yes` rewrites those you may edit):"))
         out += _fi_capped(listed, limit)
     return out + log
 
@@ -50013,7 +53379,8 @@ _FI_LIBRARIES = {"function": "formula_functions",
                  "status": "status_definitions",
                  "zone_def": "zone_definitions",
                  "tile_template": "tile_templates", "macro": "macros",
-                 "table": "tables", "selector": "selectors"}
+                 "table": "tables", "selector": "selectors",
+                 "rule": "custom_rules"}
 
 
 def _fi_heirs(mgr: MatchManager, s: Any, kind: str, name: str) -> List[Any]:
@@ -50121,8 +53488,8 @@ def _fi_system_delete(ctx: ReplyContext, mgr: MatchManager, s: Any,
     users = []
     on = {s.name} | {x.name for x in _fi_heirs(mgr, s, kind, name)}
     for mid, mm in by_name(mgr.matches.items()):
-        if mm.system_name not in on:
-            continue
+        if mm.system_name not in on or kind == "rule":
+            continue            # (a custom rule has no copies: read live)
         hits, _unf = _fi_uses(ctx, mgr, mm, kind, name, own)
         if any(h.certain for h in hits):
             users.append(f"`{mid}`")
@@ -50164,7 +53531,7 @@ def _fi_still_used(ctx: ReplyContext, mgr: MatchManager,
     copies until `!match sync`); `tail` is a line added to the
     refusal."""
     hits, unf = _fi_uses(ctx, mgr, m, kind, name, own, system, server_wide,
-                         system_matches=False)
+                         system_matches=kind == "rule")
     loose = [h for h in hits if not h.certain]
     hits = [h for h in hits if h.certain]
     if not hits:
@@ -50586,6 +53953,9 @@ class _SavedVarsMove:
                 changed = changed or moved != cl
                 holder["clamps"] = moved
             n += changed
+        if n and not _is_partial(work):
+            for r in work.get("shares") or ():
+                r["path"] = _path_moved(r["path"], self.old, self.new)
         return n
 
 
@@ -50763,8 +54133,16 @@ def _var_rename_units(m: Match, old: str, new: str,
                     if isinstance(c, dict) else c for p, c in cl.items()}
             changed = True
         if changed:
+            for r in rec.get("shares") or ():
+                r["path"] = _path_moved(r["path"], old, new)
             mp.corpses[cid] = rec
             done_c.append(f"`{cid}`")
+    # A share (#706) follows the var it is of.
+    went = {e.id for e, _v in plan}
+    for r in m.var_shares:
+        if any(u in went for u in r["units"]):
+            r["path"] = _path_moved(r["path"], old, new)
+    notes += m.share_repair()
     return moved, done_c, notes
 
 
@@ -50967,6 +54345,399 @@ def _library_vars_holding(ctx: ReplyContext, mgr: MatchManager, m: Match,
     return out
 
 
+# `!func edit dmg` and its twins: the word for `!edit`'s first piece (""
+# where the unit's id begins it).
+_EDIT_ROOTS = {"func": "function", "macro": "macro", "table": "table",
+               "selector": "selector", "alias": "alias", "watch": "watcher",
+               "status": "status", "zone": "zone", "tile": "tile",
+               "passive": "passive", "gpassive": "global",
+               "action": "action"}
+
+
+def _edit_form_of(name: str, args: List[str], mgr: MatchManager,
+                  ctx: ReplyContext) -> Tuple[str, List[str]]:
+    """`!func edit <name>`, `!zone def edit <name>`, `!system func edit
+    <system> <name>`, `!template edit <name> ...` as `!edit` takes them;
+    any other command unchanged."""
+    root = name.lower()
+    low = [str(a).lower() for a in args[:2]]
+    if low[1:2] == ["edit"] and len(args) > 2:
+        if root == "system" and low[0] in _EDIT_ROOTS and len(args) > 3:
+            return "edit", [_EDIT_ROOTS[low[0]], *args[3:],
+                            f"system={args[2]}"]
+        if root in ("zone", "tile") and low[0] == "def":
+            return "edit", ([root, "definition"] if root == "zone" else
+                            [root, "template"]) + list(args[2:])
+    if low[:1] == ["edit"] and len(args) > 1:
+        if root == "template":
+            return "edit", list(args[2:]) + [f"template={args[1]}"]
+        if root in _EDIT_ROOTS:
+            m = mgr.matches.get(mgr.active_by_channel.get(
+                ctx.channel_key) or "")
+            if root == "action" and m is not None and "edit" in m.entities:
+                return name, args       # a unit of that name acts
+            return "edit", [_EDIT_ROOTS[root], *args[1:]]
+    return name, args
+
+
+@registry.command(
+    "edit", raw_args=True,
+    usage=("!edit <place ...> [system=<name>] [template=<name>] "
+           "[was=<mark>] [text=<text>]"),
+    desc=(
+        "Open one stored text to change it: a function's body, a macro, a "
+        "table, an action's body or condition, a passive, a status, zone or "
+        "tile hook, a watcher's formula. `<place ...>` names it with the "
+        "words `!search` lists it under: `!edit func:dmg`, `!edit "
+        "action:hero.slash`, `!edit hero slash target_condition`, `!edit "
+        "status burn tick`; several places fitting are listed. `!func edit "
+        "dmg` and `edit` on the other commands (`!zone def edit <name>`, "
+        "`!system func edit <system> <name>`, `!template edit <name> ...`) "
+        "do the same. Discord shows "
+        "an Edit button that opens a form (4,000 characters at most), the "
+        "GUI an editor window, the console the command that stores the "
+        "text. `text=` stores a new text there (everything after it), an "
+        "undo step like any edit; a text that doesn't compile is refused "
+        "and kept for another try. `was=` is the mark of the text it was "
+        "opened on: when that changed meanwhile the save is refused and "
+        "both versions are shown. `system=<name>` edits a game system's own "
+        "text, `template=<name>` a server template's (its on_spawn code, "
+        "its actions)."))
+async def edit_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
+    place, opts, new = editor.parse(args)
+    if not place:
+        title, body = registry.help_for(["edit"])
+        return await ctx.send(f"**{title}**\n{body}")
+    if "system" in opts and "template" in opts:
+        raise VTTError("`system=` and `template=` name two places: give one.")
+    m = None if "system" in opts or "template" in opts \
+        else active_match(mgr, ctx)
+    shown = mgr.matches.get(mgr.active_by_channel.get(ctx.channel_key) or "")
+    pov = _view_pov(ctx, shown, []) if shown is not None else None
+    if pov is not None and new is None:
+        raise VTTError(f"`!edit` shows formula text and unit ids, and this "
+                       f"channel shows team `{pov}`'s view, which players "
+                       f"read: run it in a channel without a team view.")
+    if FORMULA_TEXT_HIDDEN.get():
+        raise VTTError("Formula text is hidden from you here "
+                       "(formula_text_visibility).")
+    s = tpl = None
+    if "system" in opts:
+        s = mgr.get_system(opts["system"])
+        slots = formula_index.system_slots(mgr, s)
+    elif "template" in opts:
+        tpl = mgr.templates.get(opts["template"])
+        if tpl is None or _template_hidden(ctx, mgr, tpl):
+            raise NotFound(f"No template `{opts['template']}`.")
+        if new is not None:
+            _require_saver(ctx, opts["template"], tpl, "edit")
+        slots = formula_index.template_slots(opts["template"], tpl)
+    else:
+        slots = formula_index.match_slots(m)
+    found = editor.find(list(slots), place)
+    where = f" on system `{s.name}`" if s is not None else ""
+    scope = [f"{k}={opts[k]}" for k in ("system", "template") if k in opts]
+    if len(found) != 1:
+        raise VTTError(_edit_choices(found, place, scope, where))
+    sl = found[0]
+    text = editor.shown_text(sl)
+    form = editor.EditForm(sl.where + where, place + scope, text,
+                           editor.stamp(text))
+    offer = getattr(ctx, "offer_editor", None) if _may_offer() \
+        and not _READING_PAST.get() else None
+    if new is None:
+        most = getattr(ctx, "editor_limit", None)
+        if callable(offer) and most and len(text) > most:
+            raise VTTError(
+                f"{form.title} holds {len(text):,} characters and a form "
+                f"here takes {most:,}. `!search \"<text>\" "
+                f"replace=\"<new>\"` changes a part of it.")
+        if callable(offer):
+            return await offer(form)
+        return await ctx.send(f"✏️ {form.title}, as the command that stores "
+                              f"it (change the text):\n"
+                              + _fenced(form.line()))
+    # A typed `\\n` is a line break in a formula and a macro, a form's text
+    # has its own.
+    if sl.where.startswith("macro "):
+        new = _macro_body_lines(normalize_body_source(new.strip()))
+    elif sl.mode in ("eval", "exec") and "\n" not in new:
+        new = normalize_body_source(new)
+    was = opts.get("was")
+    why, lines = "", []
+    if was is not None and was != form.was:
+        why = (f"{form.title} changed since you opened it.\nNow:\n"
+               f"{_fenced(text)}\nYours:\n{_fenced(new)}\nNothing was "
+               f"stored; saving again puts yours in its place"
+               + ("." if callable(offer) else
+                  f" (`was={form.was}`)."))
+    elif new.strip() == text.strip():
+        return await ctx.send(f"{form.title} is as it was: nothing to "
+                              f"store.")
+    elif not new.strip():
+        why = (f"An empty text would leave {form.title} without one: its "
+               f"own command removes it.")
+    else:
+        why, lines = await _edit_store(ctx, mgr, m, s, opts.get("template"),
+                                       sl, new)
+    if not why:
+        return await ctx.send("\n".join(
+            [f"✏️ Saved {form.title}:"] + _fi_replace_rows(
+                [formula_index.Rewrite(sl, new, formula_index._changed_lines(
+                    text, new), False)]) + lines))
+    await refuse(ctx, why if why.startswith("❌") else f"❌ {why}")
+    if was is not None and callable(offer):
+        # The text typed stays, to try again.
+        await offer(editor.EditForm(form.title, form.args, new, form.was,
+                                    why.removeprefix("❌").strip()))
+
+
+for _root, _word in _EDIT_ROOTS.items():
+    if _root not in ("zone", "tile"):
+        registry.annotate_sub(
+            _root, "edit", usage=f"!{_root} edit <place ...>",
+            desc=f"Open a stored text in an editor: `!edit {_word} <place "
+                 f"...>` (`!help edit`).")
+
+
+def _edit_choices(found: List[Any], place: List[str], scope: List[str],
+                  where: str) -> str:
+    """Why the words don't name one text."""
+    said = " ".join(place)
+    if not found:
+        return (f"No stored text goes by `{said}`{where}. `!search "
+                f"\"<text>\"` lists texts with their places; `!edit` changes "
+                f"one that exists (`!func def`, `!ent set_vars`, ... make "
+                f"one).")
+    rows = [f"- {sl.where}: `!edit "
+            + " ".join(editor.words_of(sl.where) + scope) + "`"
+            for sl in found[:15]]
+    return (f"`{said}` names {len(found)} texts{where}, name one:\n"
+            + "\n".join(rows)
+            + (f"\n… and {len(found) - 15} more" if len(found) > 15 else ""))
+
+
+_EDIT_BY_COMMAND = {"macro": "set", "table": "def", "selector": "def",
+                    "alias": "def"}
+
+
+async def _edit_store(ctx: ReplyContext, mgr: MatchManager,
+                      m: Optional[Match], s: Any, tpl: Optional[str],
+                      sl: Any, new: str) -> Tuple[str, List[str]]:
+    """Store `new` at slot `sl`: (why it was refused, "" when stored; the
+    lines to add to the reply). A match's function, macro, table or selector
+    goes through its own command (its checks, its author); another text
+    through the slot's writer, once it compiles."""
+    kind, _, name = sl.where.partition(" ")
+    name = name.strip("`")
+    if m is not None and (sl.func_name or kind in _EDIT_BY_COMMAND):
+        sctx = _SimCtx(ctx)
+        try:
+            if sl.func_name:
+                fn = m.formula_functions[sl.func_name]
+                await _define_func(sctx, m, fn.name, list(fn.params),
+                                   dict(fn.defaults or {}), new)
+            else:
+                # A selector is the words it was given.
+                words = split_command_line(f"x {new}")[1:] \
+                    if kind == "selector" else [new]
+                await registry._handlers[kind](
+                    sctx, [_EDIT_BY_COMMAND[kind], name, *words], mgr)
+        except ValueError as ex:
+            return f"invalid text: {ex}", []
+        except VTTError as ex:
+            return str(ex), []
+        bad = next((r for r in sctx.replies if is_refusal(r)), None)
+        if bad is not None:
+            return str(bad), []
+        return "", [ln for r in sctx.replies for ln in str(r).split("\n")
+                    if ln.startswith("⚠️")]
+    why = formula_index.compile_problem(new, sl)
+    if why is not None:
+        return f"The new text {why}. Nothing was stored.", []
+    log: List[str] = []
+    if sl.mode in ("eval", "exec") and tpl is None:
+        # An action's fields are warned about where vars are written.
+        in_action = m is not None and " action `" in sl.where
+        lacks = [] if in_action else unknown_calls(
+            new, m.formula_functions if m is not None else
+            mgr.system_library(s, "formula_functions"))
+        if lacks and m is not None:
+            return (f"No function `{lacks[0]}` (neither built in nor a "
+                    f"`!func`). Nothing was stored."), []
+        log += [f"⚠️ It calls `{x}`, which is neither built in nor a "
+                f"`!func` of the system." for x in lacks]
+    try:
+        if tpl is not None:
+            def plan(slots: List[Any]) -> Any:
+                return formula_index.RenamePlan(
+                    [formula_index.Rewrite(x, new, [], False) for x in slots
+                     if x.where == sl.where and x.text == sl.text], [], [],
+                    [])
+            done, listed = _fi_rewrite_library(
+                ctx, mgr, "", "", "", True, plan_fn=plan, libs=("templates",))
+            if not done:
+                return ("; ".join(x.removeprefix("- ") for x in listed)
+                        or f"Template `{tpl}` can't be written here."), []
+            log.append("The version before is in the trash (`!template "
+                       f"restore {tpl}`).")
+        else:
+            if sl.write is None:
+                return f"{sl.where} can't be rewritten here.", []
+            got = sl.write(new)
+            log += [str(x) for x in got] if isinstance(got, list) else []
+            if s is not None:
+                mgr.refresh_match_rules(s.name)
+                log.append(f"New matches of `{s.name}` get a library entry; "
+                           f"live ones with `!match sync`.")
+    except VTTError as ex:
+        return str(ex), []
+    funcs = {} if m is None else {
+        n: (tuple(f.params), dict(f.defaults or {}))
+        for n, f in m.formula_functions.items()}
+    # Wrong arguments are what the command's own ending names.
+    item = (new, sl.mode, sl.action_mode, frozenset(sl.params))
+    if sl.mode in ("eval", "exec"):
+        note_stored(*item)
+    named = " ".join(formula_index.stored_notes([item], funcs))
+    return "", log + [f"⚠️ Line {ln}: {t}." for ln, t in
+                      formula_index.lint_slot(sl._replace(text=new), funcs)
+                      if t not in named]
+
+
+# How many names `!sprite list` prints without `limit=`.
+_SPRITE_LIST = 200
+
+
+@registry.command(
+    "sprite", access="host_only", snapshot=False,
+    usage="!sprite <list [<prefix>] [limit=<n>] | show <picture> | missing>",
+    desc=(
+        "The pictures this server has (#698): PNG files in its own sprites "
+        "folder and in the shared one, each named by its path without "
+        "`.png` (`mobs/orc`). `list [<prefix>]` names them, the server's "
+        "own marked `*`. `show <picture>` posts one and says what in the "
+        "channel's match asks for it. `missing` names every picture the "
+        "match asks for that the server lacks, with the places asking "
+        "(units, their statuses, corpses, tiles, zones, definitions, map "
+        "backgrounds, the picture rules, the unit templates you may read) "
+        "and the closest names; such a thing is drawn as its glyph. "
+        "`!system lint <system>` lists the same for a system. The bot's "
+        "operator puts the files there. Hosts only; `missing` is refused in "
+        "a channel showing a team's view."
+    ),
+)
+async def sprite_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
+    sub = args[0].lower() if args else ""
+    loader = sprite_files.loader_of(mgr)
+    m = mgr.matches.get(mgr.active_by_channel.get(ctx.channel_key) or "")
+    if sub == "list":
+        known = sprite_files.files(loader)
+        prefix, limit = "", _SPRITE_LIST
+        for w in args[1:]:
+            if w.lower().startswith("limit="):
+                limit = _parse_count(w[6:], "!sprite list [<prefix>] "
+                                            "[limit=<n>]")
+                if limit < 1:
+                    raise VTTError("`limit=` takes a number of at least 1.")
+            else:
+                prefix = w
+        names = [k for k in by_name(known)
+                 if k.lower().startswith(prefix.lower())]
+        said = f" starting with `{prefix}`" if prefix else ""
+        if not names:
+            near = sprite_files.closest(prefix, known) if prefix else []
+            return await ctx.send(
+                f"No pictures{said} on this server."
+                + (" Closest: " + ", ".join(f"`{k}`" for k in near) + "."
+                   if near else ""))
+        own = sum(known[k] for k in names)
+        head = (f"🖼️ {len(names)} picture{'s' if len(names) != 1 else ''}"
+                f"{said}"
+                + (f", {own} of them this server's own (`*`)" if own else "")
+                + ":")
+        rest = len(names) - limit
+        return await ctx.send(
+            head + "\n" + ", ".join(
+                f"`{k}`" + ("*" if known[k] else "") for k in names[:limit])
+            + (f", and {rest} more (`limit=<n>` shows them, a prefix "
+               f"narrows the list)" if rest > 0 else ""))
+    if sub == "missing":
+        m = active_match(mgr, ctx)
+        _whole_view_only(ctx, m, "!sprite missing", "unit ids")
+        found = sprite_files.missing(loader, itertools.chain(
+            sprite_files.wanted_by_match(m),
+            *(sprite_files.in_data(f"template `{n}`", t)
+              for n, t in by_name(mgr.templates.items())
+              if not _template_hidden(ctx, mgr, t))))
+        if not found:
+            return await ctx.send(f"✅ The server has every picture "
+                                  f"`{m.name}` asks for.")
+        return await ctx.send("\n".join(
+            [f"🖼️ {len(found)} picture{'s' if len(found) != 1 else ''} "
+             f"`{m.name}` asks for {'are' if len(found) != 1 else 'is'} "
+             f"missing (a unit, tile or zone shows its glyph):"]
+            + [f"- {ln}" for ln in sprite_files.missing_lines(found)]))
+    if sub != "show":
+        return await _help_fallback(ctx, ["sprite"], sub or None)
+    if await return_help_if_not_enough_args(ctx, args, 2, "sprite", "show"):
+        return
+    key = args[1]
+    why = sprite_files.problem(loader, key)
+    if why is not None:
+        near = sprite_files.closest(key, sprite_files.files(loader))
+        return await refuse(ctx, f"❌ No picture `{key}` on this server: "
+                              f"{why}." + (" Closest: " + ", ".join(
+                                  f"`{k}`" for k in near) + "."
+                                  if near else ""))
+    path = sprite_files.path_of(loader, key) or ""
+    own = not path.startswith(loader.folder + os.sep)
+    img = await asyncio.to_thread(loader.get, key) if sprite_files.PIL_OK else None
+    if sprite_files.PIL_OK and img is None:
+        return await refuse(ctx, f"❌ The file of `{key}` is damaged: it "
+                              f"can't be drawn.")
+    text = (f"🖼️ `{key}`"
+            + (f", {img.width} by {img.height} pixels" if img else "")
+            + (", this server's own" if own else ", from the shared folder"))
+    try:
+        pov = _view_pov(ctx, m, []) if m is not None else None
+    except VTTError:
+        pov = None
+    if m is not None and pov is None:
+        same = sprite_files.path_of(loader, key)
+        at = [w for w, k in sprite_files.wanted_by_match(m)
+              if k == key or sprite_files.path_of(loader, k) == same]
+        text += (": asked for by " + ", ".join(at[:10])
+                 + (f" and {len(at) - 10} more" if len(at) > 10 else "")
+                 if at else f"; nothing in `{m.name}` asks for it")
+    post = getattr(ctx, "post_picture", None)
+    if post is not None and img is not None:
+        return await post(img, f"{key.rsplit('/', 1)[-1]}", text + ".")
+    await ctx.send(text + ".")
+
+
+registry.annotate_sub(
+    "sprite", "list", usage="!sprite list [<prefix>] [limit=<n>]",
+    desc="Names the server's pictures, its own marked `*`.")
+registry.annotate_sub(
+    "sprite", "show", usage="!sprite show <picture>",
+    desc="Posts a picture and says what in the match asks for it.")
+registry.annotate_sub(
+    "sprite", "missing", usage="!sprite missing",
+    desc="Every picture the match asks for that the server lacks.")
+
+
+def _whole_view_only(ctx: ReplyContext, m: Match, cmd: str,
+                     what: str) -> None:
+    """Refuses a host's read that prints `what` of the whole match in a
+    channel showing a team's view (players read it)."""
+    pov = _view_pov(ctx, m, [])
+    if pov is not None:
+        raise VTTError(f"`{cmd}` prints {what}, and this channel shows team "
+                       f"`{pov}`'s view, which players read: run it in a "
+                       f"channel without a team view.")
+
+
 @registry.command(
     "search", access="host_only", snapshot=False,
     usage=("!search <query> [i] [system] [templates] [prefabs] [server] "
@@ -51133,11 +54904,13 @@ def _help_effects() -> str:
                 parts.append(f"{k} {'/'.join(spec[1])}, default {spec[2]}")
         out.append(f"• `{eff}`: " + "; ".join(parts))
     out.append("Holders: `!ent effect`, `!status effect` / `overlay_effect`, "
-               "`!passive` / `!gpassive` / `!team passive` / `!defpassive "
+               "`!passive` / `!gpassive` / `!team passive` / `!ent group "
+               "passive` / `!defpassive "
                "effect`, `!zone effect`, `!zone def effect`, `!tile effect`, "
-               "`!tile def effect`, `!system effect <system> team|active|"
+               "`!tile def effect`, `!map effect` (a whole map: colours "
+               "only), `!system effect <system> team|active|"
                "corpse`; containers under the sprite_effect_sources roots "
-               "and team data hold a `sprite_effects` key. `!map scene list` "
+               "and team or group data hold a `sprite_effects` key. `!map scene list` "
                "shows what each placement gets.")
     return "\n".join(out)
 
@@ -51401,7 +55174,7 @@ _UNSET_WORDS = ("unset", "del", "delete", "rm", "remove")
 for _root in ("alias", "func", "history", "macro", "map", "match", "prefab",
               "template", "status", "system", "table", "watch", "ent", "part",
               "passive", "gpassive", "defpassive", "clamp", "gclamp",
-              "defvar", "corpse", "zone", "host", "selector"):
+              "defvar", "corpse", "zone", "host", "selector", "player"):
     for _alias in _REMOVE_ALIASES:
         _SUB_ALIASES[(_root, _alias)] = "remove"
 for _root, _canon, _aliases in (
@@ -51424,6 +55197,7 @@ for _root, _canon, _aliases in (
         ("watch", "remove", ("del", "rm")),
         ("macro", "remove", ("del", "rm")),
         ("team", "clear", ("del",)),
+        ("player", "unset", ("clear",)),
         # A definition's fields under the names `!status info` shows.
         ("status", "maxlevel", ("max_level",)),
         ("status", "maxduration", ("max_duration",)),

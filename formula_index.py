@@ -25,7 +25,7 @@ import re
 from typing import (Any, Callable, Dict, Iterable, Iterator, List,
                     NamedTuple, Optional, Set, Tuple)
 
-from logic import (Match, RULES_REGISTRY, STATUS_UNLESS_FIELDS,
+from logic import (ACTION_CHANGES_KEY, Match, RULES_REGISTRY, STATUS_UNLESS_FIELDS,
                    UNLESS_SUFFIX, STATUS_LEVELS_FIELD, PASSIVES_KEY,
                    PASSIVE_DATA_ROOTS, STATUS_VISIBILITY_FIELD,
                    normalize_zone_def, VTTError, FormulaFunction,
@@ -34,7 +34,8 @@ from logic import (Match, RULES_REGISTRY, STATUS_UNLESS_FIELDS,
                    TEMPLATE_ON_SPAWN_KEY, STATUS_DEF_HOOKS, binding_kind,
                    near_names, by_name, STATUS_AURA_FIELD, FORMULAS_KEY,
                    TEMPLATE_MARKER, TEMPLATE_LAYERS, is_change, has_changes,
-                   stored_formula as _stored_formula)
+                   stored_formula as _stored_formula, CUSTOM_RULE_PREFIX,
+                   parse_func_params)
 import formula as _formula
 from formula import normalize_body_source
 
@@ -112,6 +113,15 @@ def _passive_slots(where: str, formula: Any, condition: Any):
                "attr")
 
 
+def custom_rule_params(spec: Dict[str, Any]) -> frozenset:
+    """The names the text of a custom formula rule (#715) reads: its
+    parameters."""
+    try:
+        return frozenset(parse_func_params(str(spec.get("params") or ""))[0])
+    except VTTError:
+        return frozenset()
+
+
 def _function_or_none(fdef: Any) -> "Optional[FormulaFunction]":
     """A stored formula function, None when the entry isn't one (a file
     brought `{}` or a number as its params: S8)."""
@@ -156,6 +166,14 @@ def _system_formula_slots(rule_value: Callable[[str], Any],
             yield (f"rule `{k}`", rule_value(k),
                    "exec" if mode != "expression" or k in RULE_ATTR_ROOTS
                    else "eval", frozenset(), k in RULE_ATTR_ROOTS)
+    for rname, spec in by_name(_dict(library("custom_rules")).items()):
+        if _dict(spec).get("type") != "formula":
+            continue
+        params = custom_rule_params(spec)
+        yield (f"custom rule `{rname}` default", spec.get("default"), "exec",
+               params, "attr")
+        yield (f"custom rule `{rname}`",
+               rule_value(CUSTOM_RULE_PREFIX + rname), "exec", params, "attr")
     for spec in rule_value("default_entity_passives") or []:
         if isinstance(spec, dict):
             yield from _passive_slots(f"default passive `{spec.get('id')}`",
@@ -421,6 +439,42 @@ def action_record_slots(label: str, rec: Any, path: Tuple[str, ...],
                                    path + (FORMULAS_KEY,), setter)
 
 
+def action_change_slots(label: str, rec: Any, path: Tuple[str, ...],
+                        setter: Optional[Setter]) -> Iterator[Slot]:
+    """The formulas of an action change (#702): its condition, the amounts
+    written as expressions, and the expression fields of the action it
+    sets."""
+    if not isinstance(rec, dict):
+        return
+
+    def amounts(node: Any, at: Tuple[str, ...]) -> Iterator[Slot]:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                yield from amounts(v, at + (str(k),))
+        elif _str(node):
+            yield Slot(f"{label} {'.'.join(at[len(path):])}", node, "eval",
+                       action_mode=True, write=_w(setter, at))
+    if _str(rec.get("condition")):
+        yield Slot(f"{label} condition", rec["condition"], "eval",
+                   action_mode=True, write=_w(setter, path + ("condition",)))
+    for word in ("mul", "add"):
+        yield from amounts(rec.get(word), path + (word,))
+        if isinstance(rec.get("source"), dict):
+            yield from amounts(rec["source"].get(word),
+                               path + ("source", word))
+    fields = rec.get("set")
+    for key, mode, am, _suffix in _ACTION_KEYS:
+        if mode == "eval" and isinstance(fields, dict) \
+                and _str(fields.get(key)):
+            yield Slot(f"{label} set.{key}", fields[key], mode,
+                       action_mode=am, write=_w(setter, path + ("set", key)))
+    if isinstance(rec.get("source"), dict):
+        # Plain data under a formula field's name, as any container's.
+        yield from walk_data(label, rec["source"].get("set"),
+                             path + ("source", "set"), setter=setter,
+                             root_tag=None)
+
+
 def passive_binding_kinds(when: Any) -> Tuple[str, ...]:
     """The HOOK_BINDINGS kinds of a passive firing on `when` (a hook, a
     comma list of hooks, `event:<name>`); () when it can't be read."""
@@ -539,6 +593,12 @@ def walk_data(owner: str, node: Any, path: Tuple[str, ...] = (), *,
                 yield from watcher_record_slots(
                     f"{owner} watcher `{wname}`{cont_of()}", rec,
                     p + (str(wname),), setter)
+            continue
+        if ks == ACTION_CHANGES_KEY and isinstance(v, (dict, list)):
+            for rk, rec in _records(v):
+                yield from action_change_slots(
+                    f"{owner} action change `{dotted}.{rk}`", rec, p + (rk,),
+                    setter)
             continue
         if ks == "modifiers" and isinstance(v, (dict, list)):
             for rk, rec in _records(v):
@@ -891,9 +951,11 @@ def match_slots(m: Match) -> Iterator[Slot]:
                    func_name=fname, write=fwrite)
     for pid, p in by_name(m.global_passives.items()):
         yield from _passive_obj_slots(f"global passive `{pid}`", p)
-    for team, ps in by_name(m.team_passives.items()):
-        for pid, p in by_name(ps.items()):
-            yield from _passive_obj_slots(f"team `{team}` passive `{pid}`", p)
+    for kind in ("team", "group"):
+        for name, ps in by_name(m.holder_passives(kind).items()):
+            for pid, p in by_name(ps.items()):
+                yield from _passive_obj_slots(
+                    f"{kind} `{name}` passive `{pid}`", p)
     for eid, e in by_name(m.entities.items()):
         for pid, p in by_name(e.passives.items()):
             yield from _passive_obj_slots(f"`{eid}` passive `{pid}`", p,
@@ -922,11 +984,13 @@ def match_slots(m: Match) -> Iterator[Slot]:
         yield from watcher_record_slots(
             f"watcher `{wname}`", w, (),
             lambda p, t, _w=wname: set_in(m.watchers[_w], p, t))
-    for team, td in by_name(m.team_data.items()):
-        yield from walk_data(f"team `{team}`", td if isinstance(td, dict)
-                             else {},
-                             setter=lambda p, t, _t=team: m.team_set(
-                                 _t, ".".join(p), t), root_tag=None)
+    for kind in ("team", "group"):
+        for name, td in by_name(m.holder_data(kind).items()):
+            yield from walk_data(f"{kind} `{name}`", td
+                                 if isinstance(td, dict) else {},
+                                 setter=lambda p, t, _k=kind, _n=name:
+                                 m.store_write(_k, _n, ".".join(p), t),
+                                 root_tag=None)
     for sname, sdef in by_name(m.status_definitions.items()):
         yield from status_def_slots(
             f"status `{sname}`", sdef,
@@ -1099,6 +1163,19 @@ def system_slots(mgr: Any, s: Any) -> Iterator[Slot]:
                    RULE_ATTR_ROOTS.get(k, frozenset()) if attr else
                    frozenset(), "attr" if attr else k in RULE_ATTR_ROOTS,
                    write=lambda t, _k=k: mgr.system_rule_write(s, _k, t))
+    # #715: the custom formula rules, their defaults and set values.
+    for rname, spec in by_name(library("custom_rules").items()):
+        if spec.get("type") != "formula":
+            continue
+        params = custom_rule_params(spec)
+        yield Slot(f"custom rule `{rname}` default", spec["default"], "exec",
+                   params, "attr",
+                   write=_w(lib_setter("custom_rules", rname), ("default",)))
+        key = CUSTOM_RULE_PREFIX + rname
+        if mgr.system_value_source(s, key) is not None:
+            yield Slot(f"custom rule `{rname}`", mgr.system_value(s, key),
+                       "exec", params, "attr",
+                       write=lambda t, _k=key: s.set(_k, t))
     # #107: the line kinds holding a formula (`when:<expression>`).
     kinds = mgr.system_value(s, "line_kinds") or {}
     for kname, kspec in by_name((kinds if isinstance(kinds, dict)
@@ -1312,6 +1389,19 @@ def prefab_slots(name: str, pf: Any,
             return None
         return lambda p, t: setter(base + p, t)
     yield from _saved_area_slots(owner, pf, setter)
+    for key in ("group_data", "group_passives"):
+        held = pf.get(key)
+        for g, d in by_name(held.items()) if isinstance(held, dict) else ():
+            if not isinstance(d, dict):
+                continue
+            if key == "group_data":
+                yield from walk_data(f"{owner} group `{g}`", d,
+                                     setter=sub((key, g)), root_tag=None)
+                continue
+            for pid, rec in by_name(d.items()):
+                yield from passive_record_slots(
+                    f"{owner} group `{g}` passive `{pid}`", rec, (),
+                    sub((key, g, pid)))
     yield from definition_slots(owner, pf.get("definitions"),
                                 sub(("definitions",)))
 
@@ -1407,6 +1497,7 @@ NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
     "roll_dice": {"spec": None, "label": None},
     "roll_mean": {"spec": None}, "roll_odds": {"spec": None},
     "roll_table": {"spec": None},
+    "set_name": {"name": None},
     "fmt": {"template": None}, "print": {"text": None},
     "say": {"text": None}, "say_to": {"text": None},
     "list_text": {"word": None}, "plural": {"word": None},
@@ -1455,7 +1546,7 @@ NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
     "zone_grow": {"name": "zone"}, "zone_shrink": {"name": "zone"},
     "zone_unanchor": {"name": "zone"},
     "zone_ungrant": {"name": "zone", "status": "status"},
-    "emit": {"name": "event", "zone": "zone"},
+    "emit": {"name": "event", "zone": "zone", "dest_t": None},
     # unit vars and stores
     "container_has_tag": {"path": _V}, "container_tags": {"path": _V},
     "corpse_has": {"path": _V}, "corpse_var": {"path": _V},
@@ -1468,6 +1559,8 @@ NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
     "var_copy": {"src_path": _V, "dest_path": _V},
     "var_move": {"src_path": _V, "dest_path": _V},
     "var_count": {"path": _V}, "var_del": {"path": _V},
+    "var_share": {"path": _V}, "var_unshare": {"path": _V},
+    "var_sharers": {"path": _V},
     "var_get": {"path": _V}, "var_has": {"path": _V},
     "var_has_key": {"path": _V, "key": None}, "var_keys": {"path": _V},
     "var_max_key": {"path": _V}, "var_min_key": {"path": _V},
@@ -1529,10 +1622,12 @@ NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
     "summon_template_near": {"name": "template"},
     "summon_template_in": {"name": "template", "zone": "zone"},
     "prefab_size": {"name": "prefab"}, "stamp_prefab": {"name": "prefab"},
+    "map_shift": {"fill": "prefab"},
     "table_roll": {"name": "table", "path": None},
     "select": {"name": "selector"},
     "shape_cells": {"text": None},
-    "rule_get": {"name": "rule"},
+    "rule_get": {"name": "rule"}, "rule_eval": {"name": "rule"},
+    "system_data": {"path": None},
     "group_add": {"name": "group"}, "group_has": {"name": "group"},
     "group_members": {"name": "group"}, "group_remove": {"name": "group"},
     "group_size": {"name": "group"}, "group_tp": {"group": "group"},
@@ -1550,6 +1645,10 @@ NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
     "team_passive_add": {"pid": "passive", "formula": "formula",
                          "condition": "formula"},
     "team_passive_enable": {"pid": "passive"},
+    "group_passive_add": {"name": "group", "pid": "passive",
+                          "formula": "formula", "condition": "formula"},
+    "group_passive_enable": {"name": "group", "pid": "passive"},
+    "group_passive_remove": {"name": "group", "pid": "passive"},
     "team_passive_remove": {"pid": "passive"},
     # watchers
     "watch_add": {"name": "watcher", "condition": "formula",
@@ -1558,6 +1657,7 @@ NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
     "watcher_enable": {"name": "watcher"},
     # higher-order helpers
     "map_with": {"f": "function"}, "filter_with": {"f": "function"},
+    "attempt": {"fn": "function"},
     "sort_by": {"f": "function"},
     "format_duration": {}, "split_units": {},
 }
@@ -1571,6 +1671,8 @@ _FORMULA_ARG_MODES: Dict[Tuple[str, str], str] = {
     ("gpassive_add", "condition"): "eval",
     ("team_passive_add", "formula"): "exec",
     ("team_passive_add", "condition"): "eval",
+    ("group_passive_add", "formula"): "exec",
+    ("group_passive_add", "condition"): "eval",
 }
 
 # Parameter names that could name a stored thing; a built-in taking one
@@ -1745,7 +1847,7 @@ _MEMO: Dict[Tuple[Any, ...], Analysis] = {}
 MEMO_LIMIT = 5000
 
 _TOKENS = frozenset({"self", "this", "current", "parent"})
-_STORE_PREFIXES = ("team:", "zone:", "map:")
+_STORE_PREFIXES = ("team:", "group:", "zone:", "map:")
 
 
 class _Text:
@@ -2065,6 +2167,32 @@ class _Analyzer:
         self.calls.append(Call(fname, sp, node.lineno, len(node.args),
                                tuple(k.arg for k in node.keywords
                                      if k.arg is not None)))
+        if fname == "attempt" and node.args:
+            # attempt('<function>', ...): the rest are that function's own
+            # arguments (#694).
+            called = self._resolve(node.args[0])
+            if called and len(called) == 1:
+                name = called[0][0]
+                if name not in signatures() and name not in getattr(
+                        _formula, "_ACTION_BUILTINS", ()):
+                    self._named("function", node.args[0], fname, "fn")
+                else:
+                    # Linted as the call it is (its argument count).
+                    self.calls.append(Call(
+                        name, self.t.span(node.args[0]), node.lineno,
+                        len(node.args) - 1,
+                        tuple(k.arg for k in node.keywords
+                              if k.arg is not None)))
+                self._arguments(name, ast.copy_location(ast.Call(
+                    func=ast.copy_location(ast.Name(name, ast.Load()),
+                                           node.func),
+                    args=node.args[1:], keywords=node.keywords), node))
+                return
+        self._arguments(fname, node)
+
+    def _arguments(self, fname: str, node: ast.Call) -> None:
+        """The names and var paths among the arguments of a call of
+        `fname`."""
         sigs = signatures()
         if fname in _BUILTIN_ARGS:
             for kind, arg in zip(_BUILTIN_ARGS[fname], node.args):
@@ -2276,8 +2404,9 @@ def formula_free_names(text: str) -> frozenset:
         tree = _formula.parse_formula(normalize_body_source(text))
     except SyntaxError:
         return frozenset()
-    called = {n.func.id for n in ast.walk(tree)
-              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    called = {_formula.called_name(n) for n in ast.walk(tree)
+              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+              } | {"attempt"}
     index = {id(n.slice) for n in ast.walk(tree)
              if isinstance(n, ast.Subscript)
              and isinstance(n.value, ast.Name) and n.value.id == "entity"}
@@ -2765,8 +2894,9 @@ def match_data_stores(m: Match) -> Iterator[Tuple[str, Any]]:
             if isinstance(tile, dict):
                 yield f"tile ({x},{y})", {k: v for k, v in tile.items()
                                           if k != "hooks"}
-    for team, td in by_name(m.team_data.items()):
-        yield f"team `{team}` data", td
+    for kind in ("team", "group"):
+        for name, td in by_name(m.holder_data(kind).items()):
+            yield f"{kind} `{name}` data", td
     yield "match var", m.vars
     for zname in m.zone_names():
         z = m.find_zone(zname) or {}
@@ -3365,7 +3495,7 @@ def compile_problem(text: str, sl: Slot) -> Optional[str]:
     calls, names, roots = set(), set(), set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            calls.add(node.func.id)
+            calls |= {node.func.id, _formula.called_name(node)}
         elif isinstance(node, ast.Attribute):
             base = node.value
             while isinstance(base, ast.Attribute):

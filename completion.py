@@ -24,14 +24,16 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import logic
 import formula
+import sprite_files
 from logic import by_name
-from vtt_commands import (registry, _usage_tokens, _split_top, _usage_tails,
+from match_history import DEFINITION_KINDS
+from vtt_commands import (registry, _reason_cut, _usage_tokens, _split_top, _usage_tails,
                           _is_option_group, _is_variadic, _OPTION_WORD,
                           _alias_words, _FLAG_WORDS, _query_pov,
                           _formula_tail, _FORMULA_END_KEYS,
                           _TEMPLATE_EDIT_FIELDS, _pov_hides, _MAP_LAYERS,
                           _ENT_CORPSE_SUBS, _apostrophe, escaped_apostrophes,
-                          _view_pov)
+                          _view_pov, SHAPE_JOINS)
 
 # Placeholder names whose words are free values (numbers, formulas, text,
 # new names): nothing to offer.
@@ -56,6 +58,8 @@ _FREE_SLOTS = {
     "dice_or_list", "length", "cells:word",
     # The formula index's search (#203) and `!var rename` (#204).
     "query", "new_path",
+    # An answer typed ahead for a choose() (#726).
+    "pick",
     # A named selector's `!find` words (#151).
     "words",
 }
@@ -82,7 +86,8 @@ _NEW_NAME = {("ent", "add", "id"), ("match", "new", "id"),
              ("system", "new", "name"), ("zone", "new", "name"),
              ("status", "def", "name"), ("ent", "add", "name"),
              ("part", "add", "name"), ("part", "segment", "name"),
-             ("prefab", "save", "name"), ("prefab", "import", "name")}
+             ("prefab", "save", "name"), ("prefab", "import", "name"),
+             ("player", "new", "name")}
 _DIRECTIONS = sorted(logic.ALLOWED_DIRECTIONS)
 _REGIONS = sorted(logic.Match._PART_REGIONS)
 # A runaway guard for the grammar walk (usage strings are small; this only
@@ -398,19 +403,69 @@ def _zones(m, ctx) -> List[str]:
             if pov is None or m.zone_visible_to(z, pov)]
 
 
+def _group_names(m, ctx) -> List[str]:
+    """The groups this channel's view may name: under a team view those
+    whose data it reads (team_data_visibility)."""
+    if m is None:
+        return []
+    from vtt_commands import _group_data_open
+    pov = _view(m, ctx)
+    return [g for g in by_name(m.groups)
+            if pov is None or _group_data_open(m, g, pov)]
+
+
 def _store_names(mgr, m, ctx) -> List[str]:
     """The stores this channel's view may name (#436)."""
     if m is None:
         return []
     return ([f"team:{t}" for t in _teams(mgr, ctx)]
+            + [f"group:{g}" for g in _group_names(m, ctx)]
             + [f"zone:{z}" for z in _zones(m, ctx)]
-            + [f"map:{n}" for n in _map_names(m, ctx)] + ["match"])
+            + [f"map:{n}" for n in _map_names(m, ctx)]
+            + [f"player:{p}" for p in _players(mgr, m, ctx)] + ["match"])
+
+
+def _players(mgr, m, ctx) -> List[str]:
+    """The names of the players whose data the caller may read (#710), and
+    for a host everyone who typed a command since the start; `me` first."""
+    import player_data
+    from vtt_commands import _player_host, ctx_user
+    host, user = _player_host(ctx, m), ctx_user(ctx)
+    pool = player_data.known(mgr, m) if host else player_data.records(mgr, m)
+    return ["me"] + by_name(n for u, n in pool.items() if u != user
+                            and player_data.readable(m, u, user, host))
+
+
+def _player_rows(mgr, m, ctx, word: str) -> List[str]:
+    """The paths any of the readable players' data holds (`!player list
+    <path>`)."""
+    out: Dict[str, None] = {}
+    for name in _players(mgr, m, ctx):
+        out.update(dict.fromkeys(_player_paths(mgr, m, ctx, name, word)))
+    return list(out)
+
+
+def _player_paths(mgr, m, ctx, token: str, word: str) -> List[str]:
+    """The paths of a player's data the caller may read."""
+    import player_data
+    from vtt_commands import _player_host, ctx_user
+    user = ctx_user(ctx)
+    uid = user if token.lower() == "me" else player_data.find(
+        mgr, m, token)[0]
+    if uid is None or not player_data.readable(m, uid, user,
+                                               _player_host(ctx, m)):
+        return []
+    rec = mgr.player_data.get(uid)
+    return _var_paths(rec["data"] if rec is not None else None, word)
 
 
 def _store_paths(m, ctx, ref: Tuple[str, str], reader: Any,
                  word: str) -> List[str]:
     """The data paths of a store this caller may read."""
     kind, name = ref
+    if kind == "player":
+        return _player_paths(logic.CURRENT_WORKSPACE.get(), m, ctx, name,
+                             word)
     if kind == "team":
         pov = _view(m, ctx)
         vis = str(m.rules.get("team_data_visibility", "own"))
@@ -418,6 +473,9 @@ def _store_paths(m, ctx, ref: Tuple[str, str], reader: Any,
                 vis == "own" and name != str(pov))):
             return []
         return _var_paths(m.team_data.get(name), word)
+    if kind == "group":
+        return _var_paths(m.group_data.get(name), word) \
+            if name in _group_names(m, ctx) else []
     if kind == "zone":
         if name not in _zones(m, ctx):
             return []
@@ -497,6 +555,13 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
     if (root, sub, slot) in _NEW_NAME or not re.fullmatch(
             r"[A-Za-z_][\w.,: -]*", slot):
         return []                      # a new name, or `=n` / `+n`
+    if slot == "place":
+        # `func:dmg`: the kind stays, the name after it completes.
+        kind, colon, _rest = word.rpartition(":")
+        return [kind + colon + w for w in _edit_words(ctx, m)]
+    if slot == "picture" or (root == "sprite" and slot == "prefix"):
+        return by_name(sprite_files.files(sprite_files.loader_of(mgr))) \
+            if m is None or _acts_host(ctx, m) else []
     if root == "remind" and slot == "id":
         # The secret ones are listed to a host in a channel without a view.
         host = m is not None and _view(m, ctx) is None and _acts_host(ctx, m)
@@ -557,8 +622,15 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         # team's data (team_data_visibility), no match vars (a host's
         # read), the data of zones it can see.
         pov = _view(m, ctx)
+        if root == "player":
+            own = _player_paths(mgr, m, ctx, binds.get("player", ""), word)
+            return own or (_player_rows(mgr, m, ctx, word)
+                           if sub == "list" else [])
         if root == "team" and m is not None:
             return _store_paths(m, ctx, ("team", binds.get("team", "")),
+                                None, word)
+        if root == "ent" and sub == "group" and m is not None:
+            return _store_paths(m, ctx, ("group", binds.get("group", "")),
                                 None, word)
         from vtt_commands import _var_reader
         reader = (_var_reader(ctx, mgr, mgr.active_by_channel.get(
@@ -584,8 +656,12 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
             data = m.reader_data("zone", data, reader,
                                  m.zone_data_team(zname))
             return _var_paths(data, word)
+        if root == "system" and sub == "data":
+            return _rulebook_paths(mgr, ctx, binds.get("system", ""), word,
+                                   binds.get(_LAST_LIT) == "private")
         if root == "system" and slot == "key":
-            return by_name(logic.RULES_REGISTRY)
+            return _rule_names(mgr, mgr.systems.get(
+                binds.get("system", binds.get("name", ""))))
         if slot == "dest_path":
             ent = binds.get("dest_id")
         if m is not None and (root, sub) in _STORE_SLOTS:
@@ -663,7 +739,8 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
     if slot in ("system", "dest_match") or (root == "match" and slot == "id"):
         return by_name(mgr.systems if slot == "system" else mgr.matches)
     if slot == "rule":
-        return by_name(logic.RULES_REGISTRY)
+        from vtt_commands import _channel_system
+        return _rule_names(mgr, _channel_system(ctx, mgr))
     if slot == "var_path" and root == "system" and sub == "schema":
         if binds.get(_LAST_LIT) == "set":
             return []
@@ -691,6 +768,10 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         return by_name(set(function_reference()) | own)
     if slot == "team":
         return _teams(mgr, ctx)
+    if slot == "player":
+        return _players(mgr, m, ctx)
+    if slot == "group":
+        return _group_names(m, ctx)
     if slot in ("when", "hook_name"):
         of = root if root != "system" else sub
         if of == "tile":
@@ -753,6 +834,8 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
             # A library entry: the system's (inherited ones too), plus the
             # channel's match's for `promote`.
             kind = _SYSTEM_LIBS[sub]
+            if sub == "rule" and binds.get(_LAST_LIT) == "new":
+                return []
             if binds.get(_LAST_LIT) == "promote":
                 return by_name(getattr(m, kind)) if m is not None else []
             s = mgr.systems.get(binds.get("system", ""))
@@ -796,9 +879,10 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
             "func": m.formula_functions, "status": m.status_definitions,
             "zone": _zones(m, ctx), "watch": m.watchers, "tile": m.tile_templates,
             "history": m.history.manual_saves,
+            "at": m.history.manual_saves,
         }
         if root == "ent" and sub == "group":
-            return by_name(m.groups) if _view(m, ctx) is None else []
+            return []                       # a new group's
         if root == "zone" and sub == "def":
             return (by_name(m.zone_definitions) if _view(m, ctx) is None
                     else [])
@@ -815,10 +899,44 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
     return _general_pool(mgr, ctx)
 
 
+def _edit_words(ctx, m) -> List[str]:
+    """The words `!edit` names places with (#735): those of the places'
+    labels. None in a team's view, where it is refused."""
+    if m is None or _view(m, ctx) is not None:
+        return []
+    import editor
+    import formula_index
+    out: Set[str] = set()
+    for sl in formula_index.match_slots(m):
+        if sl.mode in editor.MODES:
+            for w in editor.words_of(sl.where):
+                out |= {w, w.rsplit(".", 1)[-1]}
+    return by_name(out)
+
+
+def _history_names(root: str, sub: Optional[str], binds: Dict[str, str],
+                   mgr, m) -> Optional[List[str]]:
+    """`!func history <name>` and its twins (#734): the definitions with
+    earlier versions, removed ones too. None for another command."""
+    word = sub if root == "system" else root
+    lib = _SYSTEM_LIBS.get("zone" if word == "zone" else word) \
+        or ("watchers" if word == "watch" else None)
+    if lib not in DEFINITION_KINDS:
+        return None
+    if root == "system":
+        return mgr.definition_log.names(binds.get("system", ""), lib)
+    return m.history.definitions.names("", lib) if m is not None else []
+
+
 def _named_slot(slot: str, root: str, sub: Optional[str],
                 binds: Dict[str, str], mgr, ctx, m) -> Optional[List[str]]:
     """Placeholders that name one kind of thing (L151: they completed
     from the general name pool): their names, else None."""
+    if slot == "name" and (sub in ("history", "revert") if root != "system"
+                           else binds.get(_LAST_LIT) in ("history", "revert")) \
+            or slot == "name" and root in ("zone", "tile") and sub == "def" \
+            and binds.get(_LAST_LIT) in ("history", "revert"):
+        return _history_names(root, sub, binds, mgr, m)
     if slot == "status":
         if root == "system":
             s = mgr.systems.get(binds.get("system", ""))
@@ -829,7 +947,8 @@ def _named_slot(slot: str, root: str, sub: Optional[str],
         return by_name(m.zone_definitions) if m is not None else []
     if slot == "shape":
         # #594: the shape words; a shape's own numbers are free
-        return ["burst", "cells:", "cone", "line", "rect"]
+        return ["burst", "cells:", "cone", "connected", "line", "rect",
+                "spread"]
     if slot in ("holder", "dest_eid"):
         return _entity_ids(mgr, ctx)
     if slot == "action" and root == "status" and m is not None:
@@ -856,6 +975,7 @@ def _named_slot(slot: str, root: str, sub: Optional[str],
         pools = [m.global_passives.values()]
         pools += [e.passives.values() for e in m.entities.values()]
         pools += [d.values() for d in m.team_passives.values()]
+        pools += [d.values() for d in m.group_passives.values()]
         for pool in pools:
             for p in pool:
                 for h in getattr(p, "hooks", None) or [p.when]:
@@ -867,12 +987,33 @@ def _named_slot(slot: str, root: str, sub: Optional[str],
     return None
 
 
+def _rule_names(mgr, s) -> List[str]:
+    """Every rule of system `s`: the engine's and its custom ones (#715)."""
+    own = mgr.system_library(s, "custom_rules") if s is not None else {}
+    return by_name(set(logic.RULES_REGISTRY) | set(own))
+
+
+def _rulebook_paths(mgr, ctx, name: str, word: str,
+                    marks_too: bool = False) -> List[str]:
+    """The paths of system `name`'s rulebook data (#716), one segment at a
+    time; without the private ones for a reader they are hidden from."""
+    from vtt_commands import _data_reads_private
+    s = mgr.systems.get(name)
+    if s is None:
+        return []
+    tree, marks = mgr.system_data_tree(s)
+    full = _data_reads_private(ctx, mgr)
+    got = _var_paths(logic.read_system_data(tree, marks, "", {}, full), word)
+    return by_name(set(got) | (set(marks) if marks_too and full else set()))
+
+
 # `!system <sub>` library editors -> the library their `<name>` names.
 _SYSTEM_LIBS = {"alias": "aliases", "tile": "tile_templates",
                 "func": "formula_functions", "status": "status_definitions",
                 "table": "tables", "macro": "macros",
                 "zone": "zone_definitions", "damage": "damage_steps",
-                "healing": "healing_steps", "selector": "selectors"}
+                "healing": "healing_steps", "selector": "selectors",
+                "rule": "custom_rules"}
 # `!match sync <kind>` -> the library named.
 _SYNC_LIBS = {"aliases": "aliases", "tiles": "tile_templates",
               "funcs": "formula_functions", "statuses": "status_definitions",
@@ -888,7 +1029,7 @@ _KIND_SLOTS = {"name", "template", "template_ref", "partial", "system", "map",
                "region", "layers", "cmd", "command", "subcommand", "token",
                "slot", "corpse_id", "key", "path", "sub", "definition",
                "prefab", "tag", "filter", "facing", "step", "folder",
-               "prefix"}
+               "prefix", "group"}
 
 
 # Placeholders _slot_names answers by an explicit case (beside the three
@@ -896,7 +1037,7 @@ _KIND_SLOTS = {"name", "template", "template_ref", "partial", "system", "map",
 # four (L151): a new one completed from the general name pool (unit and
 # system names where a number or a status goes) until someone noticed.
 _CASE_SLOTS = {"action", "capability", "dest_eid", "holder", "other",
-               "reaction", "request id", "shape", "status", "var_path",
+               "picture", "place", "player", "reaction", "request id", "shape", "status", "var_path",
                "zone_def"}
 
 
@@ -959,6 +1100,62 @@ def _split_words(text: str) -> Optional[List[str]]:
         return None
 
 
+# The options each shape takes (#594), and the words between two (#720).
+_SHAPE_OPTIONS_OF = {
+    "burst": ("from=", "metric=", "los", "los=", "min_cover="),
+    "cone": ("from=", "end=", "origin=", "metric=", "los", "los=",
+             "min_cover="),
+    "line": ("width=", "los", "los=", "min_cover="),
+    "rect": ("min_cover=",),
+    "connected": ("same=", "edge=", "los", "los="),
+    "spread": ("same=", "steps=", "los", "los="),
+}
+
+
+def _shape_words(args: List[str], word: str) -> Optional[List[str]]:
+    """What goes on a shape typed so far in `args`: its own options and the
+    words that put another one to it; None where a shape is to start."""
+    at = next((i for i in range(len(args) - 1, 0, -1)
+               if args[i].lower() in _SHAPE_OPTIONS_OF
+               or args[i].lower().startswith("cells:")
+               or args[i].lower() in SHAPE_JOINS), None)
+    if at is None or args[at].lower() in SHAPE_JOINS:
+        return None
+    if at == len(args) - 1 and args[at].lower() in _SHAPE_OPTIONS_OF:
+        return []                      # its numbers come first
+    out = list(SHAPE_JOINS) + list(
+        _SHAPE_OPTIONS_OF.get(args[at].lower(), ("cells:",)))
+    if word.lower().startswith("same="):
+        out += ["same=template", "same=tag:", "same=data:"]
+    elif word.lower().startswith("edge="):
+        out += ["edge=yes"]
+    return out
+
+
+def slots_after(root: str, words: List[str]) -> Set[str]:
+    """The placeholders of `root`'s usage forms that the next word after
+    `words` may fill."""
+    gram = _grammar(root)
+    if gram is None:
+        return set()
+    walk = _Walk(_alias_words(root, [w for w in words
+                                     if not _OPTION_WORD.match(w)]))
+    walk.visit(gram, 0, {}, lambda i, b: None)
+    return {node[1] for node, _binds in walk.expect if node[0] == "slot"}
+
+
+def _inner_words(root: str, words: List[str]) -> Optional[List[str]]:
+    """The words of the command a `!dry` or an `!at` runs, once its own
+    words stand; None for another command."""
+    own = {"dry": 1, "at": 3}.get(root)
+    if own is None or len(words) < own:
+        return None
+    rest = list(words[own:])
+    if rest:
+        rest[0] = rest[0].lstrip("!")
+    return rest
+
+
 def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
     """Candidates for `word` after the command words `words` (root first,
     no `!`)."""
@@ -972,6 +1169,10 @@ def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
         exp = _split_words(logic.entry_body(m.aliases[root])) or []
         if exp:
             return _command_candidates(exp + words[1:], word, mgr, ctx)
+    # The command a `!dry` or an `!at` runs completes as its own line.
+    inner = _inner_words(root, words)
+    if inner is not None:
+        return _command_candidates(inner, word, mgr, ctx)
     if root in ("batch", "foreach"):
         # `ent hp a 5; ent ...`: a `;` ending a word separates too.
         words = [w for t in words for w in (
@@ -995,6 +1196,8 @@ def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
             if node[1] == "group:" and word.lower().startswith("group:") \
                     and m is not None and _view(m, ctx) is None:
                 out |= {f"group:{g}" for g in m.groups}
+        elif node[1] == "shape" and _shape_words(args, word) is not None:
+            out.update(_shape_words(args, word))
         else:
             try:
                 out.update(_slot_names(node[1], root, sub, binds, word,
@@ -1026,6 +1229,12 @@ def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
                 tpl = (getattr(mgr, "templates", {}) or {}).get(name)
                 decl = tpl.get("args") if isinstance(tpl, dict) else None
                 out |= {f"{k}=" for k in (decl or {})}
+    elif root == "edit" and word.lower().startswith(("system=",
+                                                     "template=")):
+        key = word.partition("=")[0].lower()
+        out |= {f"{key}={n}" for n in (
+            mgr.systems if key == "system" else
+            _readable_template_names(mgr, ctx))}
     elif (word.lower().startswith("map=") and "map" in walk.keys
           and m is not None):
         out |= {f"map={n}" for n in _map_names(m, ctx)}
@@ -1115,6 +1324,10 @@ def _complete(text: str, mgr, ctx) -> Tuple[int, List[str]]:
         logic.VAR_READER.reset(t1)
     if got is not None:
         return got
+    root, _sp, tail = body.partition(" ")
+    if "#" in tail and _reason_cut(root.lower(), tail) \
+            is not None:
+        return len(text), []            # typing the reason (#722)
     words = _split_words(body)
     if words is None:
         return len(text), []
@@ -1210,6 +1423,8 @@ def _formula_slot(before: str, mgr, ctx) -> Optional[Tuple[str, Set[str],
         if exp:
             words = exp + words[1:]
             root = words[0].lower()
+    while (inner := _inner_words(root, words)):
+        words, root = inner, inner[0].lower()
     gram = _grammar(root)
     if gram is None:
         return None
@@ -1224,8 +1439,11 @@ def _formula_slot(before: str, mgr, ctx) -> Optional[Tuple[str, Set[str],
         slot = node[1]
         if root == "system" and sub == "set" and slot == "value":
             rule = binds.get("key", binds.get("rule", ""))
-            mode = ((logic.RULES_REGISTRY.get(rule) or {}).get("schema")
-                    or {}).get("formula")
+            home = mgr.systems.get(binds.get("system", binds.get("name",
+                                                                 "")))
+            key = mgr.rule_key(home, rule) if home is not None else rule
+            mode = (mgr.rule_info(home, key)[0].get("formula")
+                    if home is not None and key else None)
             if mode:
                 return ("eval" if mode == "expression" else "exec",
                         set(), [])
@@ -1470,6 +1688,41 @@ def picked_option(answer: str, options: List) -> object:
         return answer
     i = int(answer) - 1
     return options[i] if 0 <= i < len(options) else answer
+
+
+def answer_hint(need) -> str:
+    """What to type at a prompt for a choice (a ChoiceNeeded, or None for a
+    plain list)."""
+    kind = getattr(need, "kind", "one")
+    if kind == "many":
+        return (f"{need.how_many()}: values or numbers with commas "
+                f"between, `1,3`"
+                + (", or 'none'" if need.up_to else ""))
+    if kind == "split":
+        return (f"{need.how_many()}: `<value or number>:<amount>` with "
+                f"commas between, `1:3,2:2`"
+                + (", or 'none'" if need.up_to else ""))
+    return "type a value"
+
+
+def picked_answer(answer: str, options: List, need=None) -> object:
+    """A typed answer to choice `need` with the options it numbers spelled
+    out (`1,3`, `1:3,2:2`); picked_option for a choice of one."""
+    kind = getattr(need, "kind", "one")
+    if kind not in ("many", "split"):
+        return picked_option(answer, options)
+    try:
+        need.read(answer)
+        return answer
+    except ValueError:
+        pass
+    out = []
+    for piece in answer.split(","):
+        name, colon, n = (piece.rpartition(":") if kind == "split"
+                          else (piece, "", ""))
+        got = picked_option(name.strip(), options)
+        out.append(f"{got}{colon}{n.strip()}")
+    return ",".join(out)
 
 
 def apply_completion(text: str, mgr, ctx) -> Tuple[str, List[str]]:

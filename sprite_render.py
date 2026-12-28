@@ -372,6 +372,16 @@ class SceneRenderer:
             if in_window(f.get("x"), f.get("y")):
                 self._draw_fog(canvas, f, *px(f["x"], f["y"]))
 
+        fx = scene.get("map_effects")
+        if fx:
+            # The whole map's effects (#696): what is drawn so far, but the
+            # void cells, which aren't there.
+            plain, canvas = canvas, self._apply_effects(canvas, fx, None)
+            for gx, gy in voids if not scene.get("void_sprite") else ():
+                at = px(gx, gy)
+                canvas.paste(plain.crop((*at, at[0] + cell, at[1] + cell)),
+                             at)
+
         # Highlights (`!map preview`): translucent squares over the covered
         # cells, drawn last so they sit ABOVE units (and fog).
         for hl in scene.get("highlights") or []:
@@ -617,7 +627,7 @@ class SceneRenderer:
         team = self._rgb(p.get("tint"))
         edges = [r for r in fx if r.get("effect") in _EDGE_EFFECTS]
         body_fx = [r for r in fx if r.get("effect") not in _EDGE_EFFECTS]
-        ring_px = [self._edge_px(r) for r in edges]
+        ring_px = [self._edge_px(r, p.get("line")) for r in edges]
         margin = (sum(ring_px) + 2) if edges else 0
         # The body's pixels, and the box of them that is drawn: the window
         # plus `margin` on each side (the outline reads its neighbours).
@@ -694,7 +704,8 @@ class SceneRenderer:
                     body.alpha_composite(piece, (max(0, px), max(0, py)),
                                          (max(0, -px), max(0, -py)))
         if edges:
-            body = self._edge_rings(body, edges, ring_px, team)
+            body = self._edge_rings(body, edges, ring_px, team,
+                                    p.get("line"), (box[0], box[1], W, H))
         bx, by = x0 + box[0], y0 + box[1]
         sx, sy = max(0, -bx), max(0, -by)
         canvas.alpha_composite(body, (bx + sx, by + sy), (sx, sy))
@@ -857,13 +868,53 @@ class SceneRenderer:
             img.putalpha(alpha)
         return img
 
-    def _edge_px(self, rec: Dict[str, Any]) -> int:
+    def _edge_px(self, rec: Dict[str, Any], line: Optional[str]) -> int:
         """An outline's or glow's width at sprite_cell_size cells, scaled to
-        this cell size, in pixels."""
+        this cell size, in pixels. A double line is twice as wide: two lines
+        and the gap between them."""
         w = self._num(rec, "width", 3 if rec.get("effect") == "outline" else 8)
-        return max(1, round(w * self.cell / max(1, self._base)))
+        px = max(1, round(w * self.cell / max(1, self._base)))
+        return max(3, 2 * px) if self._line_style(rec, line) == "double" \
+            else px
 
-    def _edge_rings(self, body, edges, widths, team):
+    @staticmethod
+    def _line_style(rec: Dict[str, Any], line: Optional[str]) -> str:
+        """An outline record's style (#697): its own, else under `auto` the
+        placement's team style when it draws in a team colour word."""
+        style = rec.get("style") or "auto"
+        if rec.get("effect") != "outline":
+            return "solid"
+        if style == "auto":
+            style = line if line and rec.get("color") in (
+                "team", "team_light") else "solid"
+        return style
+
+    @staticmethod
+    def _dash_mask(size, at, on: int, off: int) -> "Image.Image":
+        """The lit parts of a dashed or dotted line around a body: `on`
+        pixels drawn, about `off` left out, along the top and bottom by
+        column and along the sides by row, a dash at every corner. `size`
+        is the piece drawn, `at` (left, top, width, height) places it in
+        the whole body."""
+        x0, y0, W, H = at
+
+        def lit(length: int, start: int, count: int) -> bytes:
+            n = max(2, round((length + off) / (on + off)))
+            step = max(1.0, (length - on) / (n - 1))
+            return bytes(255 if (i % step) < on else 0
+                         for i in range(start, start + count))
+        w, h = size
+        across = Image.frombytes("L", (w, 1), lit(W, x0, w)).resize(size)
+        down = Image.frombytes("L", (1, h), lit(H, y0, h)).resize(size)
+        # Above and below the body's diagonals the line runs across.
+        flat = Image.new("L", size, 0)
+        d = ImageDraw.Draw(flat)
+        for y in (0, H):
+            d.polygon([(-x0, y - y0), (W - x0, y - y0),
+                       (W / 2 - x0, H / 2 - y0)], fill=255)
+        return Image.composite(across, down, flat)
+
+    def _edge_rings(self, body, edges, widths, team, line=None, at=None):
         """`body` with its outline / glow rings, each outside the ones
         before it: out from the drawn shape where the body has transparent
         room, and in from the body's border where the shape reaches it (so
@@ -903,11 +954,19 @@ class SceneRenderer:
             if rgb is None:
                 before += wpx
                 continue
+            style = self._line_style(rec, line)
             outer = ImageChops.subtract(grown(before + wpx), grown(before))
+            inner = band(after, wpx)
+            if style == "double":
+                # Two thin lines, the middle left out.
+                t = max(1, wpx // 3)
+                outer = ImageChops.subtract(outer, ImageChops.subtract(
+                    grown(before + wpx - t), grown(before + t)))
+                inner = ImageChops.subtract(inner, band(after + t,
+                                                        wpx - 2 * t))
             outer = outer.crop((total, total, total + body.width,
                                 total + body.height))
             op = max(0.0, min(100.0, self._num(rec, "opacity", 100))) / 100.0
-            inner = band(after, wpx)
             if rec.get("effect") == "glow":
                 # A soft halo: the outer ring blurred and drawn under the
                 # picture, the band inside the border blurred over it.
@@ -920,6 +979,11 @@ class SceneRenderer:
                 ring = inner.filter(blur)
             else:
                 ring = ImageChops.lighter(outer, inner)
+                if style in ("dashed", "dotted"):
+                    dash = (3 * wpx, 2 * wpx) if style == "dashed" \
+                        else (wpx, wpx)
+                    ring = ImageChops.multiply(ring, self._dash_mask(
+                        body.size, at or (0, 0) + body.size, *dash))
             ring = ring.point(lambda v, k=op: int(v * k))
             layer = Image.new("RGBA", body.size, rgb + (0,))
             layer.putalpha(ring)
@@ -1237,8 +1301,8 @@ def scene_for_png(match, pov_team: Optional[str] = None,
                   highlights: Optional[list] = None,
                   hidden_layers: Optional[set] = None,
                   coords: Optional[bool] = None,
-                  legend: bool = False, mp: Any = None
-                  ) -> Tuple[Dict[str, Any], int]:
+                  legend: bool = False, mp: Any = None,
+                  describe: bool = False) -> Tuple[Dict[str, Any], int]:
     """(scene model, cell size) for a PNG render — the part that READS THE
     MATCH. render_scene switches on the match's shared vision memo while it
     runs, so running it in a worker thread while commands mutate the match
@@ -1253,6 +1317,9 @@ def scene_for_png(match, pov_team: Optional[str] = None,
             cell_size = 100
     scene = match.render_scene(pov_team=pov_team, hidden_layers=hidden_layers,
                                viewport=viewport, legend=legend, mp=mp)
+    if describe and match.rules.get("map_image_descriptions", True):
+        # For screen readers (#697).
+        scene["description"] = match.describe_scene(scene, pov_team, mp)
     if coords is not None:
         scene["coords"] = bool(coords)
     if highlights:

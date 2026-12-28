@@ -78,8 +78,10 @@ REFUSED_POSTS = 0.15          # of the commands in a refusing scenario
 OVERLAPS = 0.3                # of the commands in an overlapping scenario
 CLICKS = 0.95                 # of the commands with something to click
 LATE_CLICKS = 0.05            # of the clicks
+SLASHED = 0.15                # of the commands: typed into /vtt
 DOUBLE_CLICKS = 0.1           # of the clicks
 MORE_BOARDS = 0.05            # of the commands: a board where they are typed
+ALERTS_CHANNEL = 900
 TIMEOUTS = 0.02               # of the commands: some buttons run out
 CHUNK = 12                    # scenarios handed to a worker at a time
 
@@ -141,6 +143,10 @@ def _view_problem(view) -> Optional[str]:
             values = [o.value for o in item.options]
             if len(set(values)) != len(values):
                 return "a menu with two options of one value"
+            if not 0 <= item.min_values <= item.max_values \
+                    <= len(values) or item.max_values < 1:
+                return (f"a menu of {len(values)} options taking "
+                        f"{item.min_values} to {item.max_values} picks")
             for o in item.options:
                 if not o.label.strip() or len(o.label) > 100:
                     return f"a menu option labelled {o.label[:40]!r}"
@@ -150,6 +156,8 @@ def _view_problem(view) -> Optional[str]:
 def _form_problem(form) -> Optional[str]:
     if not 1 <= len(form.title) <= 45:
         return f"a form title of {len(form.title)} characters"
+    if not 1 <= len(form.children) <= 5:
+        return f"a form of {len(form.children)} fields"
     for item in form.children:
         label = item.to_component_dict().get("label") or ""
         if not 1 <= len(label) <= 45:
@@ -244,6 +252,7 @@ class FakeChannel:
         self.messages.append(msg)
         if "💥 Unexpected" in (content or ""):
             self.guild.report(f"crash: {content[:200]}")
+        await self.guild.heard(msg)
         return msg
 
 
@@ -258,6 +267,14 @@ class FakeGuild:
                        for i, r in enumerate(roles)]
         self.channels: Dict[int, FakeChannel] = {}
         self.members: Dict[int, Any] = {}
+        self.listeners: List[Any] = []      # on_message
+
+    async def heard(self, msg: FakeMessage) -> None:
+        """Discord tells the bot of every message, its own ones too."""
+        event = types.SimpleNamespace(id=msg.id, guild=self,
+                                      channel=msg.channel)
+        for func in self.listeners:
+            await func(event)
 
     def channel(self, cid: int) -> FakeChannel:
         if cid not in self.channels:
@@ -282,6 +299,22 @@ class FakeGuild:
         raise _too_late()
 
 
+class FakeTree:
+    """The bot's slash commands."""
+
+    def __init__(self) -> None:
+        self.commands: Dict[str, Any] = {}
+        self.allowed_contexts = discord.app_commands.AppCommandContext()
+        self.allowed_installs = discord.app_commands.AppInstallationType()
+
+    def add_command(self, command, *, override: bool = False) -> None:
+        self.commands[command.name] = command
+
+    async def sync(self) -> None:
+        for command in self.commands.values():
+            command.to_dict(self)
+
+
 class FakeBot:
     """What wire_commands asks of a discord.py Bot."""
 
@@ -289,11 +322,17 @@ class FakeBot:
         self.guilds = guilds
         self.typed: Dict[str, Any] = {}
         self.ready: List[Any] = []
+        self.heard: List[Any] = []
+        self.tree = FakeTree()
         self.on_error = None
 
     async def application_info(self):
         return types.SimpleNamespace(
             team=None, owner=types.SimpleNamespace(id=HOST_ID))
+
+    def get_channel(self, cid: int):
+        return next((c for g in self.guilds
+                     for c in [g.channels.get(cid)] if c), None)
 
     def get_command(self, name: str):
         return self.typed.get(name)
@@ -304,6 +343,8 @@ class FakeBot:
     def add_listener(self, func, name: str) -> None:
         if name == "on_ready":
             self.ready.append(func)
+        elif name == "on_message":
+            self.heard.append(func)
 
     def command(self, name: str, **_kw):
         def register(func):
@@ -385,6 +426,28 @@ class FakeClick:
         return msg
 
 
+class FakeSlash(FakeClick):
+    """One use of a slash command, or one request for its offers."""
+
+    def __init__(self, user, channel: FakeChannel, late: bool = False) -> None:
+        super().__init__(user, types.SimpleNamespace(channel=channel),
+                         late=late)
+        self.offers: Optional[List[Any]] = None
+        self.response.send_message = self._reply
+        self.response.autocomplete = self._offer
+
+    async def _reply(self, content=None, *, view=None, **_kw) -> None:
+        await self.response._answer()
+        # The answer stands in the channel for everyone.
+        said = FakeMessage(self.channel, content, view)
+        self.channel.messages.append(said)
+        await self.channel.guild.heard(said)
+
+    async def _offer(self, choices) -> None:
+        await self.response._answer()
+        self.offers = [c.to_dict() for c in choices]
+
+
 # --- A scenario played on it -----------------------------------------------
 
 def _short(line: str) -> str:
@@ -403,13 +466,17 @@ class Table:
         self.overlapping = self.rnd.random() < 0.5
         self.at = ""                      # what is being played, for reports
         self.found: List[Finding] = []
-        self.stats = {"commands": 0, "clicks": 0, "boards": 0}
+        self.stats = {"commands": 0, "clicks": 0, "boards": 0, "offers": 0}
         self.root = tempfile.mkdtemp(prefix="fcs_discord_")
         # The roles the scenario's players hold, on every server.
         self.roles = sorted({r for ln in cmds
                              for m in re.findall(r"\broles=(\S+)", ln)
                              for r in m.split(",") if r})
         self.guilds: Dict[str, FakeGuild] = {}
+        self.heard: List[Any] = []          # the adapter's on_message
+        # board_repost_after on the default system (#688), 0 = off.
+        self.repost = self.rnd.choice([0, 0, 1, 4])
+        self.alerts = self.rnd.random() < 0.3       # !owner alerts (#699)
         self.guild = self._guild(LOCAL_WORKSPACE)
         self.channel_name = "CLI"
         # A name `!as player` uses reads as a mention of that member in the
@@ -428,6 +495,7 @@ class Table:
         self.workspaces = open_workspaces(self.root)
         self.bot = FakeBot(list(self.guilds.values()))
         adapter.wire_commands(self.bot, self.workspaces)
+        self.heard += self.bot.heard
 
     def report(self, what: str) -> None:
         self.found.append((self.num, _short(self.at), what))
@@ -437,6 +505,7 @@ class Table:
         if key not in self.guilds:
             self.guilds[key] = FakeGuild(
                 len(self.guilds) + 1, f"Server {key}", self.report, self.roles)
+            self.guilds[key].listeners = self.heard
         return self.guilds[key]
 
     @property
@@ -464,12 +533,46 @@ class Table:
 
     async def say(self, channel: FakeChannel, user, text: str) -> None:
         """A message typed in a channel, routed as discord.py routes it."""
+        FakeMessage.count += 1
+        await channel.guild.heard(types.SimpleNamespace(
+            id=FakeMessage.count, channel=channel))
         ctx = FakeContext(channel, user, text)
         func = self.bot.typed.get(ctx.invoked_with.lower())
         if func is not None:
             await func(ctx)
         else:
             await self.bot.on_error(ctx, commands.CommandNotFound())
+
+    async def slash(self, channel: FakeChannel, user, text: str) -> None:
+        """The same line sent through `/vtt` (with or without its `!`)."""
+        late = self.rnd.random() < LATE_CLICKS
+        before = self._matches_now() if late else None
+        slash = self.bot.tree.commands[adapter.SLASH_NAME]
+        use = FakeSlash(user, channel, late)
+        await slash.callback(use, self.rnd.choice([text, text[1:]]))
+        if late and self._matches_now() != before:
+            self.report("a /vtt Discord no longer took an answer for "
+                        "changed a match")
+        if late:        # typed again, as its user would
+            await self.say(channel, user, text)
+
+    async def _ask_offers(self, text: str) -> List[str]:
+        """What `/vtt` offers while its box holds the text."""
+        slash = self.bot.tree.commands[adapter.SLASH_NAME]
+        asked = FakeSlash(self.user, self.channel)
+        with self.reported("the offers of /vtt"):
+            await slash._invoke_autocomplete(
+                asked, "command", types.SimpleNamespace(
+                    command=self.rnd.choice([text, text[1:]])))
+        offers = asked.offers or []
+        self.stats["offers"] += len(offers)
+        if len(offers) > 25:
+            self.report(f"{len(offers)} offers of /vtt")
+        for offer in offers:
+            if not 1 <= len(offer["name"]) <= 100 \
+                    or not 1 <= len(offer["value"]) <= 100:
+                self.report(f"an offer Discord refuses: {offer['name']!r}")
+        return [offer["value"] for offer in offers]
 
     @contextlib.contextmanager
     def reported(self, what: str):
@@ -496,6 +599,11 @@ class Table:
                             guild_key=str(self.guild.id)))
                 elif line.startswith(("?pick ", "?choose ")):
                     await self._answer(line.split(" ", 1)[1].strip())
+                elif line.startswith("?save "):
+                    await self._save(line[len("?save "):].replace("\\n",
+                                                                  "\n"))
+                elif line.startswith("?tab "):
+                    await self._ask_offers(line[len("?tab "):].strip('"'))
                 elif re.match(r"!as\b", line):
                     await self._play_as(line.split()[1:])
                 elif line.startswith(("!", "?message ")):
@@ -512,9 +620,21 @@ class Table:
                 else self.workspaces.crashes.entries
             for entry in log:
                 self.at = str(entry.get("command") or "")
-                self.report(f"error log: {str(entry.get('error'))[:200]}")
+                if not self.at.startswith("!as crash"):
+                    self.report(f"error log: {str(entry.get('error'))[:200]}")
+            self._check_alerts()
         finally:
             shutil.rmtree(self.root, ignore_errors=True)
+
+    def _check_alerts(self) -> None:
+        """The newest crash stands in the channel `!owner alerts` named."""
+        crashes = self.workspaces.crashes
+        if not (self.alerts and crashes.entries and crashes.alert_channel):
+            return
+        ref, cid = crashes.entries[-1]["ref"], ALERTS_CHANNEL
+        shown = [m.content for m in self.bot.get_channel(cid).messages]
+        if not any(f"**ref {ref}**" in text for text in shown):
+            self.report(f"crash {ref} isn't in the alerts channel")
 
     async def _ready(self) -> None:
         self.at = "(startup)"
@@ -524,6 +644,12 @@ class Table:
         if self.images:
             await self.say(self.channel, self.host,
                            "!system set default map_render_mode image")
+        if self.alerts and not self.workspaces.crashes.alert_channel:
+            await self.say(self.guild.channel(ALERTS_CHANNEL), self.host,
+                           "!owner alerts here")
+        if self.repost:
+            await self.say(self.channel, self.host, "!system set default "
+                           f"board_repost_after {self.repost}")
 
     async def _type(self, line: str) -> None:
         text = (run_scenarios.message_text(line)
@@ -535,8 +661,13 @@ class Table:
                       text)
         self.stats["commands"] += 1
         channel = self.channel
+        one_line = text.startswith("!") and "\n" not in text
+        if one_line and self.rnd.random() < SLASHED:
+            await self._ask_offers(text[:self.rnd.randint(1, len(text))])
         channel.refuses = self.refusing and self.rnd.random() < REFUSED_POSTS
-        typed = [self.say(channel, self.user, text)]
+        typed = [self.slash(channel, self.user, text)
+                 if one_line and self.rnd.random() < SLASHED
+                 else self.say(channel, self.user, text)]
         if self.overlapping and self.rnd.random() < OVERLAPS:
             typed.append(self.say(
                 self.guild.channel(11), self.host, self.rnd.choice(
@@ -549,9 +680,29 @@ class Table:
                     with self.reported("the command"):
                         raise result
         finally:
-            channel.refuses = False
+            refused, channel.refuses = channel.refuses, False
         await self._check_boards()
+        if len(typed) == 1 and not refused:
+            self._check_moved(channel)
         await self._post_boards()
+
+    def _check_moved(self, channel: FakeChannel) -> None:
+        """After a command, no board of its match in the channel has
+        board_repost_after messages under it (#688)."""
+        m = self.mgr.matches.get(self.mgr.active_by_channel.get(channel.key))
+        limit = int(m.rules.get("board_repost_after", 0)) if m else 0
+        entries = [e for e in [adapter._boards.get(channel.key)] + [
+            adapter._roster_boards.get((channel.key, k))
+            for k in ("list", "state")] if e and e["match_id"] == m.id] \
+            if limit else []
+        ids = {x.id for e in entries for x in adapter._entry_messages(e)}
+        for entry in entries:
+            last = max(x.id for x in adapter._entry_messages(entry))
+            under = [x for x in channel.messages
+                     if x.id > last and x.id not in ids]
+            if len(under) >= limit:
+                self.report(f"{len(under)} messages under a board "
+                            f"(board_repost_after {limit})")
 
     async def _post_boards(self) -> None:
         """A channel with boards for each match that has none yet."""
@@ -608,7 +759,7 @@ class Table:
                         msg.view = None
             self.boarded.clear()
             await self._ready()
-        elif what in ("idle", "wait"):
+        elif what in ("idle", "wait", "crash"):
             ctx = run_scenarios._Ctx()
             ctx.guild_key = str(self.guild.id)
             await vtt_commands.registry.run("as", words, ctx, self.mgr)
@@ -643,6 +794,11 @@ class Table:
         wanted = {pick, "No" if pick == "no" else
                   "Cancel" if pick.lower() == "cancel" else pick}
         for message in reversed(self._clickable(self.channel)):
+            view = message.view
+            if isinstance(view, adapter._ChoiceView) \
+                    and view._need.kind in ("many", "split") \
+                    and pick.lower() != "cancel":
+                return await self._answer_several(message, view, pick)
             for item in message.view.children:
                 if isinstance(item, discord.ui.Select):
                     value = next((o.value for o in item.options
@@ -655,8 +811,50 @@ class Table:
                     return await self._click(self.user, message, item,
                                              value=pick)
 
+    async def _save(self, text: str) -> None:
+        """A `?save <text>` line: open the newest `!edit` form and submit
+        it with that text."""
+        for message in reversed(self._clickable(self.channel)):
+            if isinstance(message.view, adapter._EditView):
+                return await self._click(self.user, message,
+                                         message.view.children[0],
+                                         value=text)
+
+    async def _answer_several(self, message: FakeMessage, view,
+                              pick: str) -> None:
+        """A `?choose a,b` / `?choose a:3,b:2` line on the menu or the form
+        of a choice of several, page by page."""
+        need = view._need
+        try:
+            value = need.read(pick)
+        except ValueError:
+            return await self._click(self.user, message, view.children[0])
+        names = [str(o) for o in need.options]
+        given = ([value.get(o, 0) for o in names] if need.kind == "split"
+                 else [sum(str(v) == o for v in value) for o in names])
+        gathers, per = view._gathers(), view._per_page()
+
+        def button(label: str):
+            return next((b for b in view.children
+                         if getattr(b, "label", None) == label), None)
+        if not gathers and not any(given) and button("None"):
+            return await self._click(self.user, message, button("None"))
+        for start in range(0, len(names), per):
+            page = given[start:start + per]
+            if view._amounts:
+                await self._click(self.user, message, view.children[0],
+                                  value=[str(n) for n in page])
+            else:
+                await self._click(
+                    self.user, message, view.children[0],
+                    value=[str(start + i) for i, n in enumerate(page) if n])
+            if gathers and start + per < len(names):
+                await self._click(self.user, message, button("▶"))
+        if gathers:
+            await self._click(self.user, message, button("Confirm"))
+
     async def _click(self, user, message: FakeMessage, item,
-                     value: Optional[str] = None, late: bool = False,
+                     value: Any = None, late: bool = False,
                      twice: bool = False) -> None:
         name = getattr(item, "label", None) or "menu"
         typed, self.at = self.at, f"{_short(self.at)} > click [{name}]" \
@@ -665,7 +863,13 @@ class Table:
         values = []
         if isinstance(item, discord.ui.Select):
             known = [o.value for o in item.options]
-            values = [value if value in known else self.rnd.choice(known)]
+            if isinstance(value, list):
+                values = value
+            elif value in known:
+                values = [value]
+            else:
+                values = self.rnd.sample(known, self.rnd.randint(
+                    item.min_values, item.max_values))
             item._values = values
         click = FakeClick(user, message, values, late)
         before = self._matches_now() if late else None
@@ -703,12 +907,18 @@ class Table:
         self.at = typed
 
     async def _fill(self, user, message: FakeMessage, form,
-                    value: Optional[str]) -> None:
+                    value: Any) -> None:
         problem = _form_problem(form)
         if problem:
             self.report(f"a form Discord refuses: {problem}")
-        for field in form.children:
-            field._value = value or self.rnd.choice(["1", "x", "3", "99999"])
+        for i, field in enumerate(form.children):
+            texts = ["1", "x", "3", "99999"]
+            if field.style is discord.TextStyle.paragraph:
+                # A stored text (`!edit`): as it is, changed, broken, gone.
+                texts = [field.default or "", (field.default or "") + "\n1",
+                         "x = (", ""]
+            field._value = (value[i] if isinstance(value, list) else
+                            value or self.rnd.choice(texts))
         sent = FakeClick(user, message)
         await form.on_submit(sent)
         if not sent.response.is_done():
@@ -774,6 +984,10 @@ class Table:
             if now.shows() != message.shows():
                 self.report(f"the {kind} board of `{mid}` is out of date "
                             f"(message {i + 1})")
+        for message in messages:
+            if message not in message.channel.messages:
+                self.report(f"the {kind} board of `{mid}` names a deleted "
+                            f"message")
 
 
 # --- The run ----------------------------------------------------------------
@@ -850,7 +1064,8 @@ def main() -> int:
         print(f"[{num}] {at}\n      {what}")
     print(f"{len(scenarios)} scenario(s) on Discord, seed {args.seed}: "
           f"{stats.get('commands', 0)} commands, {stats.get('clicks', 0)} "
-          f"clicks, {stats.get('boards', 0)} boards compared, "
+          f"clicks, {stats.get('offers', 0)} offers, "
+          f"{stats.get('boards', 0)} boards compared, "
           f"{time.time() - start:.0f} s; {len(found)} finding(s).")
     return 1 if found else 0
 

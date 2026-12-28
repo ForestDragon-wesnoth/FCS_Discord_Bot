@@ -39,7 +39,10 @@ the core forms; the engine's helper names are `_ENGINE_HELPER_NAMES`):
   (`this_action['charges'] -= 1`, `components[0].amount = 5`),
   `__bind_put`: the write by attribute. An index past the end is refused;
   one worked out in place (`xs[roll('1d3')] += 1`) is worked out once
-  (`_AUG_TMPS`).
+  (`_AUG_TMPS`). The read half of an in-place change on `source` or
+  `this_action` reads the held value (`__stored(source)`, marked by
+  `_read_stored`), without what an effect on the action changes there
+  (#702, §7.6).
 - f"..." (#352) becomes `__fstr(...)` with `__fval(value, spec)` per
   field: the spec is fmt()'s `_FMT_SPEC` (alignment, sign, width up to 3
   digits, precision up to 2, a type; user call: number and alignment
@@ -201,6 +204,24 @@ each(...)`) and pointing at `!help functions loopable` (Y10). Iterations are bou
 (`map_with(items, f)`, `filter_with`, `sort_by(items, f, desc=False)`; `f` is
 a `!func` name or a lambda; banned in `$()`, since a `!func` may write).
 
+**attempt()** (#694, 1779-1780). `attempt('<fn>', args...)` calls a
+built-in or a `!func` and gives None when it refuses; what that call changed
+(match, other matches, lines, death holds) is taken back
+(`action.Undoable`), the program goes on, and `attempt_error()` holds the
+reason. A refusal is what a command would answer with ❌: `fail()`, a
+VTTError, a built-in's own refusal, a refused `cmd` line (its reply is taken
+out). A MISTAKE still stops the program (`formula._mistake`,
+`_is_refusal`): a misspelt var or function, wrong arguments, a limit rule
+reached. The choices inside it still ask. Counted as a mutator (banned in
+`$()`, refused in a condition when what it calls writes). The index reads
+its first argument as the function called (`called_name`), so a rename, lint
+and `!search` follow it.
+
+**columns()** (#724, 1781). `columns(rows, headers=None, align=None)` (pure)
+gives the lines of a table, numbers to the right (`align`: a letter `l` /
+`r` / `c` per column); `say()`, `!say` and `!eval` print it in a code block
+on lines of its own. Wide characters count two (`_text_width`).
+
 **Maps.** A coordinate on another map is `[x, y, map]`; unit-less spatial
 functions take `map=` (§7.8 "Maps in formulas").
 
@@ -268,6 +289,11 @@ a formula compiles, so a body stored in a unit's data without it runs too
 (all of it inside `` `...` `` or a ``` block, `formula.code_range`; `code=False`
 for a text that is no formula), which `body_text_map` maps for the formula
 index (1639).
+
+**What a system keeps:** `rule_get(name)` reads a gamerule, a custom one
+(#715) before an engine one; `rule_eval(name, **args)` runs a custom formula
+rule; `system_data(path, default=None)` reads rulebook data (#716), a copy
+(§7.16).
 
 **Formulas kept in data** (#656, user design, 1647-1651): texts under a
 container's `formulas` key (`logic.FORMULAS_KEY`), the shape `actions` and

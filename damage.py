@@ -591,6 +591,12 @@ def run_packet(m: Any, kind: str, target: str, damage: Any, *,
             and target not in m._death_check_deferred_ids)
     if held:
         m._death_check_deferred_ids.add(target)
+    # The units sharing a var with the target (#706) lose the same pool:
+    # their deaths wait for this packet too.
+    mates = [] if forecast or not m.var_shares else [
+        u for u in m.share_mates(target)
+        if u not in m._death_check_deferred_ids]
+    m._death_check_deferred_ids.update(mates)
     try:
         result = _packet(m, kind, target, damage, pool=pool, tags=tags,
                          packet_tags=packet_tags, dealer=dealer,
@@ -599,6 +605,7 @@ def run_packet(m: Any, kind: str, target: str, damage: Any, *,
     finally:
         if held:
             m._death_check_deferred_ids.discard(target)
+        m._death_check_deferred_ids.difference_update(mates)
     if held and target in m.entities:
         token = PACKET_KILLER.set((m.id, target, result["dealer"],
                                      result["source"]))
@@ -608,8 +615,32 @@ def run_packet(m: Any, kind: str, target: str, damage: Any, *,
             PACKET_KILLER.reset(token)
     if result.get("wrote") and target in m.entities \
             and m.entities[target].is_part:
-        _part_destroyed(m, kind, result)
+        _part_destroyed(m, kind, result, target)
+    if not result.get("wrote"):
+        return result
+    for u in mates:
+        if u not in m.entities:
+            continue
+        if m.entities[u].is_part:
+            if hp_of_share(m, target, u):
+                _part_destroyed(m, kind, result, u)
+            continue
+        token = PACKET_KILLER.set((m.id, u, result["dealer"],
+                                     result["source"]))
+        try:
+            result["log"].extend(m.check_death(u))
+        finally:
+            PACKET_KILLER.reset(token)
     return result
+
+
+def hp_of_share(m: Any, target: str, part: str) -> bool:
+    """Whether body part `part` shares its hp with `target` (or did, until
+    the target died of this packet)."""
+    hp = str(m.rules.get("hp_var", "hp"))
+    return any(r["path"] == hp and part in r["units"]
+               and target in r["units"] + r.get("dead", [])
+               for r in m.var_shares)
 
 
 def _packet(m: Any, kind: str, target: str, damage: Any, *,
@@ -833,6 +864,9 @@ def _plan_share(m: Any, kind: str, result: Dict[str, Any], pre_hp: Any,
     # its writes, so it isn't part of what the part took (H3: the body got
     # its share, and it shrank a capped hp share).
     dropped = set(result.get("dropped") or [])
+    # A pool the part shares with its parent (#706) loses the hit once.
+    dropped.update(c["pool"] for c in result["components"]
+                   if part.part_of in m.share_mates(part.id, c["pool"]))
     comps = [c for c in result["components"]
              if c["amount"] > 0 and c["pool"] not in dropped]
     if not comps:
@@ -884,14 +918,15 @@ def _send_share(m: Any, kind: str, result: Dict[str, Any],
     result["log"].extend(res["notes"] + res["log"])
 
 
-def _part_destroyed(m: Any, kind: str, result: Dict[str, Any]) -> None:
+def _part_destroyed(m: Any, kind: str, result: Dict[str, Any],
+                    pid: str) -> None:
     """A body part a damage packet brought to 0 hp is destroyed (its
     on_death once, a vital part kills its body), unless indestructible:
     after its share reached the body, as damage_part did."""
     from logic import PACKET_KILLER
     if kind != "damage":
         return
-    p = m.entities.get(result["target"])
+    p = m.entities.get(pid)
     if p is None or not p.is_part or m.is_indestructible(p):
         return
     hp = unit_var(p, p._vital_var_names()[0])
@@ -903,6 +938,33 @@ def _part_destroyed(m: Any, kind: str, result: Dict[str, Any]) -> None:
         result["log"].extend(m._process_part_death(p))
     finally:
         PACKET_KILLER.reset(token)
+
+
+def _shared_hit(m: Any, kind: str, target: str, pool: str,
+                amount: Any) -> Any:
+    """What a hit of `amount` on `target` takes from a pool it shares
+    (#706): all of it, or under shared_pool_hits highest what goes past the
+    hits the same attempt already landed on the pool, so the pool loses what
+    its hardest-hit sharer took."""
+    from logic import SHARE_HITS
+    hits = SHARE_HITS.get()
+    if hits is None or not m.var_shares or not isinstance(
+            amount, (int, float)) or amount <= 0 or str(m.rules.get(
+                "shared_pool_hits", "each")) != "highest":
+        return amount
+    mates = m.share_mates(target, pool)
+    if not mates:
+        return amount
+    rec = next((h for h in hits if h["match"] == m.id and h["kind"] == kind
+                and h["pool"] == pool and target in h["units"]), None)
+    if rec is None:
+        rec = {"match": m.id, "kind": kind, "pool": pool,
+               "units": {target, *mates}, "by": {}, "applied": 0}
+        hits.append(rec)
+    rec["by"][target] = rec["by"].get(target, 0) + amount
+    take = max(0, max(rec["by"].values()) - rec["applied"])
+    rec["applied"] += take
+    return take
 
 
 def _write_pools(m: Any, kind: str, e: Any, result: Dict[str, Any],
@@ -950,9 +1012,16 @@ def _write_pools(m: Any, kind: str, e: Any, result: Dict[str, Any],
             if p == hp_var and skip_hp:
                 result["lost"][p] = 0
                 continue
-            old, new = after(p, amount)
+            take = _shared_hit(m, kind, target, p, amount)
+            old, new = after(p, take)
             if old is None:
                 continue
+            if take != amount:
+                result.setdefault("shared", {})[p] = _tidy(amount - take)
+                result["notes"].append(
+                    f"ℹ️ `{target}`'s `{p}` is shared, and this attack hit "
+                    f"it already: {_tidy(take)} of the {_tidy(amount)} "
+                    f"{kind_info(kind)['noun']} counts (shared_pool_hits highest).")
             result.setdefault("before", {})[p] = old
             log.extend(e.write_var(p, new) or [])
             now = unit_var(m.entities[target], p) \
@@ -1010,6 +1079,8 @@ def _effective(m: Any, kind: str, result: Dict[str, Any]) -> None:
         if p not in result["lost"]:
             continue
         lost = result["lost"][p]
+        amount = amount - (result.get("shared") or {}).get(p, 0) \
+            if isinstance(amount, (int, float)) else amount
         e_val = lost
         if kind == "damage" and floor is not None and p in before \
                 and isinstance(amount, (int, float)) and amount > 0 \

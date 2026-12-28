@@ -81,7 +81,8 @@ switch workspaces with `!as server <key>` (scenarios 698-700).
   (`bot.application_info()`: the application's owner, or its team's members);
   `ctx_is_bot_owner` (Discord sets `is_bot_owner`; CLI/GUI = always; default-
   deny elsewhere). Owner-only commands live under `!owner` (`!owner servers`
-  lists every workspace, `!owner errors` the crash log, §7.16); `!whoami`
+  lists every workspace, `!owner errors` the crash log and `!owner alerts`
+  where crashes are posted, §7.16); `!whoami`
   shows the badge. Owner is NOT admin of
   every server: server-wide commands still need that server's Administrator.
 - **System rules on load:** a system saved by an older build may name a
@@ -109,9 +110,12 @@ switch workspaces with `!as server <key>` (scenarios 698-700).
 Everything persists to `data/` (`storage.DATA_DIR_DEFAULT`, git-ignored),
 one folder per server (`local` for the CLI / GUI):
 `workspace.json` (channel pointers, default system, per-channel defaults),
-`systems.json`, `system_history.json` (`!system undo` steps), `audit.json`
-(`!server audit`), `matches/<id>.json`, `matches/<id>/history/`
-(`index.json` + one `<sequence>.json` per undo snapshot),
+`systems.json`, `players.json` (player data, §7.1; no file until there is
+some), `system_history.json` (`!system undo` steps), `audit.json`
+(`!server audit`), `definition_history.json` (earlier versions of the
+systems' definitions, §7.16), `matches/<id>.json`, `matches/<id>/history/`
+(`index.json` + one `<sequence>.json` per undo snapshot, and
+`definitions.json`, the match's earlier versions of definitions),
 `matches/<id>/journal/` (per segment `<n>.json` = its starting state and
 `<n>.jsonl` = its entries, appended to; `Storage.write_journals` after each
 commit, `_truncate_journal` on a rollback), `saves/`, `sprites/`, `templates/`
@@ -119,11 +123,13 @@ commit, `_truncate_journal` on a rollback), `saves/`, `sprites/`, `templates/`
 = their replaced / edited / deleted versions, 24 h, under the folder each
 was in; §7.17 "Folders"), `prefabs/` (the prefabs, the same way, with their
 own `.trash/`, §7.19), `backups/` (a dated copy of
-systems.json, workspace.json, system_history.json and audit.json, written
+systems.json, workspace.json, players.json, system_history.json and
+audit.json, written
 by each commit that changes one, `<stem>.<unix ms>.json`; kept for the
 owner limits `server_backup_days` (7) and `server_backup_count` (200 per
 file), pruned after each copy and hourly), `corrupt/`;
-plus `data/bot_settings.json` (owner limits + rule ceilings), `data/errors.json`
+plus `data/bot_settings.json` (owner limits, rule ceilings, the crash alerts'
+channel), `data/errors.json`
 (the crash log, §7.16) and
 `data/.trash/` (wiped data, 24 h). Mechanics:
 - **Commit after every top-level command** (`vtt_commands.persist_workspace`,
@@ -256,9 +262,10 @@ plus `data/bot_settings.json` (owner limits + rule ceilings), `data/errors.json`
   systems.json copy n back through `_restore_systems` (refused if a match's
   system isn't in it), an ordinary `!system undo` step (863); a copy equal
   to the systems now is refused, and the listing marks such copies (874).
-  The two logs (system_history.json, audit.json) keep only their newest
+  players.json and the two logs (system_history.json, audit.json) keep only
+  their newest
   owner limit `server_backup_log_count` (3) copies: they grow with every
-  edit and are copied whole. The other
+  change and are copied whole. The other
   files' copies are for an operator to copy back by hand. A commit over the
   limit cuts the oldest copies after old template versions, keeping each
   file's newest unless this commit writes a new one.
@@ -307,9 +314,12 @@ plus `data/bot_settings.json` (owner limits + rule ceilings), `data/errors.json`
   an undo moves systems.json back first); channels then point at no match and Discord boards
   are retired (`retire_server_boards`). `!server wipe undo` restores the
   newest trash entry within 24 h, refused while anything made since exists
-  (`_wipe_blockers` lists it, prefabs and any change of `default` included)
+  (`_wipe_blockers` lists it, prefabs, player data and any change of
+  `default` included)
   or, for a matches-only wipe, a system its matches need is gone
-  (`_wipe_lost_systems`; 1616). `!server storage` shows use vs limit.
+  (`_wipe_lost_systems`; 1616). Player data goes with `all` and stays with
+  `matches` (1841); `!store save` files don't carry it, nor the templates.
+  `!server storage` shows use vs limit.
 - **Tests:** the scenario harness gives every scenario its own temp data
   folder, so every command runs through the real commit / rollback; `!as
   restart` (CLI / harness, `storage.reload_workspaces`) reloads everything

@@ -2,9 +2,15 @@
 
 # discord_commands.py
 from typing import Any, List, Dict, Optional, Tuple
+import asyncio
+import contextlib
+import types
 import discord
+from discord import app_commands
 from discord.ext import commands
-from logic import MatchManager, Workspaces
+import completion
+from logic import CURRENT_WORKSPACE, MatchManager, Workspaces
+import sprite_files
 import vtt_commands
 from vtt_commands import registry, run_approved_request
 import json
@@ -412,30 +418,8 @@ class DiscordCtxWrapper:
         if not on:
             _boards.pop(self.channel_key, None)
             return "🗺️ Auto-update board OFF for this channel."
-        import io
-        msg = None
-        engaged = False
-        kind = "map"
-        # Image board when the match's render mode is `image` (and Pillow is
-        # available); otherwise the ASCII board. Falls back to text on failure.
-        if m.map_render_mode_now() == "image":
-            try:
-                header, data, engaged = await _board_image(m, self.channel_key, self._mgr)
-                view = _board_view(m, self.channel_key, self._mgr, engaged)
-                file = discord.File(io.BytesIO(data), filename=f"{m.id}.png")
-                msg = await self._ctx.send(header or "🗺️", file=file, view=view) \
-                    if view else await self._ctx.send(header or "🗺️", file=file)
-                kind = "image"
-            except Exception:
-                msg = None
-        if msg is None:
-            text, engaged = _board_render(m, self.channel_key)
-            view = _board_view(m, self.channel_key, self._mgr, engaged)
-            try:
-                msg = await self._ctx.send(text, view=view) if view \
-                    else await self._ctx.send(text)
-            except Exception:
-                msg = await self._post(text)
+        msg, engaged, kind = await _post_board(
+            self._ctx.send, m, self.channel_key, self._mgr)
         if msg is None:
             return "❌ The map board couldn't be posted here."
         old = _boards.get(self.channel_key)
@@ -479,18 +463,9 @@ class DiscordCtxWrapper:
                 old, f"📋 This {kind} board was replaced by the one below.")
         contents = _roster_contents(self._mgr, m, self.channel_key, kind,
                                     slots)
-        msgs = []
-        for content in contents:
-            msg = await self._post(content if content is not None else "🗺️")
-            if msg is None:
-                for posted in msgs:
-                    try:
-                        await posted.delete()
-                    except Exception:
-                        pass
-                return (f"❌ The {kind} board couldn't post its messages "
-                        f"here.")
-            msgs.append(msg)
+        msgs = await _post_roster(self._post, contents)
+        if msgs is None:
+            return f"❌ The {kind} board couldn't post its messages here."
         entry = {"messages": msgs, "kind": kind, "match_id": m.id,
                  "workspace": getattr(self._mgr, "guild_key", None),
                  "shown": [c if c is not None else _MAP_SLOT
@@ -535,9 +510,9 @@ class DiscordCtxWrapper:
         mode = str(m.rules.get("viewport_mode", "auto"))
         enabled = mode != "off"
         mp = mp or m.channel_map(self.channel_key, pov)
-        viewport = m.resolve_viewport(self.channel_key, enabled=enabled, mp=mp)
+        viewport = m.resolve_viewport(self.channel_key, enabled=enabled,
+                                      mp=mp, pov=pov)
         try:
-            import asyncio
             # Build the scene HERE (it reads the match) and only draw pixels
             # in the worker thread — see sprite_render.scene_for_png.
             scene, cell = scene_for_png(m, pov_team=pov, viewport=viewport,
@@ -545,7 +520,7 @@ class DiscordCtxWrapper:
                                         hidden_layers=hidden, coords=coords,
                                         legend=(m.map_legend_enabled
                                                 if legend is None else legend),
-                                        mp=mp)
+                                        mp=mp, describe=True)
             data = await asyncio.to_thread(
                 render_scene_png, scene, _get_sprite_loader(self._mgr), cell)
         except RuntimeError as e:
@@ -555,19 +530,48 @@ class DiscordCtxWrapper:
         import io
         try:
             await self._ctx.send(
-                file=discord.File(io.BytesIO(data), filename=f"{m.id}.png"))
+                file=discord.File(io.BytesIO(data), filename=f"{m.id}.png",
+                                  description=scene.get("description")))
         except Exception as e:
             return f"❌ Could not post the image: {e}"
         # The attachment is the reply, plus a render note (looks past
         # look_condition_reads, #264).
         return "\n".join(scene.get("notes") or [])
 
-    async def send_approval(self, req: dict):
-        """Post an approval request with clickable Approve/Deny buttons.
-        Falls back to a plain text prompt if the discord UI components
-        aren't available. Called by the dispatcher when a non-host's
-        command is queued (see CommandRegistry.run)."""
-        cmd = _shown_cmd(req["name"], req["args"])
+    async def post_picture(self, img, name: str, text: str) -> None:
+        """`!sprite show`: a picture of the server with its text."""
+        import io
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        buf.seek(0)
+        self._output.append(text)
+        await self._post(text, file=discord.File(
+            buf, filename=f"{name}.png", description=f"Picture {name}"))
+
+    def in_channel(self, channel_key: str):
+        """This caller's adapter on another channel of the server (#708: an
+        approved command's replies go where it was asked), None when the
+        bot can't find it."""
+        channel = self._channel_of(channel_key)
+        if channel is None:
+            return None
+        there = DiscordCtxWrapper.__new__(type(self))
+        there.__dict__.update(self.__dict__)
+        there._ctx, there.channel_key = channel, channel_key
+        there._sent, there._dropped, there._output = 0, 0, []
+        return there
+
+    async def send_approval(self, req: dict,
+                            channel_key: Optional[str] = None) -> bool:
+        """Post an approval request with clickable Approve/Deny buttons,
+        here or in the GM channel `channel_key` (#708); whether it was
+        posted. Falls back to a plain text prompt if the discord UI
+        components aren't available. Called by the dispatcher when a
+        non-host's command is queued (see CommandRegistry.run)."""
+        if channel_key is not None and channel_key != self.channel_key:
+            there = self.in_channel(channel_key)
+            return there is not None and await there.send_approval(req)
+        cmd = _shown_cmd(req["name"], vtt_commands.kept_words(req["args"], req))
         text = (
             f"🕓 **{req['user_name']}** requests `{cmd}`"
             f"{req.get('note') or ''} "
@@ -582,12 +586,12 @@ class DiscordCtxWrapper:
             view = _ApprovalView(req, self._mgr, self.channel_key,
                                  timeout=float(limit) if limit else 600.0)
             view.message = await self._ctx.send(text, view=view)
+            return True
         except Exception:
             # No UI support (older discord.py) — text prompt + commands.
-            await self._post(
+            return await self._post(
                 text + f"\nUse `!approve {req['id']}` or `!deny {req['id']}`."
-            )
-
+            ) is not None
 
     async def offer_confirm(self, m, question: str, name: str,
                             args: list, stamp=None) -> None:
@@ -618,20 +622,22 @@ class DiscordCtxWrapper:
         except Exception:
             await self._post(question)
 
-    async def offer_choice(self, m, prompt: str, options, lo, hi,
-                           name: str, args: list, private: bool,
+    async def offer_choice(self, m, need, name: str, args: list,
+                           private: bool,
                            approval: Optional[dict] = None) -> None:
-        """#633: a choose() / choose_number() the action asked without an
-        answer: its options as a select menu (a number range as a button
-        opening a form), with Cancel; a pick by the person who used the
-        action or a host runs the command again with the answer added, as
-        a typed command. A private_choice action posts only a button its
+        """#633: a choose() (or one of its family) the action asked without
+        an answer (`need`, the ChoiceNeeded): its options as a select menu,
+        one that takes several picks for choose_many (#692), a number range
+        or an amount to share out (#719) as a button opening a form, with
+        Cancel; a pick by the person who used the action or a host runs the
+        command again with the answer added, as a typed command. A private_choice action posts only a button its
         user opens (Discord shows the menu to them alone). The menu lives
         as long as an approval request (pending_request_expiry_seconds)."""
         limit = m.request_expiry() if hasattr(m, "request_expiry") else None
         timeout = float(limit) if limit else None
         # The post holds the prompt cut to fit one message (a prompt near
         # 2000 characters lost its menu and the fallback alike).
+        prompt = need.prompt
         if len(prompt) > 1500:
             prompt = prompt[:1499] + "…"
         # L130: an approved request's menu is the requester's, posted in
@@ -644,7 +650,7 @@ class DiscordCtxWrapper:
             if target is not None:
                 send = target.send
         try:
-            view = _ChoiceView(m.id, asker, prompt, options, lo, hi,
+            view = _ChoiceView(m.id, asker, need, prompt,
                                name, args, self._mgr, timeout=timeout,
                                approval=approval)
             if private:
@@ -653,7 +659,7 @@ class DiscordCtxWrapper:
                     f"🔒 {prompt}: the choice is for the person who used "
                     f"the action.", view=opener)
                 return
-            view.message = await send(f"🔽 {prompt}", view=view)
+            view.message = await send(view.text(), view=view)
         except Exception:
             await self._post(f"🔽 {prompt}: type the command again with "
                              f"`answer=<choice>`.")
@@ -668,11 +674,29 @@ class DiscordCtxWrapper:
         except Exception:
             pass
 
+    # What a form's text field holds (Discord's own limit).
+    editor_limit = 4000
+
+    async def offer_editor(self, form) -> None:
+        """#735: an Edit button that opens the text in a form (Discord opens
+        one only from a click); saving runs `!edit` as the person who
+        asked."""
+        said = (f"✏️ {form.title}: your text is kept." if form.problem
+                else f"✏️ {form.title}")
+        try:
+            view = _EditView(
+                self._mgr.active_by_channel.get(self.channel_key),
+                str(self.user_id), form, self._mgr)
+            view.message = await self._ctx.send(said, view=view)
+        except Exception:
+            await self._post(f"{said}\nThe command that stores it (change "
+                             f"the text):\n```\n{form.line()}\n```")
+
     async def offer_resume(self, m, entry: dict):
         """A host's command held on a paused match (pause_affects_hosts):
         ask to unpause, with Resume & run / Cancel buttons. Called by the
         dispatcher (CommandRegistry._hold_command)."""
-        cmd = _shown_cmd(entry["name"], entry["args"])
+        cmd = _shown_cmd(entry["name"], vtt_commands.kept_words(entry["args"], entry))
         n = len(m.held_commands)
         text = (f"⏸ **{m.name}** is paused — `{cmd}` is held"
                 + (f" ({n} commands waiting)" if n > 1 else "")
@@ -901,7 +925,7 @@ class _ApprovalView(discord.ui.View):
             )
             return self._finish()
         ictx = _InteractionCtx(interaction, self._mgr)
-        cmd = _shown_cmd(req["name"], req["args"])
+        cmd = _shown_cmd(req["name"], vtt_commands.kept_words(req["args"], req))
         await ictx.send(
             f"✅ {ictx.user_name} approved `{cmd}` (by {req['user_name']})."
         )
@@ -935,11 +959,17 @@ class _ApprovalView(discord.ui.View):
                 "dropped it.", ephemeral=True
             )
             return self._finish()
-        cmd = _shown_cmd(req["name"], req["args"])
+        cmd = _shown_cmd(req["name"], vtt_commands.kept_words(req["args"], req))
         await _click_reply(interaction,
             f"🚫 {interaction.user.display_name} denied `{cmd}` "
             f"(by {req['user_name']})."
         )
+        ictx = _InteractionCtx(interaction, self._mgr)
+        asked_in = req.get("channel_key")
+        if asked_in and asked_in != ictx.channel_key:
+            # Denied in the GM channel (#708): the requester's reads it.
+            await ictx.post_to_channel(asked_in, vtt_commands._deny_line(
+                req, ictx.user_name, ""))
         await self._disable(interaction)
 
     async def _disable(self, interaction):
@@ -1178,22 +1208,35 @@ class _ChoiceView(discord.ui.View):
     number form; Cancel. The person who used the action or a host of the
     match picks; anyone else gets a refusal only they see. A pick runs the
     command again with the answer added (a late pick runs against the
-    board as it is then)."""
+    board as it is then).
+
+    choose_many (#692) takes its picks in one select, which answers as it
+    closes; past one page the picks gather in the post and Confirm sends
+    them. choose_split (#719), and a choose_many whose options may be picked
+    again, take an amount per option in a form of five fields: up to five
+    options answer as the form is sent, more go form by form with
+    Confirm."""
 
     PAGE = 25
+    FIELDS = 5          # the inputs a Discord form holds
 
-    def __init__(self, mid: str, asker: str, prompt: str, options, lo, hi,
+    def __init__(self, mid: str, asker: str, need, prompt: str,
                  name: str, args: list, mgr, timeout=None,
                  approval: Optional[dict] = None):
         super().__init__(timeout=timeout)
         self._mid, self._asker, self._prompt = mid, asker, prompt
+        self._need = need
         # L130: an approved request's menu: its pick runs unasked.
         self._approval = approval
-        self._options = [str(o) for o in options] if options is not None \
-            else None
-        self._lo, self._hi = lo, hi
+        self._options = [str(o) for o in need.options] \
+            if need.options is not None else None
+        self._lo, self._hi = need.lo, need.hi
         self._name, self._args, self._mgr = name, list(args), mgr
         self._page = 0
+        self._amounts = need.kind == "split" or (need.kind == "many"
+                                                 and need.repeat)
+        # The picks (0 / 1 each) or amounts gathered so far.
+        self._given = [0] * len(self._options or [])
         # Set before the first await of a pick, a number sent or Cancel
         # (L147: two picks, or a Cancel racing a pick, each went through
         # in the two round trips before the menu was disabled).
@@ -1201,32 +1244,99 @@ class _ChoiceView(discord.ui.View):
         self.message = None
         self._build()
 
+    def _per_page(self) -> int:
+        return self.FIELDS if self._amounts else self.PAGE
+
+    def _gathers(self) -> bool:
+        """Whether the answer is put together over several pages and sent
+        by Confirm."""
+        return self._need.kind in ("many", "split") \
+            and len(self._options) > self._per_page()
+
+    def _value(self):
+        """What is gathered so far as the answer; ValueError when it
+        doesn't do yet."""
+        if self._amounts:
+            return self._need.read_amounts(self._given)
+        return self._need.read([self._need.options[i]
+                                for i, n in enumerate(self._given) if n])
+
+    def _ready(self) -> bool:
+        try:
+            self._value()
+            return True
+        except ValueError:
+            return False
+
+    def text(self) -> str:
+        """The post: the prompt, what a choice of several takes, and what
+        is picked so far."""
+        if self._need.kind not in ("many", "split"):
+            return f"🔽 {self._prompt}"
+        out = f"🔽 {self._prompt} ({self._need.how_many()})"
+        if self._gathers():
+            got = [o + (f" ×{n}" if self._amounts else "")
+                   for o, n in zip(self._options, self._given) if n]
+            line = (f"So far {sum(self._given)} of {self._need.count}: "
+                    + (", ".join(got) or "nothing") + ".")
+            out += "\n" + (line if len(line) <= 400 else line[:399] + "…")
+        return out
+
     def _build(self) -> None:
         self.clear_items()
-        if self._options is not None:
-            start = self._page * self.PAGE
+        many = self._need.kind == "many" and not self._amounts
+        start = self._page * self._per_page()
+        if self._amounts:
+            chunk = self._options[start:start + self.FIELDS]
+            form = discord.ui.Button(
+                label=(f"Enter amounts ({start + 1}-{start + len(chunk)})"
+                       if self._gathers() else "Enter amounts"),
+                style=discord.ButtonStyle.primary)
+            form.callback = self._form
+            self.add_item(form)
+        elif self._options is not None:
             chunk = self._options[start:start + self.PAGE]
+            top = min(self._need.count, len(chunk)) if many else 1
+            low = (0 if self._gathers() or self._need.up_to
+                   else self._need.count) if many else 1
             sel = discord.ui.Select(
                 placeholder=self._prompt[:150] or "Choose",
-                options=[discord.SelectOption(label=o[:100] or "-",
-                                              value=str(start + i))
-                         for i, o in enumerate(chunk)])
-            sel.callback = self._picked
+                min_values=low, max_values=top,
+                options=[discord.SelectOption(
+                    label=o[:100] or "-", value=str(start + i),
+                    default=many and self._gathers()
+                    and bool(self._given[start + i]))
+                    for i, o in enumerate(chunk)])
+            sel.callback = self._picked_many if many else self._picked
             self.add_item(sel)
-            if len(self._options) > self.PAGE:
-                prev = discord.ui.Button(label="◀", disabled=self._page == 0)
-                prev.callback = self._prev
-                nxt = discord.ui.Button(
-                    label="▶", disabled=start + self.PAGE >= len(self._options))
-                nxt.callback = self._next
-                self.add_item(prev)
-                self.add_item(nxt)
         else:
             num = discord.ui.Button(
                 label=f"Enter a number ({self._lo}-{self._hi})"[:80],
                 style=discord.ButtonStyle.primary)
             num.callback = self._number
             self.add_item(num)
+        if self._options is not None \
+                and len(self._options) > self._per_page():
+            prev = discord.ui.Button(label="◀", disabled=self._page == 0)
+            prev.callback = self._prev
+            nxt = discord.ui.Button(
+                label="▶",
+                disabled=start + self._per_page() >= len(self._options))
+            nxt.callback = self._next
+            self.add_item(prev)
+            self.add_item(nxt)
+        if self._need.kind in ("many", "split"):
+            if self._gathers():
+                ok = discord.ui.Button(label="Confirm",
+                                       disabled=not self._ready(),
+                                       style=discord.ButtonStyle.success)
+                ok.callback = self._confirm
+                self.add_item(ok)
+            elif self._need.up_to:
+                # A menu closed with nothing picked sends no click.
+                none = discord.ui.Button(label="None")
+                none.callback = self._none
+                self.add_item(none)
         cancel = discord.ui.Button(label="Cancel",
                                    style=discord.ButtonStyle.secondary)
         cancel.callback = self._cancel
@@ -1275,9 +1385,14 @@ class _ChoiceView(discord.ui.View):
         if not await self._allowed(interaction):
             return
         self._page = page
+        await self._redraw(interaction)
+
+    async def _redraw(self, interaction) -> None:
+        """Show the menu as it stands now, as the answer to a click."""
         self._build()
         try:
-            await interaction.response.edit_message(view=self)
+            await interaction.response.edit_message(content=self.text(),
+                                                    view=self)
         except Exception:
             pass
 
@@ -1297,18 +1412,122 @@ class _ChoiceView(discord.ui.View):
             return
         await self._run(interaction, answer)
 
-    async def _number(self, interaction):
-        if str(getattr(interaction.user, "id", "")) != self._asker:
-            m = self._mgr.matches.get(self._mid)
-            ictx = _InteractionCtx(interaction, self._mgr)
-            if m is None or not vtt_commands.caller_hosts(ictx, m):
-                await _click_reply(interaction, "❌ This choice is for the "
-                                   "person who used the action (or a "
-                                   "host).", ephemeral=True)
-                return
+    async def _open(self, interaction) -> bool:
+        """Whether a click that asks for more (a form, a page's picks) may
+        go on: the clicker may answer and nobody has yet."""
+        if not await self._allowed(interaction):
+            return False
         if self._answered:
             await _click_reply(interaction, "This choice was already made.",
                                ephemeral=True)
+            return False
+        return True
+
+    async def _picked_many(self, interaction):
+        vals = (interaction.data or {}).get("values") or []
+        try:
+            picks = {int(v) for v in vals}
+        except (ValueError, TypeError):
+            return
+        if self._gathers():
+            # One page of several: kept, shown, sent by Confirm.
+            if not await self._open(interaction):
+                return
+            start = self._page * self.PAGE
+            for i in range(start, min(start + self.PAGE,
+                                      len(self._options))):
+                self._given[i] = int(i in picks)
+            await self._redraw(interaction)
+            return
+        try:
+            answer = self._need.text(self._need.read(
+                [self._need.options[i] for i in sorted(picks)]))
+        except (IndexError, ValueError):
+            await _click_reply(interaction, f"❌ This choice: "
+                               f"{self._need.how_many()}.", ephemeral=True)
+            return
+        if await self._claim(interaction, "choice"):
+            await self._run(interaction, answer)
+
+    async def _none(self, interaction):
+        if await self._claim(interaction, "choice"):
+            await self._run(interaction, "none")
+
+    async def _confirm(self, interaction):
+        try:
+            answer = self._need.text(self._value())
+        except ValueError as ex:
+            await _click_reply(
+                interaction, f"❌ {str(ex)[:1].upper()}{str(ex)[1:]}.",
+                ephemeral=True)
+            return
+        if await self._claim(interaction, "choice"):
+            await self._run(interaction, answer)
+
+    async def _form(self, interaction):
+        """The amounts of this page's options, a field each."""
+        if not await self._open(interaction):
+            return
+        view = self
+        start = self._page * self.FIELDS
+        idx = list(range(start, min(start + self.FIELDS,
+                                    len(self._options))))
+
+        class _AmountForm(discord.ui.Modal):
+            def __init__(self):
+                super().__init__(title=(view._prompt[:44] or "Amounts"))
+                self.fields = []
+                for i in idx:
+                    top = view._need.each_max[i] if view._need.each_max \
+                        else None
+                    more = f" (at most {top})" if top is not None else ""
+                    # A field's label holds 45 characters (L148).
+                    name = view._options[i][:45 - len(more)] + more
+                    field = discord.ui.TextInput(
+                        label=name or "-", required=False, max_length=9,
+                        default=str(view._given[i] or ""),
+                        placeholder=f"0-{view._need.count}")
+                    self.fields.append(field)
+                    self.add_item(field)
+
+            async def on_submit(self, inter):
+                given = list(view._given)
+                for i, field in zip(idx, self.fields):
+                    text = str(field.value or "").strip() or "0"
+                    if not text.isdecimal():
+                        await _click_reply(
+                            inter, f"❌ `{view._options[i]}` needs a whole "
+                            f"number, not `{text}`.", ephemeral=True)
+                        return
+                    given[i] = int(text)
+                if view._gathers():
+                    if not await view._open(inter):
+                        return
+                    view._given = given
+                    await view._redraw(inter)
+                    return
+                try:
+                    answer = view._need.text(view._need.read_amounts(given))
+                except ValueError as ex:
+                    # Kept, so the form opens again as it was filled in.
+                    view._given = given
+                    await _click_reply(
+                        inter, f"❌ {str(ex)[:1].upper()}{str(ex)[1:]}.",
+                        ephemeral=True)
+                    return
+                # A form opened before another answer came in (L147).
+                if await view._claim(inter, "amounts"):
+                    await view._run(inter, answer)
+
+        try:
+            await interaction.response.send_modal(_AmountForm())
+        except Exception:
+            await _click_reply(
+                interaction, f"❌ The form couldn't open. Type the command "
+                f"again with `{self._need.example()}`.", ephemeral=True)
+
+    async def _number(self, interaction):
+        if not await self._open(interaction):
             return
         view = self
         # Discord's text input label holds 45 characters (L148: a long
@@ -1393,8 +1612,7 @@ class _PrivateChoiceView(discord.ui.View):
             return
         try:
             await interaction.response.send_message(
-                f"🔽 {self._inner._prompt}", view=self._inner,
-                ephemeral=True)
+                self._inner.text(), view=self._inner, ephemeral=True)
         except Exception:
             pass
 
@@ -1431,6 +1649,67 @@ class _ActionButtonsView(discord.ui.View):
                 await self.message.edit(view=self)
             except Exception:
                 pass
+
+
+class _EditView(discord.ui.View):
+    """#735: the button that opens a stored text in a form, for the person
+    who asked. The form's Submit runs `!edit <place> was=... text=...` as a
+    typed command by them; a refused save offers a new button that holds the
+    text as typed."""
+
+    def __init__(self, mid, asker: str, form, mgr, timeout: float = 1800.0):
+        super().__init__(timeout=timeout)
+        self._mid, self._asker, self._form = mid, asker, form
+        self._mgr = mgr
+        self.message = None
+        btn = discord.ui.Button(
+            label="Edit again" if form.problem else "Edit",
+            style=discord.ButtonStyle.primary)
+        btn.callback = self._open
+        self.add_item(btn)
+
+    async def _open(self, interaction):
+        if str(getattr(interaction.user, "id", "")) != self._asker:
+            await _click_reply(interaction, "❌ This form is for the person "
+                               "who asked for it.", ephemeral=True)
+            return
+        view, form = self, self._form
+
+        class _TextForm(discord.ui.Modal):
+            def __init__(self):
+                # Discord holds 45 characters of a title and a label.
+                super().__init__(title=form.title.replace("`", "")[:45])
+                self.field = discord.ui.TextInput(
+                    label="Text", default=form.text[:4000], required=False,
+                    max_length=4000, style=discord.TextStyle.paragraph)
+                self.add_item(self.field)
+
+            async def on_submit(self, inter):
+                if not await _ack_click(inter, "form"):
+                    return
+                await view._disable()
+                await _run_as_click(inter, view._mgr, view._mid, "edit",
+                                    form.save_args(str(self.field.value
+                                                       or "")))
+
+        try:
+            await interaction.response.send_modal(_TextForm())
+        except Exception:
+            await _click_reply(
+                interaction, "❌ The form couldn't open. `!edit` with "
+                "`text=<text>` stores a text typed in chat.", ephemeral=True)
+
+    async def _disable(self):
+        for child in self.children:
+            child.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                pass
+
+    async def on_timeout(self):
+        await self._disable()
 
 
 class _ConfirmView(discord.ui.View):
@@ -1556,18 +1835,7 @@ _MAP_SLOT = "\0map"
 # (the hook reports graphics as unavailable instead of crashing the adapter).
 # One loader per server: its own data/<guild>/sprites/ folder is searched
 # before the shared sprites/ folder.
-_sprite_loaders: Dict[Any, Any] = {}
-
-
-def _get_sprite_loader(mgr=None):
-    key = getattr(mgr, "guild_key", None)
-    if key not in _sprite_loaders:
-        from sprite_render import SpriteLoader
-        from storage import storage_of
-        st = storage_of(mgr)
-        _sprite_loaders[key] = SpriteLoader(
-            first=st.sprites_dir(key) if st is not None and key else None)
-    return _sprite_loaders[key]
+_get_sprite_loader = sprite_files.loader_of
 
 
 def _board_render(m, channel_key: str, kind: str = "map") -> Tuple[str, bool]:
@@ -1585,7 +1853,8 @@ def _board_render(m, channel_key: str, kind: str = "map") -> Tuple[str, bool]:
     mode = str(m.rules.get("viewport_mode", "auto"))
     enabled = mode != "off"   # Discord is viewport_capable; auto => on
     mp = _board_map(m, channel_key, kind)
-    viewport = m.resolve_viewport(channel_key, enabled=enabled, mp=mp)
+    viewport = m.resolve_viewport(channel_key, enabled=enabled, mp=mp,
+                                  pov=pov)
     if m.map_blank_text(mp, pov) is not None:
         viewport = None             # a blank board has nothing to pan
     legend = bool(getattr(m, "map_legend_enabled", False))
@@ -1620,24 +1889,27 @@ def _board_render(m, channel_key: str, kind: str = "map") -> Tuple[str, bool]:
 
 
 async def _board_image(m, channel_key: str, mgr=None, kind: str = "map"):
-    """(header text, PNG bytes, viewport_engaged) for an IMAGE board: the same
+    """(header text, PNG bytes, viewport_engaged, the picture in words or
+    None) for an IMAGE board: the same
     POV + viewport as the text board, rendered to a PNG via sprite_render.
     Raises if Pillow is unavailable (caller falls back to a text board)."""
-    import asyncio
     from sprite_render import scene_for_png, render_scene_png
     pov = m.channel_pov(channel_key)
     vmode = str(m.rules.get("viewport_mode", "auto"))
     enabled = vmode != "off"
     mp = _board_map(m, channel_key, kind)
-    viewport = m.resolve_viewport(channel_key, enabled=enabled, mp=mp)
+    viewport = m.resolve_viewport(channel_key, enabled=enabled, mp=mp,
+                                  pov=pov)
     if m.map_blank_text(mp, pov) is not None:
         viewport = None             # a blank board has nothing to pan
     # Scene on the event loop (reads the match), pixels in a worker thread.
     scene, cell = scene_for_png(m, pov_team=pov, viewport=viewport,
-                                legend=bool(m.map_legend_enabled), mp=mp)
+                                legend=bool(m.map_legend_enabled), mp=mp,
+                                describe=True)
     data = await asyncio.to_thread(
         render_scene_png, scene, _get_sprite_loader(mgr), cell)
-    return _board_header(m, mp, viewport, pov), data, bool(viewport)
+    return (_board_header(m, mp, viewport, pov), data, bool(viewport),
+            scene.get("description"))
 
 
 def _board_header(m, mp, viewport, pov=None) -> str:
@@ -1655,6 +1927,162 @@ def _board_header(m, mp, viewport, pov=None) -> str:
     return ("🗺️ " + " · ".join(bits)) if bits else ""
 
 
+# Channels a board is being posted in: its own message isn't chat (#688).
+_POSTING: Dict[str, int] = {}
+
+
+@contextlib.contextmanager
+def _posting_board(channel_key: str):
+    _POSTING[channel_key] = _POSTING.get(channel_key, 0) + 1
+    try:
+        yield
+    finally:
+        _POSTING[channel_key] -= 1
+        if not _POSTING[channel_key]:
+            del _POSTING[channel_key]
+
+
+def _entry_messages(entry: Dict[str, Any]) -> list:
+    return entry["messages"] if "messages" in entry else [entry["message"]]
+
+
+async def count_message(message) -> None:
+    """A message was posted (discord.py's on_message, the bot's own ones
+    included): the boards above it count it, for board_repost_after."""
+    if not _boards and not _roster_boards:
+        return
+    guild, channel = message.guild, message.channel
+    ck = f"{getattr(guild, 'id', 'DM')}:{channel.id}"
+    entries = [e for e in (_boards.get(ck), _roster_boards.get((ck, "list")),
+                           _roster_boards.get((ck, "state"))) if e]
+    if not entries or ck in _POSTING:
+        return
+    boards = {x.id for e in entries for x in _entry_messages(e)}
+    if message.id in boards:
+        return
+    for e in entries:
+        if message.id > max(x.id for x in _entry_messages(e)):
+            e["under"] = e.get("under", 0) + 1
+
+
+async def _post_board(send, m, channel_key: str, mgr: MatchManager):
+    """Post a map board through `send`: (the message or None, whether its
+    viewport is engaged, `image` or `map`). An image when the match's render
+    mode is `image` (and Pillow is there), else the text board."""
+    import io
+    with _posting_board(channel_key), _board_reader(m, channel_key):
+        if m.map_render_mode_now() == "image":
+            try:
+                header, data, engaged, said = await _board_image(
+                    m, channel_key, mgr)
+                view = _board_view(m, channel_key, mgr, engaged)
+                file = discord.File(io.BytesIO(data), filename=f"{m.id}.png",
+                                    description=said)
+                return (await send(header or "🗺️", file=file,
+                                   **({"view": view} if view else {})),
+                        engaged, "image")
+            except Exception:
+                pass        # a text board
+        text, engaged = _board_render(m, channel_key)
+        view = _board_view(m, channel_key, mgr, engaged)
+        try:
+            return (await send(text, **({"view": view} if view else {})),
+                    engaged, "map")
+        except Exception:
+            return None, engaged, "map"
+
+
+async def _post_roster(send, contents) -> Optional[list]:
+    """Post a roster board's messages through `send` (None for one it can't
+    post): all of them, or none and None."""
+    msgs = []
+    for content in contents:
+        msg = await send(content if content is not None else "🗺️")
+        if msg is None:
+            await _delete_messages(msgs)
+            return None
+        msgs.append(msg)
+    return msgs
+
+
+async def _delete_messages(messages, note: str = "") -> None:
+    """Delete a board's messages; one Discord won't delete says `note`."""
+    for msg in messages:
+        try:
+            await msg.delete()
+        except Exception:
+            if note:
+                try:
+                    await msg.edit(content=note, attachments=[], view=None)
+                except Exception:
+                    pass
+
+
+async def _board_moved(entry: Dict[str, Any], m, channel_key: str,
+                       mgr: MatchManager) -> bool:
+    """#688: post a board that board_repost_after messages have piled up on
+    again under them, and delete the old one. Whether it moved (it is then
+    up to date but for a state board's map). A channel that takes no post
+    leaves it where it is."""
+    limit = int(m.rules.get("board_repost_after", 0) or 0)
+    if limit <= 0 or entry.get("under", 0) < limit:
+        return False
+    old = _entry_messages(entry)
+    channel = old[0].channel
+    kind = entry.get("kind", "map")
+
+    async def send(*args, **kwargs):
+        try:
+            return await channel.send(*args, **kwargs)
+        except discord.HTTPException:
+            return None
+    if "message" in entry:
+        msg, _engaged, _kind = await _post_board(send, m, channel_key, mgr)
+        msgs = [msg]
+    else:
+        contents = _roster_contents(mgr, m, channel_key, kind, len(old))
+        with _posting_board(channel_key):
+            msgs = await _post_roster(send, contents)
+    if not msgs or msgs[0] is None:
+        return False
+    if _board_entry(channel_key, kind) is not entry:
+        # Turned off or on again meanwhile: the live board has its own.
+        await _delete_messages(msgs, "⬇️ This board was replaced.")
+        return True
+    if "message" in entry:
+        entry["message"] = msgs[0]
+    else:
+        entry["messages"] = msgs
+        entry["shown"] = [c if c is not None else _MAP_SLOT
+                          for c in contents]
+    entry["under"] = 0
+    await _delete_messages(old, "⬇️ This board moved below.")
+    return True
+
+
+@contextlib.contextmanager
+def _board_reader(m, channel_key: str):
+    """Draw a board as its channel's players read it, whoever turned it on
+    or refreshed it: a board refreshes outside any command and everyone in
+    the channel reads it, so a private var (a unit's `legend` label) stays
+    off it (L50; L51: a channel without a team view read as a host). The GM
+    channel's (#708) reads as a host does. A drawing is a read: the formulas
+    it reads (look conditions, visibility rules, colour formulas) may not
+    write (L70: a look condition's write landed after the command's commit
+    and journal)."""
+    from logic import VAR_READER, VarReader
+    from formula import READ_ONLY_EVAL
+    token = VAR_READER.set(
+        None if channel_key in m.gm_channels()
+        else VarReader(team=m.channel_pov(channel_key), host=False))
+    rtoken = READ_ONLY_EVAL.set("map")
+    try:
+        yield
+    finally:
+        READ_ONLY_EVAL.reset(rtoken)
+        VAR_READER.reset(token)
+
+
 async def _apply_board(message, m, channel_key: str, mgr: MatchManager,
                        kind: str = "map") -> bool:
     """Edit an existing board `message` to the current view, honoring the
@@ -1662,46 +2090,25 @@ async def _apply_board(message, m, channel_key: str, mgr: MatchManager,
     Returns whether the viewport is engaged. Image mode falls back to text if
     rendering fails (e.g. Pillow missing). Raises only on the edit itself."""
     import io
-    # A board refreshes outside any command and everyone in its channel
-    # reads it: it reads as that channel's players do (the channel's team,
-    # or none), so a private var (a unit's `legend` label) stays off it
-    # (L50; L51: a channel without a team view read as a host).
-    import logic as _logic
-    pov = m.channel_pov(channel_key)
-    token = _logic.VAR_READER.set(_logic.VarReader(team=pov, host=False))
-    # A refresh is a read: the formulas it reads (look conditions,
-    # visibility rules, colour formulas) may not write (L70: a look
-    # condition's write landed after the command's commit and journal).
-    from formula import READ_ONLY_EVAL
-    rtoken = READ_ONLY_EVAL.set("map")
-    try:
-        return await _apply_board_as_reader(message, m, channel_key, mgr, io,
-                                            kind)
-    finally:
-        READ_ONLY_EVAL.reset(rtoken)
-        _logic.VAR_READER.reset(token)
-
-
-async def _apply_board_as_reader(message, m, channel_key: str,
-                                 mgr: MatchManager, io,
-                                 kind: str = "map") -> bool:
-    if m.map_render_mode_now() == "image":
-        try:
-            header, data, engaged = await _board_image(m, channel_key, mgr,
-                                                       kind)
-            view = _board_view(m, channel_key, mgr, engaged, kind)
-            await message.edit(
-                content=(header or None),
-                attachments=[discord.File(io.BytesIO(data),
-                                          filename=f"{m.id}.png")],
-                view=view)
-            return engaged
-        except Exception:
-            pass  # fall through to a text board
-    text, engaged = _board_render(m, channel_key, kind)
-    view = _board_view(m, channel_key, mgr, engaged, kind)
-    await message.edit(content=text, attachments=[], view=view)
-    return engaged
+    with _board_reader(m, channel_key):
+        if m.map_render_mode_now() == "image":
+            try:
+                header, data, engaged, said = await _board_image(
+                    m, channel_key, mgr, kind)
+                view = _board_view(m, channel_key, mgr, engaged, kind)
+                await message.edit(
+                    content=(header or None),
+                    attachments=[discord.File(io.BytesIO(data),
+                                              filename=f"{m.id}.png",
+                                              description=said)],
+                    view=view)
+                return engaged
+            except Exception:
+                pass  # fall through to a text board
+        text, engaged = _board_render(m, channel_key, kind)
+        view = _board_view(m, channel_key, mgr, engaged, kind)
+        await message.edit(content=text, attachments=[], view=view)
+        return engaged
 
 
 def _pan_step(m, axis_dim: int) -> int:
@@ -1915,7 +2322,8 @@ class _BoardView(discord.ui.View):
             return
         # A click isn't a command, but it changes the camera like one: it
         # waits for the command running on this server and is saved after.
-        async with vtt_commands.holding_command_lock(self._mgr):
+        async with vtt_commands.holding_click_change(self._mgr):
+            m.channel_follow.pop(self.channel_key, None)
             vw, vh = m._viewport_dims(mp)
             m.pan_view(self.channel_key,
                        dx * _pan_step(m, vw), dy * _pan_step(m, vh), mp)
@@ -1953,6 +2361,16 @@ def _rules_mark(m) -> int:
 
 
 async def _refresh_boards(mgr: MatchManager, match_id: Optional[str]) -> None:
+    """_redraw_boards with the server set as in a command: what a board
+    shows may follow its player data or templates."""
+    token = CURRENT_WORKSPACE.set(mgr)
+    try:
+        await _redraw_boards(mgr, match_id)
+    finally:
+        CURRENT_WORKSPACE.reset(token)
+
+
+async def _redraw_boards(mgr: MatchManager, match_id: Optional[str]) -> None:
     """Edit this server's boards in place after a command or a click that
     ran on match `match_id`: the boards of that match, of every other match
     changed since the last refresh (a transfer into one, a command that
@@ -1996,9 +2414,15 @@ async def _refresh_boards(mgr: MatchManager, match_id: Optional[str]) -> None:
             await _retire_board(ck, entry, match_id)
             continue
         try:
-            await _apply_board(entry["message"], m, ck, mgr)
+            # One at a time: a second command's refresh waits for the board
+            # to have moved (#688).
+            async with entry.setdefault("lock", asyncio.Lock()):
+                if _boards.get(ck) is entry \
+                        and not await _board_moved(entry, m, ck, mgr):
+                    await _apply_board(entry["message"], m, ck, mgr)
         except Exception:
-            _boards.pop(ck, None)
+            if _boards.get(ck) is entry:
+                _boards.pop(ck, None)
     for rk, entry in rosters:
         if not due(entry):
             continue
@@ -2011,9 +2435,13 @@ async def _refresh_boards(mgr: MatchManager, match_id: Optional[str]) -> None:
             await _retire_roster_board(rk, entry, match_id)
             continue
         try:
-            await _apply_roster_board(entry, m, rk[0], mgr)
+            async with entry.setdefault("lock", asyncio.Lock()):
+                if _roster_boards.get(rk) is entry:
+                    await _board_moved(entry, m, rk[0], mgr)
+                    await _apply_roster_board(entry, m, rk[0], mgr)
         except Exception:
-            _roster_boards.pop(rk, None)
+            if _roster_boards.get(rk) is entry:
+                _roster_boards.pop(rk, None)
 
 
 def _roster_contents(mgr: MatchManager, m, channel_key: str, kind: str,
@@ -2088,6 +2516,111 @@ async def _retire_board(channel_key: str, entry: Dict[str, Any],
         pass
 
 
+# --- /vtt: Tab completion on Discord (#727) --------------------------------
+# Discord sends the bot nothing while a `!` message is being typed, but it
+# asks for offers while a slash command's box is: `/vtt` takes any command
+# line and offers what Tab offers in the GUI and the CLI (completion.py).
+SLASH_NAME = "vtt"
+SLASH_OFFERS = 25           # Discord's cap on the offers of one answer
+SLASH_OFFER_LENGTH = 100    # ... and on the length of one
+
+
+class _SlashCtx:
+    """A `/vtt` line as the context a typed message gives. The command's
+    replies are ordinary messages of the channel: a board or a menu among
+    them outlives the 15 minutes Discord lets a bot answer a slash
+    command."""
+
+    def __init__(self, interaction, line: str) -> None:
+        self.guild, self.channel = interaction.guild, interaction.channel
+        self.author = interaction.user
+        self.prefix, self.command = "!", None
+        self.message = types.SimpleNamespace(content="!" + line)
+        self.invoked_with = (line.split() or [""])[0]
+
+    async def send(self, content=None, **kwargs):
+        return await self.channel.send(content, **kwargs)
+
+
+def slash_line(typed: str) -> str:
+    """What was typed in `/vtt`'s box as a command line without its `!`."""
+    return typed.strip().removeprefix("!").lstrip()
+
+
+def slash_offers(typed: str, mgr: MatchManager, ctx) -> List[str]:
+    """The whole lines `/vtt` offers for what is typed so far. A line the
+    typed word already ends comes first, and so does the line as typed when
+    the next word hasn't been begun: Enter takes the first offer, so a
+    finished command is sent as it stands. One past Discord's length for an
+    offer is left out (the box still takes any line typed out)."""
+    typed = typed.lstrip().removeprefix("!").lstrip()
+    text = "!" + typed
+    start, names = completion.complete(text, mgr, ctx)
+    word = text[start:]
+    lines = [text[1:start] + name for name in sorted(
+        names, key=lambda n: n.lower() != word.lower())]
+    if not word and typed.strip():
+        lines.insert(0, typed.strip())
+    return [ln for ln in dict.fromkeys(ln.strip() for ln in lines)
+            if 0 < len(ln) <= SLASH_OFFER_LENGTH][:SLASH_OFFERS]
+
+
+def _wire_slash(bot, workspace, dispatch) -> None:
+    """Register `/vtt` (once per process Discord is told of it)."""
+    async def vtt(interaction: discord.Interaction, command: str) -> None:
+        line = slash_line(command)
+        ctx = _SlashCtx(interaction, line)
+        said = f"`!{line}`" if "`" not in line else f"!{line}"
+        if len(said) > 300:
+            said = said[:298] + "…" + "`" * said.startswith("`")
+        try:
+            # Discord takes an answer within 3 seconds, and the command may
+            # wait behind another: the typed line is the answer.
+            await interaction.response.send_message(said)
+        except discord.HTTPException as ex:
+            print(f"[discord] `/{SLASH_NAME}` came too late to answer, "
+                  f"nothing was run ({ex}).")
+            return
+        if not line:
+            return await _notice(ctx, None, f"❌ Usage: /{SLASH_NAME} "
+                                 f"<command>, the line you would type after "
+                                 f"the `!`")
+        await dispatch(ctx, ctx.invoked_with)
+
+    async def offers(interaction: discord.Interaction, current: str
+                     ) -> List[app_commands.Choice[str]]:
+        ctx = _SlashCtx(interaction, current)
+        mgr = workspace(ctx)
+        if mgr is None or vtt_commands._command_lock(mgr).locked():
+            return []       # a DM, or a command is changing the match
+        return [app_commands.Choice(name=ln, value=ln) for ln in
+                slash_offers(current, mgr, DiscordCtxWrapper(ctx, mgr))]
+
+    slash = app_commands.Command(
+        name=SLASH_NAME, callback=vtt,
+        description="Run any command of the bot, with completion")
+    slash.guild_only = True
+    app_commands.describe(
+        command="The command as after the !, e.g. ent move hero 2 right"
+        )(slash)
+    slash.autocomplete("command")(offers)
+    bot.tree.add_command(slash, override=True)
+    told = False
+
+    async def tell_discord():
+        nonlocal told
+        if told:
+            return              # on_ready comes again after a reconnect
+        try:
+            await bot.tree.sync()
+            told = True
+        except discord.HTTPException as ex:
+            print(f"⚠️ Discord didn't take the `/{SLASH_NAME}` command "
+                  f"({ex}); typed `!` commands work as before.")
+
+    bot.add_listener(tell_discord, "on_ready")
+
+
 def wire_commands(bot: commands.Bot, workspaces: Workspaces):
     """Register every registry root as a discord.py command. Each command
     runs against the workspace (MatchManager) of the server it came from;
@@ -2108,6 +2641,22 @@ def wire_commands(bot: commands.Bot, workspaces: Workspaces):
         mgr.guild_name = str(getattr(guild, "name", "") or guild.id)
         return mgr
 
+    async def _post_alert(channel_key: str, text: str, earlier=None):
+        """Workspaces.alert_poster: a crash line (#699) in a channel of any
+        server, or the message an earlier one was posted as, edited."""
+        if earlier is not None:
+            try:
+                await earlier.edit(content=text)
+                return earlier
+            except discord.HTTPException:
+                pass            # deleted meanwhile: a new line
+        channel = bot.get_channel(int(channel_key.rpartition(":")[2]))
+        if channel is None:
+            raise LookupError("the bot sees no such channel")
+        return await channel.send(text)
+
+    workspaces.alert_poster = _post_alert
+
     async def _load_owners():
         # The bot owner: the Discord application's owner, or every member of
         # the team that owns it.
@@ -2126,6 +2675,7 @@ def wire_commands(bot: commands.Bot, workspaces: Workspaces):
         workspaces.owner_ids = ids
 
     bot.add_listener(_load_owners, "on_ready")
+    bot.add_listener(count_message, "on_message")
 
     async def _label_servers():
         # Each server folder gets a file naming its server (the folder is
@@ -2219,6 +2769,8 @@ def wire_commands(bot: commands.Bot, workspaces: Workspaces):
         if _boards or _roster_boards:
             await _refresh_boards(
                 mgr, mgr.get_active_for_channel(wrapper.channel_key))
+
+    _wire_slash(bot, _workspace, _dispatch)
 
     # Make sure discord.py’s default help is gone (your registry defines its own help)
     if bot.get_command("help"):

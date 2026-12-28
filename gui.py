@@ -19,7 +19,7 @@
 # the same model to an image attachment via sprite_render (scene_for_png +
 # render_scene_png).
 from __future__ import annotations
-import os
+
 import asyncio
 from typing import Optional, Dict, Any, Tuple, List
 
@@ -27,14 +27,17 @@ from typing import Optional, Dict, Any, Tuple, List
 # Discord image surface can reuse them without depending on tkinter. gui.py is
 # the tkinter glue around them.
 from sprite_render import (
-    _PIL_OK, SpriteLoader, SceneRenderer, SPRITES_DIR_DEFAULT, fit_cell_size,
+    _PIL_OK, SceneRenderer, SPRITES_DIR_DEFAULT, fit_cell_size, ruler_margin,
+    scene_dims,
 )
 
-from logic import LOCAL_WORKSPACE
+import sprite_files
+from logic import LOCAL_WORKSPACE, is_refusal
 from storage import open_workspaces, load_local_settings, local_persistence_note
 from vtt_commands import (registry, _view_pov, split_command_line,
                           message_commands)
-from completion import apply_completion, format_candidates, picked_option
+from completion import (apply_completion, format_candidates, picked_option,
+                        by_name)
 
 
 # ----------------------------------------------------------------------------
@@ -56,7 +59,18 @@ class GuiCtx:
         self.user_name = "gui"
 
     async def send(self, message: str):
+        if is_refusal(message):
+            self.refused = str(message)     # what an editor window shows
         self.app.log(message)
+
+    async def post_picture(self, img, name: str, text: str) -> None:
+        """`!sprite show`: the picture in a window of its own."""
+        await self.send(text)
+        self.app.show_picture(img, name)
+
+    async def offer_editor(self, form) -> None:
+        """#735: the text in an editor window; its Save runs `!edit`."""
+        self.app.open_editor(form)
 
     async def post_to_channel(self, channel_key: str, text: str):
         """A post to another channel (a reaction window shown to a team's
@@ -83,6 +97,11 @@ class GuiCtx:
         return ("🖼 Drawn on the canvas — "
                 + (f"`{pov}`'s view." if pov is not None else "everything."))
 
+    def show_past_match(self, m) -> None:
+        """`!at`: the view just drawn is that match state's; the canvas
+        draws it until the next command."""
+        self.app._past = m
+
     def show_preview(self, highlights, mp=None) -> None:
         """`!map preview` hook: draw these highlight squares on the canvas
         (over units, on map `mp`) until the next command runs."""
@@ -98,8 +117,12 @@ class GuiCtx:
             if ans == label:
                 self.queued = (name, args)
 
-    async def prompt_choice(self, prompt, options, lo, hi):
+    async def prompt_choice(self, prompt, options, lo, hi, need=None):
         from tkinter import simpledialog
+        if need is not None and need.kind in ("many", "split"):
+            return ask_choice_form(self.app.root, need)
+        if need is not None and need.problem:
+            prompt = f"{need.problem}.\n{prompt}"
         if options is not None:
             shown = "\n".join(f"{i + 1}) {o}" for i, o in enumerate(options))
             ans = simpledialog.askstring(
@@ -113,21 +136,358 @@ class GuiCtx:
         return picked_option(ans, options) if options is not None else ans
 
 
-class GuiApp:
-    """The window: a command Entry + an output log + a render Canvas that
-    redraws the active match's render_scene after every command. The canvas
-    supports in-GUI PAN (scrollbars, left-drag, arrow keys) and ZOOM (mouse
-    wheel, +/- keys, on-screen buttons) — the camera is GUI-local and does not
-    touch the engine's per-channel viewport."""
+def ask_choice_form(root, need) -> Optional[str]:
+    """The dialog of a choice of several (#692) or of an amount to share
+    out (#719): a tick box per option, or a number box where an option takes
+    an amount or may be picked again; a line says how much is given and OK
+    works once it fits. The answer as an `answer=` word holds it, None when
+    cancelled."""
+    import tkinter as tk
+    from tkinter import simpledialog
+    amounts = need.kind == "split" or need.repeat
+    names = [str(o) for o in need.options]
 
-    _ZOOM_MIN = 0.25
-    _ZOOM_MAX = 4.0
-    _ZOOM_STEP = 1.25
+    class _Form(simpledialog.Dialog):
+        def body(self, master):
+            tk.Label(master, text=need.prompt, wraplength=420,
+                     justify="left").pack(anchor="w")
+            # Many options scroll.
+            box = tk.Canvas(master, highlightthickness=0, width=360,
+                            height=min(360, 28 * len(names) + 4))
+            rows = tk.Frame(box)
+            bar = tk.Scrollbar(master, orient="vertical", command=box.yview)
+            box.configure(yscrollcommand=bar.set)
+            box.create_window((0, 0), window=rows, anchor="nw")
+            rows.bind("<Configure>", lambda _e: box.configure(
+                scrollregion=box.bbox("all")))
+            self.vars = []
+            for i, name in enumerate(names):
+                top = need.each_max[i] if need.each_max else None
+                if amounts:
+                    v = tk.StringVar(value="0")
+                    tk.Label(rows, text=name + (
+                        f" (at most {top})" if top is not None else "")
+                        ).grid(row=i, column=0, sticky="w", padx=4)
+                    tk.Spinbox(rows, from_=0, width=6, textvariable=v,
+                               to=need.count if top is None
+                               else min(top, need.count)
+                               ).grid(row=i, column=1, padx=4)
+                else:
+                    v = tk.BooleanVar(value=False)
+                    tk.Checkbutton(rows, text=name, variable=v).grid(
+                        row=i, column=0, sticky="w")
+                v.trace_add("write", lambda *_a: self.check())
+                self.vars.append(v)
+            box.pack(side="left", fill="both", expand=True)
+            if len(names) > 12:
+                bar.pack(side="right", fill="y")
+            return None
+
+        def buttonbox(self):
+            self.said = tk.Label(self, wraplength=420, justify="left")
+            self.said.pack(anchor="w", padx=6)
+            line = tk.Frame(self)
+            self.ok_button = tk.Button(line, text="OK", width=10,
+                                       command=self.ok)
+            self.ok_button.pack(side="left", padx=5, pady=5)
+            tk.Button(line, text="Cancel", width=10,
+                      command=self.cancel).pack(side="left", padx=5)
+            line.pack()
+            self.bind("<Return>", self.ok)
+            self.bind("<Escape>", self.cancel)
+            self.check()
+
+        def answer(self):
+            """The answer as filled in; ValueError says what is wrong."""
+            if not amounts:
+                got = [need.options[i] for i, v in enumerate(self.vars)
+                       if v.get()]
+                return need.read(got)
+            nums = []
+            for name, v in zip(names, self.vars):
+                text = v.get().strip() or "0"
+                if not text.isdecimal():
+                    raise ValueError(f"`{name}` needs a whole number")
+                nums.append(int(text))
+            return need.read_amounts(nums)
+
+        def check(self):
+            if not hasattr(self, "said"):
+                return
+            try:
+                self.answer()
+                why = ""
+            except ValueError as ex:
+                why = str(ex)
+            self.said.configure(text=(why or need.how_many()) + ".")
+            self.ok_button.configure(state="disabled" if why else "normal")
+
+        def validate(self):
+            try:
+                self.result = need.text(self.answer())
+                return True
+            except ValueError:
+                return False
+
+    return _Form(root, "Choose").result
+
+
+class EditorWindow:
+    """#735: one stored text in a window of its own (`!edit`), beside the
+    map while the game goes on. Save runs `!edit <place> was=... text=...`
+    as a typed command; a refused save leaves the window open with the
+    reason under the text."""
+
+    def __init__(self, app: "GuiApp", form):
+        tk = app.tk
+        self.app, self.form = app, form
+        self.top = top = tk.Toplevel(app.root)
+        top.title(form.title.replace("`", ""))
+        self.said = tk.Label(top, wraplength=620, justify="left", fg="#b00")
+        line = tk.Frame(top)
+        tk.Button(line, text="Save", width=10, command=self.save
+                  ).pack(side="left", padx=5, pady=5)
+        tk.Button(line, text="Cancel", width=10, command=self.close
+                  ).pack(side="left", padx=5)
+        line.pack(side="bottom")
+        self.said.pack(side="bottom", anchor="w", padx=6)
+        bar = tk.Scrollbar(top)
+        bar.pack(side="right", fill="y")
+        self.text = tk.Text(top, width=80, height=20, undo=True,
+                            font="TkFixedFont", yscrollcommand=bar.set)
+        self.text.pack(side="left", fill="both", expand=True)
+        bar.configure(command=self.text.yview)
+        self.text.insert("1.0", form.text)
+        self.text.edit_reset()
+        self.text.bind("<Control-s>", lambda _e: self.save() or "break")
+        top.bind("<Escape>", lambda _e: self.close())
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        self.text.focus_set()
+
+    def save(self) -> None:
+        text = self.text.get("1.0", "end-1c")
+        why = self.app.save_editor(self, text)
+        if not why:
+            return self.close()
+        # (The log holds both versions of a text changed meanwhile in full.)
+        why = "\n".join(ln for ln in why.split("\n") if ln != "```")
+        self.said.configure(text=why if len(why) <= 600 else
+                            why[:600] + " ... (in full in the log)")
+
+    def close(self) -> None:
+        self.app.editors.pop(self.key(), None)
+        self.top.destroy()
+
+    def key(self) -> tuple:
+        return tuple(self.form.args)
+
+
+class MapView:
+    """A canvas that draws a match's scene, with a camera of its own: PAN
+    (scrollbars, left-drag, arrow keys) and ZOOM (mouse wheel; Ctrl +/- once
+    `bind_keys` ran). It never touches the engine's per-channel viewport.
+    `redraw` draws again after a zoom."""
+
+    ZOOM_MIN = 0.1
+    ZOOM_MAX = 4.0
+    ZOOM_STEP = 1.25
     # Longest side of the rendered canvas, in pixels. The image is
     # cols*cell x rows*cell RGBA, so without a cap a 40x40 map at the default
     # 100 px cells and 4x zoom is 16000x16000 (~1 GB) and hangs the window.
     # Zooming past the cap does nothing; the readout shows the real zoom.
-    _MAX_CANVAS_PX = 8000
+    MAX_CANVAS_PX = 8000
+
+    def __init__(self, tk, parent, redraw, width: int = 800,
+                 height: int = 420):
+        self.redraw = redraw
+        self.zoom: Optional[float] = 1.0    # None = the map fits the window
+        self.shown_zoom = 1.0
+        self._photo = None      # kept from Tk's GC
+        self._followed = None   # where the followed unit was last drawn
+        self.frame = tk.Frame(parent)
+        cv = self.canvas = tk.Canvas(self.frame, width=width, height=height,
+                                     bg="#141418", highlightthickness=0)
+        vbar = tk.Scrollbar(self.frame, orient="vertical", command=cv.yview)
+        hbar = tk.Scrollbar(self.frame, orient="horizontal", command=cv.xview)
+        cv.configure(yscrollcommand=vbar.set, xscrollcommand=hbar.set)
+        vbar.pack(side="right", fill="y")
+        hbar.pack(side="bottom", fill="x")
+        cv.pack(side="left", fill="both", expand=True)
+        cv.bind("<ButtonPress-1>", lambda e: cv.scan_mark(e.x, e.y))
+        cv.bind("<B1-Motion>", lambda e: cv.scan_dragto(e.x, e.y, gain=1))
+        # Mouse wheel: Windows / Mac <MouseWheel>; Linux Button-4 / 5.
+        for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            cv.bind(ev, self._on_wheel)
+        # Arrow keys, while the canvas has the focus.
+        cv.bind("<Up>", lambda e: cv.yview_scroll(-1, "units"))
+        cv.bind("<Down>", lambda e: cv.yview_scroll(1, "units"))
+        cv.bind("<Left>", lambda e: cv.xview_scroll(-1, "units"))
+        cv.bind("<Right>", lambda e: cv.xview_scroll(1, "units"))
+
+    def bind_keys(self, window) -> None:
+        window.bind("<Control-plus>", lambda e: self.zoom_by(self.ZOOM_STEP))
+        window.bind("<Control-equal>", lambda e: self.zoom_by(self.ZOOM_STEP))
+        window.bind("<Control-minus>",
+                    lambda e: self.zoom_by(1 / self.ZOOM_STEP))
+
+    def zoom_by(self, factor: float) -> None:
+        now = self.zoom if self.zoom is not None else self.shown_zoom
+        self.zoom = max(self.ZOOM_MIN, min(self.ZOOM_MAX, now * factor))
+        self.redraw()
+
+    def _on_wheel(self, event) -> None:
+        # Normalize across platforms: <MouseWheel>.delta (±120 steps) on
+        # Windows/Mac, Button-4 (up) / Button-5 (down) on Linux.
+        up = getattr(event, "delta", 0) > 0 or getattr(event, "num", 0) == 4
+        self.zoom_by(self.ZOOM_STEP if up else 1 / self.ZOOM_STEP)
+
+    def clear(self) -> None:
+        self.canvas.delete("all")
+
+    def draw(self, m, scene, loader, follow=None) -> None:
+        """Draw `scene` of match `m`. `follow` = (what, box, margin): the
+        body the camera follows (`!map follow`), scrolled into sight when it
+        stands somewhere new, so a map dragged by hand stays where it was
+        put until that unit moves."""
+        try:
+            base = max(1, int(m.rules.get("sprite_cell_size", 100)))
+        except (TypeError, ValueError):
+            base = 100
+        if self.zoom is None:
+            cols, rows = scene_dims(scene)
+            cell = max(1, min(self.canvas.winfo_width() // cols,
+                              self.canvas.winfo_height() // rows,
+                              int(base * self.ZOOM_MAX)))
+        else:
+            cell = int(base * self.zoom)
+        fit = fit_cell_size(scene, cell, self.MAX_CANVAS_PX)
+        self.shown_zoom = fit / base
+        if self.zoom is not None:
+            if fit < cell:
+                # The pixel cap bit: pin the zoom to what was rendered, so
+                # further zoom-in stops instead of silently piling up a
+                # factor.
+                self.zoom = fit / base
+            self.shown_zoom = self.zoom
+        img = SceneRenderer(loader, fit).render(scene)
+        from PIL import ImageTk
+        self._photo = ImageTk.PhotoImage(img)
+        self.canvas.config(scrollregion=(0, 0, img.width, img.height))
+        self.canvas.delete("all")
+        self.canvas.create_image(0, 0, anchor="nw", image=self._photo)
+        if follow is not None and not scene.get("blank"):
+            self._keep_in_sight(follow, scene, fit, img.width, img.height)
+
+    def _keep_in_sight(self, follow, scene, cell: int, width: int,
+                       height: int) -> None:
+        what, box, margin = follow
+        if self._followed == (what, box):
+            return
+        self._followed = (what, box)
+        left = top = 0
+        if scene.get("coords"):
+            left = ruler_margin(cell, int(scene.get("grid_height", 1)))
+            top = ruler_margin(cell, 1)
+        for i, size, off, at, seen, move in (
+                (0, width, left, self.canvas.canvasx(0),
+                 self.canvas.winfo_width(), self.canvas.xview_moveto),
+                (1, height, top, self.canvas.canvasy(0),
+                 self.canvas.winfo_height(), self.canvas.yview_moveto)):
+            low = off + (box[i] - 1) * cell
+            high = low + box[i + 2] * cell
+            if low - at < margin * cell or at + seen - high < margin * cell:
+                move(max(0.0, (low + high) / 2 - seen / 2) / max(1, size))
+
+
+class TeamWindow:
+    """One team's view of the active match in a window of its own (#725),
+    for a TV or a shared screen: that team's scene (fog, hidden layers,
+    coordinates), redrawn after each command. It has no input line and no
+    log, so nothing a host reads reaches it. It starts fitted to its size
+    (F), zooms on its own, and F11 fills the screen."""
+
+    def __init__(self, app: "GuiApp", team: str):
+        self.app, self.team = app, team
+        tk = app.tk
+        top = self.top = tk.Toplevel(app.root)
+        self.map = MapView(tk, top, self.redraw)
+        self.map.zoom = None
+        self.map.frame.pack(fill="both", expand=True)
+        self.map.bind_keys(top)
+        self.map.canvas.focus_set()
+        self._waiting = None
+        self._full = False
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        top.bind("<F11>", lambda _e: self._fill(not self._full))
+        top.bind("<Escape>", lambda _e: self._fill(False))
+        top.bind("f", self._fit)
+        top.bind("F", self._fit)
+        self.map.canvas.bind("<Configure>", self._resized)
+        top.update_idletasks()
+        self.redraw()
+
+    def _fill(self, on: bool) -> None:
+        self._full = on
+        self.top.attributes("-fullscreen", on)
+
+    def _fit(self, _event=None) -> None:
+        self.map.zoom = None
+        self.redraw()
+
+    def _resized(self, _event=None) -> None:
+        # A drag of the window's edge sends many of these: one redraw after
+        # the last.
+        if self.map.zoom is not None:
+            return
+        if self._waiting is not None:
+            self.top.after_cancel(self._waiting)
+        self._waiting = self.top.after(120, self._refit)
+
+    def _refit(self) -> None:
+        self._waiting = None
+        self.redraw()
+
+    def close(self) -> None:
+        self.app.team_windows.pop(self.team, None)
+        if self._waiting is not None:
+            self.top.after_cancel(self._waiting)
+        self.top.destroy()
+
+    def redraw(self) -> None:
+        m = self.app._active_match()
+        if m is None:
+            self.top.title(f"{self.team}: no match")
+            return self.map.clear()
+        ck = self.app.ctx.channel_key
+        e = m.followed_unit(ck, self.team)
+        mp = m.maps[e.map] if e is not None and e.map in m.maps \
+            and m.map_seen_by(m.maps[e.map], self.team) \
+            else m.followed_map(self.team)
+        try:
+            scene = self.app.scene(m, mp, self.team, host=False)
+            self.map.draw(m, scene, self.app.loader,
+                          self.app.follow(m, mp, self.team))
+        except Exception as ex:
+            self.app.log(f"⚠️ render error ({self.team}'s window): {ex}")
+        label = m.map_label(mp, self.team).replace("`", "")
+        self.top.title(f"{m.name}: {self.team}"
+                       + (f" · {label}" if len(m.maps) > 1 else ""))
+
+
+def match_teams(m) -> List[str]:
+    """Every team a unit, team data or a colour of match `m` names."""
+    if m is None:
+        return []
+    tv = str(m.rules.get("team_var", "team"))
+    return by_name({str(e.vars[tv]) for e in m.entities.values()
+                    if e.vars.get(tv) is not None}
+                   | {str(t) for t in m.team_data}
+                   | {str(t) for t in m.team_colors})
+
+
+class GuiApp:
+    """The window: a command Entry + an output log + a MapView that redraws
+    the active match's render_scene after every command."""
 
     def __init__(self, sprites_dir: str = SPRITES_DIR_DEFAULT):
         if not _PIL_OK:
@@ -148,14 +508,16 @@ class GuiApp:
         self.workspaces.unload_guards.append(
             lambda mgr: "the GUI shows it" if mgr is self.mgr else None)
         self.ctx = GuiCtx(self)
-        self.loader = SpriteLoader(
-            sprites_dir, first=self.workspaces.storage.sprites_dir(LOCAL_WORKSPACE))
+        self.editors = {}     # `!edit` windows open, by the text's place
+        self.team_windows: Dict[str, TeamWindow] = {}
+        # The folder `!sprite` reads too.
+        sprite_files.SHARED_DIR = sprites_dir
+        self.loader = sprite_files.loader_of(self.mgr)
         self._preview = None  # highlight squares from `!map preview`
         self._preview_map = None  # ... and the map they are on
         self._view = None     # a `!map` / `!map image` view, until the next command
+        self._past = None     # the match state an `!at` map drew, likewise
         self.loop = asyncio.new_event_loop()
-        self._photo = None  # keep a ref so Tk doesn't GC the image
-        self._zoom = 1.0
 
         self.root = tk.Tk()
         self.root.title("FCS VTT — graphics")
@@ -164,10 +526,19 @@ class GuiApp:
         bar = tk.Frame(self.root, bg="#0e0e12")
         bar.pack(side="top", fill="x")
         tk.Button(bar, text="–", width=2,
-                  command=lambda: self._zoom_by(1 / self._ZOOM_STEP)).pack(side="left")
+                  command=lambda: self.board.zoom_by(
+                      1 / MapView.ZOOM_STEP)).pack(side="left")
         tk.Button(bar, text="+", width=2,
-                  command=lambda: self._zoom_by(self._ZOOM_STEP)).pack(side="left")
+                  command=lambda: self.board.zoom_by(
+                      MapView.ZOOM_STEP)).pack(side="left")
         tk.Button(bar, text="Reset", command=self._zoom_reset).pack(side="left")
+        # A window with one team's view (#725): the match's teams, listed
+        # when the menu opens.
+        teams = tk.Menubutton(bar, text="Players' window ▾", relief="raised")
+        self.team_menu = tk.Menu(teams, tearoff=False,
+                                 postcommand=self._fill_team_menu)
+        teams.configure(menu=self.team_menu)
+        teams.pack(side="left", padx=6)
         self.zoom_label = tk.Label(bar, text="100%", bg="#0e0e12", fg="#d0d0d0")
         self.zoom_label.pack(side="left", padx=6)
         tk.Label(bar, text="(drag to pan · wheel/Ctrl+wheel to zoom)",
@@ -196,16 +567,9 @@ class GuiApp:
                                sashrelief="raised", bg="#2a2a32",
                                borderwidth=0, opaqueresize=True)
         self._panes = panes
-        # Canvas + scrollbars (the map).
-        frame = tk.Frame(panes)
-        self.canvas = tk.Canvas(frame, width=800, height=420,
-                                bg="#141418", highlightthickness=0)
-        vbar = tk.Scrollbar(frame, orient="vertical", command=self.canvas.yview)
-        hbar = tk.Scrollbar(frame, orient="horizontal", command=self.canvas.xview)
-        self.canvas.configure(yscrollcommand=vbar.set, xscrollcommand=hbar.set)
-        vbar.pack(side="right", fill="y")
-        hbar.pack(side="bottom", fill="x")
-        self.canvas.pack(side="left", fill="both", expand=True)
+        # The map.
+        self.board = MapView(tk, panes, self._draw_again)
+        self.board.bind_keys(self.root)
 
         # Output log: READ-ONLY (disabled except while we insert) so it can't
         # be mistaken for / typed into as the input box.
@@ -273,29 +637,12 @@ class GuiApp:
         # a drag can't close it. On a window resize only the map stretches,
         # so the log and the input keep the height the user dragged them to.
         inbar.pack(side="bottom", fill="both", expand=True)
-        panes.add(frame, minsize=60, stretch="always")
+        panes.add(self.board.frame, minsize=60, stretch="always")
         panes.add(self.log_widget, minsize=40, stretch="never")
         panes.add(bottom, minsize=40, stretch="never")
         panes.pack(side="top", fill="both", expand=True)
         self.root.minsize(480, 300)
 
-        # Pan: left-drag (scan), arrow keys.
-        self.canvas.bind("<ButtonPress-1>",
-                         lambda e: self.canvas.scan_mark(e.x, e.y))
-        self.canvas.bind("<B1-Motion>",
-                         lambda e: self.canvas.scan_dragto(e.x, e.y, gain=1))
-        # Zoom: mouse wheel (Windows/Mac <MouseWheel>; Linux Button-4/5).
-        self.canvas.bind("<MouseWheel>", self._on_wheel)
-        self.canvas.bind("<Button-4>", self._on_wheel)
-        self.canvas.bind("<Button-5>", self._on_wheel)
-        # Keyboard camera (when the canvas has focus).
-        self.root.bind("<Control-plus>", lambda e: self._zoom_by(self._ZOOM_STEP))
-        self.root.bind("<Control-equal>", lambda e: self._zoom_by(self._ZOOM_STEP))
-        self.root.bind("<Control-minus>", lambda e: self._zoom_by(1 / self._ZOOM_STEP))
-        self.canvas.bind("<Up>", lambda e: self.canvas.yview_scroll(-1, "units"))
-        self.canvas.bind("<Down>", lambda e: self.canvas.yview_scroll(1, "units"))
-        self.canvas.bind("<Left>", lambda e: self.canvas.xview_scroll(-1, "units"))
-        self.canvas.bind("<Right>", lambda e: self.canvas.xview_scroll(1, "units"))
         self.log("FCS VTT graphics surface. Type !help (one command per line; "
                  "Enter runs all lines, Shift+Enter for a newline). Sprites "
                  f"from: {self.loader.folder}")
@@ -487,40 +834,77 @@ class GuiApp:
         mid = self.mgr.active_by_channel.get(self.ctx.channel_key)
         return self.mgr.matches.get(mid) if mid else None
 
-    @staticmethod
-    def _base_cell(m) -> int:
-        try:
-            return max(1, int(m.rules.get("sprite_cell_size", 100)))
-        except (TypeError, ValueError):
-            return 100
+    def _zoom_reset(self):
+        self.board.zoom = 1.0
+        self._draw_again()
 
-    def _cell_size(self, m, scene) -> int:
-        return fit_cell_size(scene, int(self._base_cell(m) * self._zoom),
-                             self._MAX_CANVAS_PX)
+    # ---- the players' windows (#725) ---------------------------------------
+    def _fill_team_menu(self) -> None:
+        self.team_menu.delete(0, "end")
+        teams = match_teams(self._active_match())
+        for team in teams:
+            self.team_menu.add_command(
+                label=team, command=lambda t=team: self.open_team_window(t))
+        if not teams:
+            self.team_menu.add_command(label="(no team in this match)",
+                                       state="disabled")
 
-    # -- zoom controls ---------------------------------------------------
-    def _zoom_by(self, factor: float):
-        self._zoom = max(self._ZOOM_MIN, min(self._ZOOM_MAX, self._zoom * factor))
-        self.zoom_label.config(text=f"{int(self._zoom * 100)}%")
+    def open_team_window(self, team: str) -> None:
+        win = self.team_windows.get(team)
+        if win is not None:
+            win.top.lift()
+            return
+        self.team_windows[team] = TeamWindow(self, team)
+
+    # ---- drawing -------------------------------------------------------------
+    def _draw_again(self) -> None:
+        """Redraw the main map (its own zoom, view or map changed)."""
         try:
             self.redraw()
         except Exception as e:
             self.log(f"⚠️ render error: {e}")
 
-    def _zoom_reset(self):
-        self._zoom = 1.0
-        self._zoom_by(1.0)
+    def redraw_all(self) -> None:
+        """After a command: the main map and every players' window."""
+        self._draw_again()
+        for win in list(self.team_windows.values()):
+            win.redraw()
 
-    def _on_wheel(self, event):
-        # Normalize across platforms: <MouseWheel>.delta (±120 steps) on
-        # Windows/Mac, Button-4 (up) / Button-5 (down) on Linux.
-        up = getattr(event, "delta", 0) > 0 or getattr(event, "num", 0) == 4
-        self._zoom_by(self._ZOOM_STEP if up else 1 / self._ZOOM_STEP)
+    @staticmethod
+    def scene(m, mp, pov, host: bool, **options) -> Dict[str, Any]:
+        """The scene of map `mp` as team `pov` sees it (None = all of it)."""
+        # A redraw is a read: its formulas may not write (L70).
+        from formula import READ_ONLY_EVAL
+        from logic import CURRENT_WORKSPACE, VAR_READER, VarReader
+        options.setdefault("legend", bool(getattr(m, "map_legend_enabled",
+                                                  False)))
+        rtoken = READ_ONLY_EVAL.set("map")
+        # What it shows may follow the server's player data or templates.
+        wtoken = CURRENT_WORKSPACE.set(self.mgr)
+        # Under a team's view a private var (a unit's `legend` label) stays
+        # unread, as in the `!map` reply.
+        vtoken = VAR_READER.set(VarReader(team=pov, host=host)
+                                if pov is not None else None)
+        try:
+            return m.render_scene(pov_team=pov, mp=mp, **options)
+        finally:
+            VAR_READER.reset(vtoken)
+            CURRENT_WORKSPACE.reset(wtoken)
+            READ_ONLY_EVAL.reset(rtoken)
+
+    def follow(self, m, mp, pov) -> Optional[tuple]:
+        """What MapView.draw keeps in sight on map `mp`: the unit this
+        channel's camera follows (`!map follow`), as far as `pov` sees it."""
+        e = m.followed_unit(self.ctx.channel_key, pov)
+        if e is None or e.map != mp.name:
+            return None
+        return ((m.id, mp.name, e.id), m.body_box(e),
+                max(0, int(m.rules.get("viewport_follow_margin", 3))))
 
     def redraw(self):
-        m = self._active_match()
+        m = self._past or self._active_match()
         if m is None:
-            self.canvas.delete("all")
+            self.board.clear()
             self.map_box.pack_forget()
             return
         # The canvas shows the GUI channel's view, as `!map` would: the
@@ -552,39 +936,31 @@ class GuiApp:
             self._browse = None
             mp = m.channel_map(getattr(self.ctx, "channel_key", None), pov)
         self._update_map_pick(m, pov, listed, mp)
-        # A redraw is a read: its formulas may not write (L70).
-        from formula import READ_ONLY_EVAL
-        from logic import VAR_READER, VarReader
-        rtoken = READ_ONLY_EVAL.set("map")
-        # Under a team's view a private var (a unit's `legend` label) stays
-        # unread, as in the `!map` reply.
-        vtoken = VAR_READER.set(VarReader(team=pov, host=True)
-                                if pov is not None else None)
-        try:
-            scene = m.render_scene(pov_team=pov, hidden_layers=hidden,
-                                   legend=legend, mp=mp)
-        finally:
-            VAR_READER.reset(vtoken)
-            READ_ONLY_EVAL.reset(rtoken)
+        scene = self.scene(m, mp, pov, host=True, hidden_layers=hidden,
+                           legend=legend)
         if coords is not None:
             scene["coords"] = coords
         if getattr(self, "_preview", None):
             scene["highlights"] = self._preview
-        cell = self._cell_size(m, scene)
-        base = self._base_cell(m)
-        if cell < int(base * self._zoom):
-            # The pixel cap bit: pin the zoom to what was actually rendered,
-            # so further zoom-in stops instead of silently piling up a factor.
-            self._zoom = cell / base
+        self.board.draw(m, scene, self.loader, self.follow(m, mp, pov))
         view = f"view: {pov}" if pov is not None else "view: everything"
-        self.zoom_label.config(text=f"{int(round(self._zoom * 100))}% · {view}")
-        renderer = SceneRenderer(self.loader, cell)
-        img = renderer.render(scene)
+        if self._past is not None:
+            view += " · the past (!at)"
+        self.zoom_label.config(
+            text=f"{int(round(self.board.shown_zoom * 100))}% · {view}")
+
+    def show_picture(self, img, name: str) -> None:
+        """A sprite in its own window, at most as large as most screens."""
         from PIL import ImageTk
-        self._photo = ImageTk.PhotoImage(img)
-        self.canvas.config(scrollregion=(0, 0, img.width, img.height))
-        self.canvas.delete("all")
-        self.canvas.create_image(0, 0, anchor="nw", image=self._photo)
+        img = img.copy()
+        img.thumbnail((800, 600))
+        top = self.tk.Toplevel(self.root)
+        top.title(name)
+        label = self.tk.Label(top, bg="#0e0e12")
+        label.photo = ImageTk.PhotoImage(img)       # kept from Tk's GC
+        label.configure(image=label.photo)
+        label.pack()
+        top.bind("<Escape>", lambda _e: top.destroy())
 
     def _update_map_pick(self, m, pov, listed, shown) -> None:
         """The map menu: the maps the view knows of, as it names them (with
@@ -611,11 +987,9 @@ class GuiApp:
         if m is None or not 0 <= i < len(self._map_choices):
             return
         self._view = None       # a `!map` view gives way to the pick
+        self._past = None
         self._browse = (m.id, self._map_choices[i].name, m.turns_elapsed)
-        try:
-            self.redraw()
-        except Exception as e:
-            self.log(f"⚠️ render error: {e}")
+        self._draw_again()
 
     def _on_enter(self, _event=None):
         # Bound to <Return>: run all lines, and suppress the default newline
@@ -632,6 +1006,7 @@ class GuiApp:
         self._preview = None  # a `!map preview` lasts until the next command
         self._preview_map = None
         self._view = None     # so does a `!map` view
+        self._past = None
         # One command per `!` line, with the lines that go on with it (pasted
         # JSON, an open quote, a sentence): as a Discord message is read.
         lines = [ln.lstrip() for ln in message_commands(block)]
@@ -641,13 +1016,39 @@ class GuiApp:
             self._run_line(line)
         # Reload sprites the GM may have dropped in, then redraw once.
         self.loader.clear()
+        self.redraw_all()
+
+    def open_editor(self, form) -> None:
+        """An editor window for `form`; the one already open for that text
+        comes to the front, and takes a refused save's new mark."""
+        win = self.editors.get(tuple(form.args))
+        if win is None:
+            win = EditorWindow(self, form)
+            self.editors[win.key()] = win
+        elif form.problem:
+            win.form = form
+        else:
+            win.top.lift()
+            win.text.focus_set()
+
+    def save_editor(self, win: "EditorWindow", text: str) -> str:
+        """Run a window's save as a typed command: "" when it was stored,
+        else why it wasn't."""
+        self.ctx.refused = ""
         try:
-            self.redraw()
+            self.loop.run_until_complete(registry.run(
+                "edit", win.form.save_args(text), self.ctx, self.mgr))
+            self.redraw_all()
         except Exception as e:
-            self.log(f"⚠️ render error: {e}")
+            self.log(f"❌ {e}")
+            return str(e)
+        return self.ctx.refused
 
     def _run_line(self, line: str):
         self.log(f"> {line}")
+        if self._past is not None:      # a line after an `!at` map
+            self._past = self._view = None
+            self._preview = self._preview_map = None
         if not line.startswith("!"):
             self.log("Commands must start with '!'")
             return
