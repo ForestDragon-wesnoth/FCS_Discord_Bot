@@ -50,6 +50,7 @@ from action_changes import apply_leaves
 import editor
 import sprite_files
 import formula_index
+import player_data
 from formula_index import (_function_or_none, _status_level_formulas,
                            _system_formula_slots)
 from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, known_systems, maybe_roll, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
@@ -334,6 +335,8 @@ READ_ONLY_SUBCOMMANDS: Dict[str, frozenset] = {
     # unit's vars are host-only (`!ent dump`).
     "template":   frozenset({"list", "show", "trash", "diff", "folders",
                              "usedby"}),
+    # player_data_visibility decides whose data a player may read.
+    "player":     frozenset({"list", "get"}),
     # team_data_visibility decides whose data a player may read.
     "team":       frozenset({"list", "get"}),
     "tile":       frozenset({"list", "info"}),
@@ -1163,6 +1166,12 @@ class CommandRegistry:
                        in _ELEVATED_BARE_READS)):
             # Full-reveal flag on a normally-open read -> host-gated.
             base = "host"
+        if base == "host" and name == "player" and len(words) > 2 \
+                and words[0].lower() in ("set", "add", "unset") \
+                and player_data.means_user(words[1], user) \
+                and player_data.is_own_path(m, words[2]):
+            # A player's own notes (player_own_paths, #710).
+            base = "all"
         if base == "host" and name == "foreach" and self._foreach_read_only(
                 args, m, user, roles):
             # A sweep whose every inner command is itself read-only carries no
@@ -1515,6 +1524,8 @@ class CommandRegistry:
         outer = (_RUN_DEPTH.get() == 1 and name.lower() != "as"
                  and not _AGAIN_ACTIVE.get())
         audit_token = _AUDIT_NOTES.set([]) if outer else None
+        if outer:
+            player_data.seen(mgr, ctx_user(ctx), ctx_user_name(ctx))
         # The tags this command stores, while a system of the server warns
         # about tags its vocabulary lacks (tag_vocabulary_mode).
         tags_token = (STORED_TAGS.set({}) if outer and _vocabulary_warns(mgr)
@@ -2023,6 +2034,8 @@ class CommandRegistry:
         # snapshot represents "the state to roll back to if you undo
         # this command".
         post_state = None
+        # The undo step's sequence, here and on the other matches reached.
+        m_seq, other_seqs = 0, {}
         hide_tok = FORMULA_TEXT_HIDDEN.set(text_hidden)
         try:
             post_state = await _settle_after(
@@ -2063,6 +2076,7 @@ class CommandRegistry:
                         hidden_label += _TRANSFER_OUT_MARK
                 snap_ = m_post.history.settle_command(
                     m_post, label, pre_state, by=_command_author())
+                m_seq = snap_.sequence
                 if hidden_label and hidden_label != label:
                     snap_.hidden_label = hidden_label
             else:
@@ -2156,9 +2170,11 @@ class CommandRegistry:
                     continue
                 changed = _changed_for_undo(
                     opre, om.to_dict(include_history=False), om)
-                om.history.settle_command(
+                step = om.history.settle_command(
                     om, _command_label(name, args), opre,
                     by=_command_author(), changed=changed)
+                if step is not None:
+                    other_seqs[omid] = step.sequence
                 if changed:
                     if om.has_watchers():
                         hide_tok = FORMULA_TEXT_HIDDEN.set(text_hidden)
@@ -2169,6 +2185,15 @@ class CommandRegistry:
                             await _flush_formula_log(ctx)
                         finally:
                             FORMULA_TEXT_HIDDEN.reset(hide_tok)
+        # What it wrote to player data (#710), held on the matches so far.
+        player_writes = False
+        if not _DRY_ACTIVE.get():
+            at = {pre_active_mid: m_seq} if m_seq else {}
+            for omid, sq in other_seqs.items():
+                at[omid] = sq
+            player_writes = _settle_players(mgr, at)
+            if player_writes is not None:
+                post_state = None
         # What the settling and the watchers held for the GM channel.
         for gm_match in mgr.matches.values():
             if (gm_match.held_says or gm_match.held_reminders) \
@@ -2180,10 +2205,32 @@ class CommandRegistry:
                              typed_args, jpre, jrng, jmine,
                              str(args[0]).lower() if args else "",
                              post_state, as_state=jstate[0],
-                             prefab_reads=preads)
+                             prefab_reads=preads,
+                             always=jm.id in (player_writes or ()))
         if jparent is not None:
             jparent.update(jmine)
         return result
+
+def _settle_players(mgr: MatchManager, seqs: Dict[str, int]
+                    ) -> Optional[Set[str]]:
+    """Apply the player-data writes waiting on the server's matches
+    (player_data.settle; a replay's change nothing, and its report says so).
+    The matches whose journal keeps the command for them, or None when
+    nothing waited."""
+    replay = ("rerun" if _RERUNNING.get() else
+              "replay" if _REPLAYING.get() is not None else "")
+    kept, notes, n = player_data.settle(mgr, seqs, replay)
+    skips = _REPLAY_SKIPS.get()
+    if replay and n and skips is not None \
+            and _PLAYER_WRITES_SKIPPED not in skips:
+        skips.append(_PLAYER_WRITES_SKIPPED)
+    for text in notes:
+        audit_note(text)
+    return kept if n else None
+
+
+_PLAYER_WRITES_SKIPPED = "writes to player data"
+
 
 def _release_holds(m: Optional[Match]) -> bool:
     """End the deaths `deal_damage(hold=True)` held outside an action
@@ -2345,8 +2392,10 @@ def _journal_command(mgr: MatchManager, ctx: ReplyContext, jm: Match,
                      done: set, sub: str,
                      post: Optional[Dict[str, Any]] = None,
                      as_state: bool = False,
-                     prefab_reads: Optional[Dict[str, Any]] = None) -> None:
-    """Journal a command that changed the channel's match `jm`: as the
+                     prefab_reads: Optional[Dict[str, Any]] = None,
+                     always: bool = False) -> None:
+    """Journal a command that changed the channel's match `jm` (`always`:
+    or what lives outside it, player data): as the
     command (replayable from the match, with the prefabs it read) or, for
     an undo / history restore / `!run` file, as the state it left."""
     post_m = mgr.matches.get(mid)
@@ -2359,7 +2408,7 @@ def _journal_command(mgr: MatchManager, ctx: ReplyContext, jm: Match,
         return          # a nested run journaled it / a replay copies its own
     if post is None or post_m is not jm:
         post = post_m.to_dict(include_history=False)
-    if (name, sub) not in _JOURNAL_ALWAYS \
+    if not always and (name, sub) not in _JOURNAL_ALWAYS \
             and not _differs_in_undo_state(jpre, post, JOURNAL_IGNORED):
         return
     # A typed command started every journal before it ran
@@ -2714,6 +2763,8 @@ async def persist_workspace(mgr: MatchManager, ctx: Optional[ReplyContext]) -> N
     for m in mgr.matches.values():
         if m.channel_follow:
             m.step_cameras()
+    # A click that ran outside a command may have left some waiting.
+    _settle_players(mgr, {})
     st = storage_of(mgr)
     handled = getattr(mgr, "_journal_handled", None)
     mgr._journal_handled = None
@@ -4547,6 +4598,7 @@ _CREATORS: Dict[str, Tuple[str, Tuple[str, ...]]] = {
     "map": ("new", ("set",)), "match": ("new", ("set",)),
     "system": ("new", ("set",)), "zone": ("new", ("add", "set", "def",
                                                   "define")),
+    "player": ("new", ("add", "set")),
     "prefab": ("save", ("set",)), "template": ("save", ("set",)),
     "history": ("save", ("set",)), "store": ("save", ("set",)),
 }
@@ -5609,7 +5661,7 @@ def _add_to_path(name: str, args: List[str]) -> Optional[str]:
     if at == 3 and at + 1 < len(args):
         if words[0] == "set_var" and name in ("ent", "corpse"):
             owner = args[1]
-        elif words[0] == "set" and name in ("team", "zone"):
+        elif words[0] == "set" and name in ("team", "zone", "player"):
             owner = f"{name}:{args[1]}"
         elif words == ["var", "set"] and name == "match":
             owner = "match"
@@ -5770,6 +5822,11 @@ def _changed_for_undo(pre: Dict[str, Any], post: Dict[str, Any],
     secret reminder, a private say), or, for the match `m` whose undos keep
     the channel bindings (undo_channel_bindings_mode), a `!match bind`: an
     undo of it said it was undone and changed nothing."""
+    if post.get("player_writes"):
+        # A player's own notes (#710) are no step of the match.
+        if any(op[player_data.MARK] != "own" for op in post["player_writes"]):
+            return True
+        post = {k: v for k, v in post.items() if k != "player_writes"}
     skip = _NOT_UNDO_STATE + tuple(
         k for k in ("held_reminders", "held_says")
         if len(post.get(k) or []) < len(pre.get(k) or [])
@@ -10510,6 +10567,10 @@ def _wipe_blockers(mgr: MatchManager, scope: str) -> List[str]:
             out.append("templates " + ", ".join(
                 f"`{n}`" for n in by_name(mgr.templates))
                 + " (`!template remove <name>`)")
+        if mgr.player_data:
+            out.append("player data of " + ", ".join(
+                f"`{r['name']}`" for r in mgr.player_data.values())
+                + " (`!player remove <player>`)")
         if mgr.prefabs:
             out.append("prefabs " + ", ".join(
                 f"`{n}`" for n in by_name(mgr.prefabs))
@@ -10547,7 +10608,7 @@ def _wipe_lost_systems(mgr: MatchManager, path: str) -> List[str]:
         "against its limit. `!server wipe matches|all` (server "
         "administrators) deletes every match — `all` also resets the game "
         "systems to a fresh `default` and empties the saves folder and the "
-        "entity templates; sprites are kept. It asks you to type a confirmation phrase naming the "
+        "entity templates and the player data; sprites are kept. It asks you to type a confirmation phrase naming the "
         "server within 2 minutes; the wiped data is kept 24 hours, and "
         "`!server wipe undo` brings it back. Only runs typed on its own. "
         "`!server perms` lists which roles hold which capabilities "
@@ -10616,8 +10677,8 @@ async def server_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         what = ("every match on this server (with their undo history)"
                 if action == "matches" else
                 "every match, every game system (back to a fresh `default`), "
-                "every file in the saves folder, every entity template and "
-                "every prefab (sprites stay)")
+                "every file in the saves folder, every entity template, "
+                "every prefab and all player data (sprites stay)")
         return await ctx.send(
             f"⚠️ This deletes {what}. Channels will show no match. The data "
             f"is kept for 24 hours (`!server wipe undo`).\nTo go ahead, type "
@@ -10651,14 +10712,16 @@ async def server_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             mgr.default_system_per_channel = {}
             mgr.templates = {}
             mgr.prefabs = {}
+            mgr.player_data = {}
             for lib in ("templates", "prefabs"):
                 mgr.lib_reset(lib)
         audit_note(f"wiped {scope}")
         tail = ("Changed your mind? `!server wipe undo` within 24 hours."
                 if st is not None else
                 "This bot keeps nothing on disk, so it can't be undone.")
-        what = f"{n} match(es)" + (", the game systems, the saves folder "
-                                   "and the templates and prefabs"
+        what = f"{n} match(es)" + (", the game systems, the saves folder, "
+                                   "the player data and the templates and "
+                                   "prefabs"
                                    if scope == "all" else "")
         return await ctx.send(f"🧹 Wiped {what}. {tail}")
     if action == "undo":
@@ -10687,7 +10750,8 @@ async def server_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         audit_note(f"undid the wipe ({scope})")
         return await ctx.send(
             f"♻️ Undid the wipe ({scope}): {len(mgr.matches)} match(es) "
-            f"back" + (", with the game systems, saves and templates"
+            f"back" + (", with the game systems, saves, templates and "
+                       "player data"
                        if scope == "all" else "") + ".")
     return await _help_fallback(ctx, ["server", "wipe"], args[1])
 
@@ -10964,8 +11028,8 @@ _BACKUP_ROWS = 25
 registry.annotate_sub("server", "backups",
                       usage="!server backups [[file] | restore <n>]",
                       desc="The dated copies of this server's critical files "
-                           "(systems, workspace, system undo history, audit "
-                           "log), taken each time one changes and kept for "
+                           "(systems, workspace, player data, system undo "
+                           "history, audit log), taken each time one changes and kept for "
                            "the days the bot owner sets (server_backup_days, "
                            "server_backup_count), numbered per file, newest "
                            "first. `restore <n>` puts systems.json copy n "
@@ -11403,6 +11467,7 @@ _SPACED_EQUALS = {root: re.compile(
     "ent": r"(?:set_var|group\s+set)\s+\S+\s+",
     "match": r"var\s+set\s+", "map": r"var\s+set\s+",
     "team": r"set\s+\S+\s+", "zone": r"set\s+\S+\s+",
+    "player": r"""set\s+(?:"[^"]*"|\S+)\s+""",
     "system": r"set\s+\S+\s+", "defvar": r"add\s+"}.items()}
 # More than one of them (`mana = 5 rage = 3`): _pair_writes reads the words.
 _SPACED_PAIRS = re.compile(
@@ -17591,6 +17656,10 @@ async def _match_replay(ctx: ReplyContext, args: List[str],
     finally:
         _REPLAYING.reset(replaying)
         _REPLAY_SKIPS.reset(skips_token)
+    if _PLAYER_WRITES_SKIPPED in skips:
+        skips.remove(_PLAYER_WRITES_SKIPPED)
+        out.append("Left the player data alone: the recorded game changed "
+                   "it already.")
     if skips:
         out.append("Left the prefab library alone: skipped "
                    + ", ".join(dict.fromkeys(skips)) + ".")
@@ -18183,7 +18252,8 @@ async def _rerun_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                 skipped.append(f"#{n} `!{' '.join(toks)}`"[:80]
                                + " (needs another match)")
                 continue
-            bad = await _rerun_one(ctx, mgr, mid, nm, one, toks)
+            bad = await _rerun_one(ctx, mgr, mid, nm, one, toks,
+                                   (e.get("prefabs") or {}).get("players"))
             ran += 1
             if bad is not None:
                 refused.append(f"#{n} `!{' '.join(toks)}`"[:90] + " → "
@@ -18193,11 +18263,12 @@ async def _rerun_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
 
 
 async def _rerun_one(ctx: ReplyContext, mgr: MatchManager, mid: str,
-                     nm: Match, e: Dict[str, Any],
-                     toks: List[str]) -> Optional[str]:
+                     nm: Match, e: Dict[str, Any], toks: List[str],
+                     players: Any = None) -> Optional[str]:
     """Run one journaled command on the match a rerun rebuilds, as its
-    author in its channel, with the dice as they stood. The first refusal
-    or crash line it answered, else None."""
+    author in its channel, with the dice as they stood and the player data
+    it read then (`players`, #710). The first refusal or crash line it
+    answered, else None."""
     rng = e.get("rng")
     if isinstance(rng, list) and len(rng) >= 2:
         _replay_rng(nm, rng[:2])
@@ -18219,6 +18290,7 @@ async def _rerun_one(ctx: ReplyContext, mgr: MatchManager, mid: str,
         if isinstance(roles, list) else ()
     cache_token = PARTIAL_CACHE.set({})
     once_token = WARNED_ONCE.set(set())
+    pf_token = PREFAB_REPLAY.set({"players": players} if players else None)
     ab_token = APPROVED_BY.set(
         str(e["approved_by"]) if e.get("approved_by") else None)
     # An approved menu's pick (L130) ran unasked as its picker.
@@ -18231,6 +18303,7 @@ async def _rerun_one(ctx: ReplyContext, mgr: MatchManager, mid: str,
     finally:
         MENU_APPROVAL.reset(ma_token)
         APPROVED_BY.reset(ab_token)
+        PREFAB_REPLAY.reset(pf_token)
         PARTIAL_CACHE.reset(cache_token)
         WARNED_ONCE.reset(once_token)
     return next((r for r in rctx.replies
@@ -27891,7 +27964,8 @@ _ENT_CORPSE_SUBS = frozenset({"info", "get", "set_var", "unset_var", "tp",
                               "var_add", "clear_var", "var_move",
                               "var_copy"})
 # The `!ent` container commands that take a store in a unit's place (#436:
-# `team:<t>`, `group:<name>`, `zone:<name>`, `map:<name>`, `match`).
+# `team:<t>`, `group:<name>`, `zone:<name>`, `map:<name>`, `player:<name>`,
+# `match`).
 _ENT_STORE_SUBS = frozenset({"var_add", "clear_var", "var_move", "var_copy"})
 
 
@@ -27911,6 +27985,11 @@ def _ent_store_end(ctx: ReplyContext, m: "Match", token: Any
             raise NotFound(f"Zone '{name}' not found.")
     elif kind == "map" and name not in m.maps:
         raise NotFound(f"Map `{name}` not found.")
+    elif kind == "player":
+        uid = player_data.resolve(m, name)
+        if not player_data.readable(m, uid, ME_USER.get(),
+                                    _player_host(ctx, m)):
+            raise VTTError(player_data.not_readable(m))
     elif kind == "team" and not _team_data_readable(ctx, m, name):
         raise VTTError(f"team `{name}`'s data is hidden from this channel.")
     elif kind == "group" and (name not in m.groups or
@@ -33909,7 +33988,13 @@ def _restore_snapshot(mgr: MatchManager, mid: str, snapshot: Snapshot,
     # Transfer history pointer first so the truncate below targets the
     # same object we just attached to the new match.
     new_match.history = old.history
+    # What the undone commands changed in player data (#710), read before
+    # the truncation joins changes no snapshot tells apart any more.
+    people = new_match.history.take_player_log(snapshot.sequence)
     new_match.history.truncate_after(snapshot)
+    people_notes = player_data.take_back(new_match, people)
+    if notes is not None:
+        notes.extend(people_notes)
     # The approval queue is runtime-only (never in a snapshot), so a fresh
     # Match would silently DROP every queued player request on an undo. It
     # would also restart request ids at r1, and a Discord Approve button
@@ -34113,9 +34198,11 @@ def _check_overwrite(full: str, shown: str, overwrite: bool) -> None:
 
 
 def _bindings_suffix(notes: List[str]) -> str:
-    sides = (_TRANSFER_UNDO_NOTE, _EVENT_UNDO_NOTE)
-    warn = [n for n in notes if n in sides]
-    rest = [n for n in notes if n not in sides]
+    def side(n: str) -> bool:
+        return n in (_TRANSFER_UNDO_NOTE, _EVENT_UNDO_NOTE) or n.startswith(
+            (player_data.TAKEN_BACK, player_data.LEFT_ALONE))
+    warn = [n for n in notes if side(n)]
+    rest = [n for n in notes if not side(n)]
     return ((" Channels: " + "; ".join(rest) + ".") if rest else "") + \
         "".join("\n" + w for w in warn)
 
@@ -34708,7 +34795,8 @@ def _undo_changes_nothing(ctx, m: Match, snap: Snapshot) -> bool:
             "now", "undo", _diff_rule_text(ctx, m))
     except Exception:
         return False
-    return "(no differences)" in lines
+    return "(no differences)" in lines \
+        and not player_data.back_lines(m, snap.sequence)
 
 
 async def _offer_further(ctx, m: Match, kind: str, n: int,
@@ -34775,6 +34863,9 @@ async def _undo_preview(ctx, m: Match, snap: Snapshot, what: str):
                 f"(nothing restored yet):")
     if snap.note:
         lines.insert(1, f"📝 {snap.note}")
+    people = player_data.back_lines(m, snap.sequence)
+    if people:
+        lines = [ln for ln in lines if ln != "(no differences)"] + people
     lines[1:1] = (_authors_line(m, snap.sequence, None, undone=True)
                   + _reason_lines(m, snap.sequence))
     later = sum(1 for x in (m.history.round_saves + m.history.turn_saves
@@ -34958,7 +35049,7 @@ def _diff_entity(eid: str, ea: Dict[str, Any], eb: Dict[str, Any],
 _DIFF_SKIP_KEYS = frozenset({
     "round_number", "active_index", "turn_order", "rules", "entities",
     "global_passives", "groups", "group_data", "maps", "map_order", "vars",
-    "team_data", "var_shares",
+    "team_data", "var_shares", "player_writes",
     "outcome", "event_log", "turns_elapsed", "turn_vacated", "round_started",
     "rng_seed", "rng_pos", "round_acted", "turn_order_dirty",
     "extra_turns", "extra_turn", "side_key", "side_units", "side_skipped",
@@ -35227,6 +35318,7 @@ def _format_snapshot_diff(snap_a: Snapshot, snap_b: Snapshot,
     if td:
         lines.append("- Team data:")
         lines.extend(td)
+    lines.extend(player_data.waiting_lines(sb.get("player_writes")))
     # Global passives.
     gp_changes = _diff_named("global passive", sa.get("global_passives") or {},
                              sb.get("global_passives") or {})
@@ -35560,7 +35652,8 @@ registry.annotate_sub(
     desc=(
         "Save this server's matches, game systems and channel bindings to a "
         "JSON file in its saves folder (plain names only; server "
-        "administrators). Each server has its own folder. By default "
+        "administrators); saved templates, prefabs and player data aren't "
+        "in it. Each server has its own folder. By default "
         "excludes per-match autosave history (which can be large); pass "
         "`include_history=yes` to bundle the round/turn/command/manual "
         "saves for full campaign backup."
@@ -36437,6 +36530,8 @@ def _store_clamp_hidden(ctx: ReplyContext, m: "Match",
     """V44: a store clamp on a path the reader may not read: a zone's
     private data path, or a match / map var path for a non-host."""
     kind, name = ref
+    if kind == "player":
+        return True
     if kind in ("match", "map"):
         return not _acts_as_host(ctx, m)
     if kind == "zone":
@@ -48695,6 +48790,198 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     return await _help_fallback(ctx, ["team"], args[0] if args else None)
 
 
+_PLAYER_SHOWN = 4           # values `!player list` shows per player
+
+
+def _player_host(ctx: ReplyContext, m: Optional[Match]) -> bool:
+    """Whether the caller reads and writes every player's data: a host of
+    the channel's match; with no match there, an administrator or a holder
+    of the `gm` capability."""
+    if m is not None:
+        return ctx_is_admin(ctx) or _acts_as_host(ctx, m)
+    return ctx_is_admin(ctx) or ctx_can(ctx, "gm")
+
+
+def _player_line(data: Dict[str, Any]) -> str:
+    """A player's data on one line of `!player list`."""
+    items = list(_hide_formula_fields(data).items())
+    out = [f"{k} {brief_value(v, 40)}" for k, v in items[:_PLAYER_SHOWN]]
+    if len(items) > _PLAYER_SHOWN:
+        out.append(f"+{len(items) - _PLAYER_SHOWN} more")
+    return ", ".join(out) or "nothing yet"
+
+
+@registry.command(
+    "player",
+    usage="!player <get|set|add|unset|list|new|remove> ...",
+    desc=(
+        "What belongs to a person and outlives their characters and "
+        "matches (hero points, a win count, preferences, notes), kept for "
+        "the whole server. A player is named by the name shown, an @mention, "
+        "the user id, or `me`. Formulas reach the same data with the var "
+        "functions: `var_get('player:ana', 'hero_points', 0)`, "
+        "`var_add('player:me', 'wins', 1)`, `player:me` being whoever typed "
+        "the command. Hosts read and write everyone's; players read their "
+        "own (player_data_visibility) and write the paths "
+        "player_own_paths names (`notes`) without a host's approval. "
+        "Undoing a command takes back what it changed here."
+    ),
+)
+async def player_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
+    if not args:
+        title, body = registry.help_for(["player"])
+        return await ctx.send(f"**{title}**\n{body}")
+    mid = mgr.active_by_channel.get(ctx.channel_key)
+    m = mgr.matches.get(mid) if mid is not None else None
+    sub = args[0].lower()
+    host, me = _player_host(ctx, m), ME_USER.get()
+
+    if sub == "list":
+        path = args[1] if len(args) > 1 else ""
+        rows = []
+        for uid, name in by_name(player_data.records(mgr, m).items(),
+                                 key=lambda kv: kv[1]):
+            if not player_data.readable(m, uid, me, host):
+                continue
+            who = f"- `{name}`" + (f" ({uid})" if host and uid != name
+                                   else "")
+            if path:
+                found, v = player_data.read(m, uid, path)
+                if found:
+                    num = v if isinstance(v, (int, float)) \
+                        and not isinstance(v, bool) else None
+                    rows.append((num is None, -(num or 0), f"{who}: "
+                                 + brief_value(_hide_formula_at(path, v), 80)))
+            else:
+                rows.append((False, 0, f"{who}: " + _player_line(
+                    player_data.root(m, uid))))
+        if path:
+            rows.sort(key=lambda r: r[:2])
+        if not rows:
+            if not player_data.readable(m, me or "", me or "", host):
+                raise VTTError(player_data.not_readable(m))
+            return await ctx.send(
+                f"No player you can read has a `{path}`." if path else
+                "No player data yet." if host else
+                "You have no player data yet.")
+        return await ctx.send("\n".join(
+            [f"**Player data{f': {path}' if path else ''}**"]
+            + [r[2] for r in rows]))
+
+    if sub == "get":
+        uid = player_data.resolve(m, args[1] if len(args) > 1 else "me")
+        if not player_data.readable(m, uid, me, host):
+            raise VTTError(player_data.not_readable(
+                m, "`!player get me` shows your own."))
+        name = player_data.name_of(mgr, m, uid)
+        path = args[2] if len(args) > 2 else ""
+        if not path:
+            data = player_data.root(m, uid)
+            if not data:
+                return await ctx.send(f"player `{name}` has no data.")
+            shown = json.dumps(_hide_formula_fields(data), indent=2,
+                               sort_keys=True, ensure_ascii=False)
+            return await ctx.send(f"**player `{name}`**\n```json\n{shown}\n"
+                                  f"```")
+        found, v = player_data.read(m, uid, path)
+        if not found:
+            return await ctx.send(f"player `{name}`.{path} is unset.")
+        return await ctx.send(f"player `{name}`.{path} = "
+                              f"{_hide_formula_at(path, v)!r}")
+
+    need = {"set": 4, "add": 4, "unset": 3, "new": 2, "remove": 2}.get(sub)
+    if need is None:
+        return await _help_fallback(ctx, ["player"], args[0])
+    if await return_help_if_not_enough_args(ctx, args, need, "player", sub):
+        return
+    path = args[2] if len(args) > 2 else ""
+    uid = None if sub == "new" else player_data.resolve(m, args[1])
+    # One of the caller's own paths: theirs to write, and no undo step of
+    # the match (a host's `!undo` would take back somebody's note).
+    own = uid is not None and uid == me and player_data.is_own_path(m, path)
+    # With a match the access gate decided who may.
+    if m is None and not host and not own:
+        raise VTTError("With no match in this channel, only an administrator "
+                       "writes player data (your own "
+                       + ", ".join(f"`{p}`" for p in
+                                   player_data.own_paths(m)) + " aside).")
+    mark = "own" if own else "typed"
+    if sub == "new":
+        uid, name, fresh = player_data.add_record(m, " ".join(args[1:]))
+        shown = f'"{name}"' if " " in name else name
+        reply = (f"👤 `{name}` has player data now: `!player set "
+                 f"{shown} <path> <value>`, "
+                 f"`player:{name}` in formulas." if fresh else
+                 f"`{name}` has player data already.")
+    elif sub == "remove":
+        name = player_data.name_of(mgr, m, uid)
+        if not player_data.remove_record(m, uid):
+            raise NotFound(f"player `{name}` has no data.")
+        reply = f"Removed player `{name}`'s data." + (
+            "" if m is not None else " There is no match in this channel, so "
+            "`!undo` can't bring it back.")
+    elif sub == "unset":
+        name = player_data.name_of(mgr, m, uid)
+        if not player_data.delete(m, args[1], path, mark):
+            raise NotFound(f"player `{name}` has no `{path}`.")
+        reply = f"Cleared player `{name}`.{path}."
+    else:
+        name = player_data.name_of(mgr, m, uid)
+        found, was = player_data.read(m, args[1], path)
+        if sub == "set":
+            value = _parse_scalar(" ".join(args[3:]), path)
+        else:
+            delta = _parse_scalar(args[3])
+            if isinstance(delta, bool) or not isinstance(delta, (int, float)):
+                raise VTTError(f"`{args[3]}` isn't a number to add.")
+            if found and (isinstance(was, bool)
+                          or not isinstance(was, (int, float))):
+                raise VTTError(f"player `{name}`.{path} is "
+                               f"{brief_value(was)}, not a number.")
+            value = (was if found else 0) + delta
+        if own and not host:
+            player_data.check_own_size(m, uid, path, value)
+        value = player_data.write(m, args[1], path, value, mark)
+        reply = f"player `{name}`.{path} = {value!r}" + (
+            f" (was {brief_value(was, 40)})"
+            if found and not same_value(was, value) else "")
+    # A write with no match to hold it is done already.
+    notes, mgr._player_notes = mgr._player_notes, []
+    for n in notes:
+        audit_note(n)
+    return await ctx.send(reply)
+
+
+registry.annotate_sub(
+    "player", "get", usage="!player get [<player>] [<path>]",
+    desc="A player's data (your own without a name), or one value of it.")
+registry.annotate_sub(
+    "player", "set", usage="!player set <player> <path> <value ...>",
+    desc=("Write a value (a number, `true`, JSON, else text): `!player set "
+          "ana hero_points 3`. The record is made with the first write. A "
+          "player writes their own `notes` (player_own_paths, up to "
+          "player_own_limit characters) without a host's approval: `!player "
+          "set me notes owes Bram 20 gold`."))
+registry.annotate_sub(
+    "player", "add", usage="!player add <player> <path> <number>",
+    desc="Add to a number (0 when unset).")
+registry.annotate_sub(
+    "player", "unset", usage="!player unset <player> <path>",
+    desc="Delete one value.")
+registry.annotate_sub(
+    "player", "list", usage="!player list [<path>]",
+    desc=("Every player whose data you may read, or one value of each, the "
+          "highest number first: `!player list wins`."))
+registry.annotate_sub(
+    "player", "new", usage="!player new <name ...>",
+    desc=("Start a record for someone who hasn't typed a command since the "
+          "bot started: an @mention, or a name (a person at a table played "
+          "from one screen)."))
+registry.annotate_sub(
+    "player", "remove", usage="!player remove <player>",
+    desc="Delete a player's record with everything in it.")
+
+
 @registry.command(
     "eval",
     raw_args=True,
@@ -54887,7 +55174,7 @@ _UNSET_WORDS = ("unset", "del", "delete", "rm", "remove")
 for _root in ("alias", "func", "history", "macro", "map", "match", "prefab",
               "template", "status", "system", "table", "watch", "ent", "part",
               "passive", "gpassive", "defpassive", "clamp", "gclamp",
-              "defvar", "corpse", "zone", "host", "selector"):
+              "defvar", "corpse", "zone", "host", "selector", "player"):
     for _alias in _REMOVE_ALIASES:
         _SUB_ALIASES[(_root, _alias)] = "remove"
 for _root, _canon, _aliases in (
@@ -54910,6 +55197,7 @@ for _root, _canon, _aliases in (
         ("watch", "remove", ("del", "rm")),
         ("macro", "remove", ("del", "rm")),
         ("team", "clear", ("del",)),
+        ("player", "unset", ("clear",)),
         # A definition's fields under the names `!status info` shows.
         ("status", "maxlevel", ("max_level",)),
         ("status", "maxduration", ("max_duration",)),

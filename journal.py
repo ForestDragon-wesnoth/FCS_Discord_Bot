@@ -366,6 +366,9 @@ def prefab_reads(j: Journal, reads: Dict[str, Any]) -> Dict[str, Any]:
         held.add(h)
     if data:
         out["data"] = data
+    if reads.get("players"):
+        # The player data it read (#710), as the command found it.
+        out["players"] = copy.deepcopy(reads["players"])
     return out
 
 
@@ -398,4 +401,6 @@ def replay_prefabs(e: Dict[str, Any], seen: Dict[str, Any]
             out["data"][name] = d["data"]
         elif isinstance(d, dict) and d.get("hash") in seen:
             out["data"][name] = seen[d["hash"]]
+    if isinstance(rec.get("players"), dict):
+        out["players"] = rec["players"]
     return out

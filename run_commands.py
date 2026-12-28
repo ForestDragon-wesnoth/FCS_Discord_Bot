@@ -208,6 +208,12 @@ system alias def default zed "ent hp"
 system tags add default hot "warm"
 system labels set default mana Mana
 system schema set default mana int
+player new Ana
+player set Ana wins 2
+player set me kit.potions 1
+player set me notes mine
+gpassive add pts on_death "var_add('player:Ana', 'kills', 1)"
+gpassive add hits on_damage_taken "var_add('player:me', 'kit.hits', 1)"
 turn next
 ent hp gob 3
 '''
@@ -306,6 +312,9 @@ def usage_forms(only: Optional[str]) -> List[Tuple[str, tuple]]:
     return out
 
 
+PLAYERS = "the player data"
+
+
 def picture(mgr: Any) -> Dict[str, str]:
     """What a refused command must leave alone, in pieces."""
     out = {f"match `{mid}`": logic.state_text(
@@ -314,6 +323,7 @@ def picture(mgr: Any) -> Dict[str, str]:
         {k: s.to_dict() for k, s in mgr.systems.items()}, default=str)
     out["the templates"] = json.dumps(mgr.templates, default=str)
     out["the prefabs"] = json.dumps(mgr.prefabs, default=str)
+    out[PLAYERS] = json.dumps(mgr.player_data, default=str)
     return out
 
 
@@ -534,14 +544,19 @@ class Board:
         if line[1:].split(" ", 1)[0] in NO_UNDO or key not in before:
             return
 
-        def kept(text: str) -> Dict[str, Any]:
-            return {k: v for k, v in json.loads(text).items()
-                    if k not in journal.HASH_IGNORED}
-        want = kept(before[key])
-        if kept(after[key]) == want:
+        def kept(pic: Dict[str, str]) -> Dict[str, Any]:
+            out = {k: v for k, v in json.loads(pic.get(key, "{}")).items()
+                   if k not in journal.HASH_IGNORED}
+            # A player's own notes are no step of the match (#710).
+            out[PLAYERS] = {
+                uid: {k: v for k, v in rec["data"].items() if k != "notes"}
+                for uid, rec in json.loads(pic[PLAYERS]).items()}
+            return out
+        want = kept(before)
+        if kept(after) == want:
             return
         await self.run("!undo command 1 confirm")
-        got = kept(picture(self.mgr).get(key, "{}"))
+        got = kept(picture(self.mgr))
         if got != want:
             self.report(line, "`!undo command 1` gives another state than "
                               "before it: " + _difference(want, got))

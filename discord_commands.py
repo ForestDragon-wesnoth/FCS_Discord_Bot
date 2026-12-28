@@ -9,7 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 import completion
-from logic import MatchManager, Workspaces
+from logic import CURRENT_WORKSPACE, MatchManager, Workspaces
 import sprite_files
 import vtt_commands
 from vtt_commands import registry, run_approved_request
@@ -2361,6 +2361,16 @@ def _rules_mark(m) -> int:
 
 
 async def _refresh_boards(mgr: MatchManager, match_id: Optional[str]) -> None:
+    """_redraw_boards with the server set as in a command: what a board
+    shows may follow its player data or templates."""
+    token = CURRENT_WORKSPACE.set(mgr)
+    try:
+        await _redraw_boards(mgr, match_id)
+    finally:
+        CURRENT_WORKSPACE.reset(token)
+
+
+async def _redraw_boards(mgr: MatchManager, match_id: Optional[str]) -> None:
     """Edit this server's boards in place after a command or a click that
     ran on match `match_id`: the boards of that match, of every other match
     changed since the last refresh (a transfer into one, a command that

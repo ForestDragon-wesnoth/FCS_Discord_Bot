@@ -86,7 +86,8 @@ _NEW_NAME = {("ent", "add", "id"), ("match", "new", "id"),
              ("system", "new", "name"), ("zone", "new", "name"),
              ("status", "def", "name"), ("ent", "add", "name"),
              ("part", "add", "name"), ("part", "segment", "name"),
-             ("prefab", "save", "name"), ("prefab", "import", "name")}
+             ("prefab", "save", "name"), ("prefab", "import", "name"),
+             ("player", "new", "name")}
 _DIRECTIONS = sorted(logic.ALLOWED_DIRECTIONS)
 _REGIONS = sorted(logic.Match._PART_REGIONS)
 # A runaway guard for the grammar walk (usage strings are small; this only
@@ -420,13 +421,51 @@ def _store_names(mgr, m, ctx) -> List[str]:
     return ([f"team:{t}" for t in _teams(mgr, ctx)]
             + [f"group:{g}" for g in _group_names(m, ctx)]
             + [f"zone:{z}" for z in _zones(m, ctx)]
-            + [f"map:{n}" for n in _map_names(m, ctx)] + ["match"])
+            + [f"map:{n}" for n in _map_names(m, ctx)]
+            + [f"player:{p}" for p in _players(mgr, m, ctx)] + ["match"])
+
+
+def _players(mgr, m, ctx) -> List[str]:
+    """The names of the players whose data the caller may read (#710), and
+    for a host everyone who typed a command since the start; `me` first."""
+    import player_data
+    from vtt_commands import _player_host, ctx_user
+    host, user = _player_host(ctx, m), ctx_user(ctx)
+    pool = player_data.known(mgr, m) if host else player_data.records(mgr, m)
+    return ["me"] + by_name(n for u, n in pool.items() if u != user
+                            and player_data.readable(m, u, user, host))
+
+
+def _player_rows(mgr, m, ctx, word: str) -> List[str]:
+    """The paths any of the readable players' data holds (`!player list
+    <path>`)."""
+    out: Dict[str, None] = {}
+    for name in _players(mgr, m, ctx):
+        out.update(dict.fromkeys(_player_paths(mgr, m, ctx, name, word)))
+    return list(out)
+
+
+def _player_paths(mgr, m, ctx, token: str, word: str) -> List[str]:
+    """The paths of a player's data the caller may read."""
+    import player_data
+    from vtt_commands import _player_host, ctx_user
+    user = ctx_user(ctx)
+    uid = user if token.lower() == "me" else player_data.find(
+        mgr, m, token)[0]
+    if uid is None or not player_data.readable(m, uid, user,
+                                               _player_host(ctx, m)):
+        return []
+    rec = mgr.player_data.get(uid)
+    return _var_paths(rec["data"] if rec is not None else None, word)
 
 
 def _store_paths(m, ctx, ref: Tuple[str, str], reader: Any,
                  word: str) -> List[str]:
     """The data paths of a store this caller may read."""
     kind, name = ref
+    if kind == "player":
+        return _player_paths(logic.CURRENT_WORKSPACE.get(), m, ctx, name,
+                             word)
     if kind == "team":
         pov = _view(m, ctx)
         vis = str(m.rules.get("team_data_visibility", "own"))
@@ -583,6 +622,10 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         # team's data (team_data_visibility), no match vars (a host's
         # read), the data of zones it can see.
         pov = _view(m, ctx)
+        if root == "player":
+            own = _player_paths(mgr, m, ctx, binds.get("player", ""), word)
+            return own or (_player_rows(mgr, m, ctx, word)
+                           if sub == "list" else [])
         if root == "team" and m is not None:
             return _store_paths(m, ctx, ("team", binds.get("team", "")),
                                 None, word)
@@ -725,6 +768,8 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         return by_name(set(function_reference()) | own)
     if slot == "team":
         return _teams(mgr, ctx)
+    if slot == "player":
+        return _players(mgr, m, ctx)
     if slot == "group":
         return _group_names(m, ctx)
     if slot in ("when", "hook_name"):
@@ -992,7 +1037,7 @@ _KIND_SLOTS = {"name", "template", "template_ref", "partial", "system", "map",
 # four (L151): a new one completed from the general name pool (unit and
 # system names where a number or a status goes) until someone noticed.
 _CASE_SLOTS = {"action", "capability", "dest_eid", "holder", "other",
-               "picture", "place", "reaction", "request id", "shape", "status", "var_path",
+               "picture", "place", "player", "reaction", "request id", "shape", "status", "var_path",
                "zone_def"}
 
 

@@ -875,10 +875,12 @@ class GuiApp:
         """The scene of map `mp` as team `pov` sees it (None = all of it)."""
         # A redraw is a read: its formulas may not write (L70).
         from formula import READ_ONLY_EVAL
-        from logic import VAR_READER, VarReader
+        from logic import CURRENT_WORKSPACE, VAR_READER, VarReader
         options.setdefault("legend", bool(getattr(m, "map_legend_enabled",
                                                   False)))
         rtoken = READ_ONLY_EVAL.set("map")
+        # What it shows may follow the server's player data or templates.
+        wtoken = CURRENT_WORKSPACE.set(self.mgr)
         # Under a team's view a private var (a unit's `legend` label) stays
         # unread, as in the `!map` reply.
         vtoken = VAR_READER.set(VarReader(team=pov, host=host)
@@ -887,6 +889,7 @@ class GuiApp:
             return m.render_scene(pov_team=pov, mp=mp, **options)
         finally:
             VAR_READER.reset(vtoken)
+            CURRENT_WORKSPACE.reset(wtoken)
             READ_ONLY_EVAL.reset(rtoken)
 
     def follow(self, m, mp, pov) -> Optional[tuple]:

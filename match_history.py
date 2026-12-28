@@ -48,6 +48,7 @@ Key invariants:
 from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, List, Optional, Tuple, TYPE_CHECKING
+from bisect import bisect_right
 import datetime
 import json
 import re
@@ -803,6 +804,14 @@ class MatchHistory:
     _defs_seen: Optional[Dict[str, Dict[str, Any]]] = field(
         default=None, repr=False, compare=False)
 
+    # What the match's commands changed in player data (#710), oldest
+    # first: {"seq": the newest snapshot's sequence as it was written, "uid",
+    # "path", "had", "old", "has", "new"}. An undo to a snapshot takes back
+    # the changes from its sequence on (player_data.take_back). Entries are
+    # never changed in place. Left out of to_dict: a copy of the match (a
+    # clone, a saved server) must not take them back a second time.
+    player_log: List[Dict[str, Any]] = field(default_factory=list)
+
     # The newest autosave's state, (sequence, state), kept in memory so the
     # next autosave's diff needs no read back (runtime-only).
     _tail: Optional[Tuple[int, Dict[str, Any]]] = field(
@@ -1105,6 +1114,50 @@ class MatchHistory:
         snap.label, snap.by = cmd_label, by
         return snap
 
+    # ---- player data (#710) ----
+    def note_player_change(self, change: Dict[str, Any]) -> None:
+        self.player_log.append(change)
+        self._trim_player_log()
+
+    def take_player_log(self, seq: int) -> List[Dict[str, Any]]:
+        """The changes since the snapshot of sequence `seq`, newest first,
+        taken out of the log."""
+        got = [c for c in self.player_log if c["seq"] >= seq]
+        self.player_log = [c for c in self.player_log if c["seq"] < seq]
+        return got[::-1]
+
+    def _trim_player_log(self) -> None:
+        """Forget the changes no snapshot kept could take back, and join
+        those of one path that every undo takes back together, so the log
+        follows the snapshots kept and the paths written."""
+        if not self.player_log:
+            return
+        seqs = sorted(s.sequence for s in self.all_snapshots())
+        out: List[Tuple[int, Dict[str, Any]]] = []
+        for c in self.player_log:
+            at = bisect_right(seqs, c["seq"])
+            if not at:
+                continue
+            for i in range(len(out) - 1, -1, -1):
+                was_at, was = out[i]
+                if was_at != at:
+                    i = -1
+                    break
+                if was["uid"] != c["uid"]:
+                    continue
+                if was["path"] == c["path"]:
+                    out[i] = (at, {**was, "has": c["has"], "new": c["new"]})
+                    break
+                if _logic._paths_touch(was["path"], c["path"]) \
+                        or not (was["path"] and c["path"]):
+                    i = -1
+                    break
+            else:
+                i = -1
+            if i < 0:
+                out.append((at, c))
+        self.player_log = [c for _at, c in out]
+
     def save_manual(self, match: "Match", name: str) -> Snapshot:
         """Create or overwrite a named manual save. Overwriting is
         intentional — users can iterate on a single bookmark name."""
@@ -1226,6 +1279,7 @@ class MatchHistory:
                            + len(self.command_saves)
                            + len(self.hidden_bases)):
             self._relink(before)
+            self._trim_player_log()
 
     def _prune_rounds(self, match: "Match") -> None:
         before = self.autosaves()
@@ -1306,7 +1360,8 @@ class MatchHistory:
         (`!dry`, `!batch strict`, an action) takes one before it runs."""
         return (self._turn_index, list(self.round_saves),
                 list(self.turn_saves), list(self.command_saves),
-                dict(self.manual_saves), list(self.hidden_bases))
+                dict(self.manual_saves), list(self.hidden_bases),
+                list(self.player_log))
 
     def rewind(self, mark: Tuple[Any, ...]) -> None:
         """Back to `mark` (mark()): the snapshots recorded during work that
@@ -1315,9 +1370,10 @@ class MatchHistory:
         and the turn counter goes back. The sequence counter keeps counting,
         so no number is reused."""
         (self._turn_index, self.round_saves, self.turn_saves,
-         self.command_saves, self.manual_saves, self.hidden_bases) = (
+         self.command_saves, self.manual_saves, self.hidden_bases,
+         self.player_log) = (
             mark[0], list(mark[1]), list(mark[2]), list(mark[3]),
-            dict(mark[4]), list(mark[5]))
+            dict(mark[4]), list(mark[5]), list(mark[6]))
 
     def drop_sequences(self, seqs, relink: bool = True) -> None:
         """Remove the autosaves with these sequence numbers (the storage
@@ -1360,6 +1416,7 @@ class MatchHistory:
             "hidden_bases": [s.meta() for s in self.hidden_bases],
             "_seq": self._seq,
             "_turn_index": self._turn_index,
+            **({"player_log": self.player_log} if self.player_log else {}),
         }
 
     @staticmethod
@@ -1379,6 +1436,8 @@ class MatchHistory:
             h.index_stale |= x.follow_file()
         h._seq = int(d.get("_seq", 0))
         h._turn_index = int(d.get("_turn_index", 0))
+        h.player_log = [c for c in d.get("player_log") or []
+                        if isinstance(c, dict)]
         return h
 
     # ---- serialization ----

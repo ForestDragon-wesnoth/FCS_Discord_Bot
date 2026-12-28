@@ -412,6 +412,7 @@ from logic import held_arrivals as _held_arrivals
 from logic import near_whole, whole_number, DataProxy, near_names
 from logic import say_plain_text
 from logic import by_name as _by_name, name_key
+import player_data
 from logic import HOOK_SPENT, run_in_hook_chain
 from logic import (FORMULAS_KEY, FormulaFunction, check_formula_args,
                    stored_formula)
@@ -11562,7 +11563,8 @@ class FormulaEngine:
 
         def _other_end(token: Any, fname: str):
             """(id, end) when `token` names a store (`team:<t>`,
-            `zone:<name>`, `map:<name>`, `match`) or a corpse, for the
+            `zone:<name>`, `map:<name>`,
+            `player:<name>`, `match`) or a corpse, for the
             single-value readers (var_get, var_has, var_count, ...); None
             for a living unit (their own path). The read goes through
             _end_read, so a zone store hides what the view's reader may
@@ -11619,7 +11621,8 @@ class FormulaEngine:
             keys (`__template`, `__follows`, any `__name`) are left out, so
             a loop over an inventory sees only its items. `eid` may be a
             corpse or a store (#436: `team:<t>`, `group:<name>`,
-            `zone:<name>`, `map:<name>`, `match`)."""
+            `zone:<name>`, `map:<name>`,
+            `player:<name>`, `match`)."""
             if not isinstance(path, str):
                 raise FormulaError("var_keys(eid, path): path must be a string.")
             eid, e = _var_end(eid_t, "var_keys")
@@ -11637,7 +11640,8 @@ class FormulaEngine:
             """var_has(eid, path): True iff the dotted vars path resolves
             on this entity. Off-grid / nested-into-scalar / missing all
             return False (no raise). `eid` may be a corpse or a store
-            (`team:<t>`, `group:<name>`, `zone:<name>`, `map:<name>`, `match`)."""
+            (`team:<t>`, `group:<name>`, `zone:<name>`, `map:<name>`,
+            `player:<name>`, `match`)."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("var_has(eid, path): path must be a non-empty string.")
             handled, found, _v = _other_read(eid_t, path, "var_has")
@@ -11662,7 +11666,8 @@ class FormulaEngine:
             supplied, in which case it's returned instead (mirrors corpse_var,
             so `var_get('hero','alarms',0)+1` works — the obvious create-or-read
             idiom without a var_has guard). `eid` may be a corpse or a
-            store (`team:<t>`, `group:<name>`, `zone:<name>`, `map:<name>`, `match`)."""
+            store (`team:<t>`, `group:<name>`, `zone:<name>`, `map:<name>`,
+            `player:<name>`, `match`)."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("var_get(eid, path): path must be a non-empty string.")
             handled, found, v = _other_read(eid_t, path, "var_get")
@@ -11684,7 +11689,8 @@ class FormulaEngine:
             entity[eid].path = value, var hooks included — the same as the static-path
             form, just with a computed path. Returns the written value. `eid`
             may be a corpse or a store (`group:sq`, `team:red`,
-            `zone:<name>`, `map:<name>`, `match`), whose writes fire no var
+            `zone:<name>`, `map:<name>`,
+            `player:<name>`, `match`), whose writes fire no var
             hooks."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("var_set(eid, path, value): path must be a non-empty string.")
@@ -11807,11 +11813,12 @@ class FormulaEngine:
             """One end of a container helper (#436): (id, the living unit),
             (id, None) for a corpse (#268), or (store ref, (kind, name))
             for team data, a zone's data, a map's vars or the match vars
-            (`team:<t>`, `group:<name>`, `zone:<name>`, `map:<name>`, `match`)."""
+            (`team:<t>`, `group:<name>`, `zone:<name>`, `map:<name>`,
+            `player:<name>`, `match`)."""
             ref = parse_store_ref(token)
             if ref is not None:
                 try:
-                    match.store_root(*ref)
+                    match.store_check(*ref)
                 except VTTError as ex:
                     raise FormulaError(f"{fname}: {ex}")
                 return str(token), ref
@@ -11845,7 +11852,12 @@ class FormulaEngine:
                             return False, None
                         cur = cur[k]
                     return True, cur
-                return match.store_read(e[0], e[1], path)
+                try:
+                    if reader is not None and e[0] == "player":
+                        player_data.check_readable(match, e[1], reader)
+                    return match.store_read(e[0], e[1], path)
+                except VTTError as ex:
+                    raise FormulaError(str(ex))
             cur: Any = _end_root(eid, e)
             for k in path.split(".") if path else []:
                 if not isinstance(cur, dict) or k not in cur:
@@ -11890,7 +11902,7 @@ class FormulaEngine:
             Either end may be a corpse (#268): looting a body, or planting
             something on one (a corpse write runs no hooks), or a store
             (#436): `team:<t>` (team data), `group:<name>`, `zone:<name>` (a chest's
-            loot), `map:<name>` or `match`; a store end fires no var
+            loot), `map:<name>`, `player:<name>` or `match`; a store end fires no var
             hooks, the unit end its own."""
             if not (isinstance(src_path, str) and src_path):
                 raise FormulaError("var_move: src_path must be a non-empty string.")
@@ -19024,6 +19036,12 @@ class FormulaEngine:
                     "eval_at(source, 'gem.power').")
             ref = parse_store_ref(owner)
             if ref is not None:
+                if ref[0] == "player":
+                    raise FormulaError(
+                        "eval_at: player data holds no formulas (`!search` "
+                        "and the rewriting renames read this server's "
+                        "matches and systems); keep them in a system or the "
+                        "match.")
                 token, end = _var_end(owner, "eval_at")
                 full = f"{cont}.{FORMULAS_KEY}" if cont else FORMULAS_KEY
                 found, d = _end_read(token, end, full)
@@ -19058,7 +19076,8 @@ class FormulaEngine:
             container's `formulas` dict; the path leaves that word out:
             eval_at('hero', 'equipped.sword.to_hit', target='gob')
             runs hero.equipped.sword.formulas.to_hit. `owner` is a unit, a store
-            (`zone:<name>`, `team:<t>`, `group:<name>`, `map:<name>`, `match`), or `source` /
+            (`zone:<name>`, `team:<t>`, `group:<name>`, `map:<name>`,
+            `player:<name>`, `match`), or `source` /
             `this_action` in an action; 'status:burn.tick_damage' names a
             status the unit holds. Inside it `self` is that unit (the
             caller's for a store or a source), `source` the container, and

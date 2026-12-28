@@ -15,6 +15,7 @@ Layout under the data root (default `data/` next to the code):
         workspace.json          channel pointers, default system, per-channel
                                 system defaults
         systems.json            the server's game systems
+        players.json            player data (`player:<name>`, player_data.py)
         system_history.json, audit.json, definition_history.json
                                 the `!system undo` steps, the `!server audit`
                                 log, earlier versions of the systems'
@@ -76,6 +77,7 @@ from logic import (GameSystem, is_file_id, Match, MatchManager,
 from match_history import (DefinitionLog, MatchHistory, HistoryError,
                            _now_iso)
 from journal import start_header
+import player_data
 
 MB = 1024 * 1024
 DEFAULT_SERVER_LIMIT_MB = 1000
@@ -107,10 +109,12 @@ SYSTEM_BACKUP_KEY = "system_backup"
 # The server files a copy is taken of each time they change (backups/,
 # `!server backups`): what a server can't be rebuilt without.
 BACKUP_DIR = "backups"
-BACKED_UP_FILES = ("systems.json", "workspace.json", "system_history.json",
-                   "audit.json")
+BACKED_UP_FILES = ("systems.json", "workspace.json", "players.json",
+                   "system_history.json", "audit.json")
+# What belongs to the people of the server (#710, player_data.py).
+PLAYERS_FILE = "players.json"
 # Of those, the logs (only server_backup_log_count copies kept).
-BACKED_UP_LOGS = ("system_history.json", "audit.json")
+BACKED_UP_LOGS = ("players.json", "system_history.json", "audit.json")
 
 SERVER_LOGS: Dict[str, Tuple[str, str]] = {
     "syshist": ("system_history.json", "system_history"),
@@ -283,7 +287,7 @@ class Storage:
         # What was last written, per server: the text of each file, so a
         # commit rewrites only what changed and a rollback can read it back.
         #   {"workspace": str, "systems": str, "matches": {mid: str},
-        #    "index": {mid: str}, "seqs": {mid: {seq: base}}, "hist": {mid: (seq, turn)}}
+        #    "index": {mid: str}, "seqs": {mid: {seq: base}}, "hist": {mid: (seq, turn, player log)}}
         self._written: Dict[str, Dict[str, Any]] = {}
         # Bytes in each top-level folder of the root (a server, or .trash),
         # kept current by the writes this class makes; rescanned by
@@ -968,6 +972,7 @@ class Storage:
         out["workspace and systems"] = sum(
             _file_size(os.path.join(sdir, f))
             for f in ("workspace.json", "systems.json"))
+        out["player data"] = _file_size(os.path.join(sdir, PLAYERS_FILE))
         out["system undo history"] = _file_size(
             os.path.join(sdir, SERVER_LOGS["syshist"][0]))
         out["audit log"] = _file_size(os.path.join(sdir,
@@ -1198,6 +1203,14 @@ class Storage:
                 mgr.matches[mid] = m
         mgr.active_by_channel = {ch: mid for ch, mid in mgr.active_by_channel.items()
                                  if mid in mgr.matches}
+        mgr.player_data = {}
+        path = os.path.join(sdir, PLAYERS_FILE)
+        if os.path.exists(path):
+            try:
+                mgr.player_data = player_data.checked_file(
+                    self._read_json(path))
+            except Exception as ex:  # noqa: BLE001
+                notes.append(self._quarantine(key, path, type(ex).__name__))
         # The `!system undo` steps and the `!server audit` log.
         for _k, (fname, attr) in SERVER_LOGS.items():
             _set_log(mgr, attr, [])
@@ -1434,7 +1447,8 @@ class Storage:
     # ---- what's on disk ---------------------------------------------------
     @staticmethod
     def _blank_written() -> Dict[str, Any]:
-        return {"workspace": None, "systems": None, "matches": {},
+        return {"workspace": None, "systems": None, "players": None,
+                "matches": {},
                 "index": {}, "seqs": {}, "hist": {},
                 "defs_of": {}, "syshist": None, "audit": None, "defs": None}
 
@@ -1464,6 +1478,7 @@ class Storage:
                 os.path.join(sdir, fname)) else None
         w["workspace"] = there("workspace.json", self._workspace_dict(mgr))
         w["systems"] = there("systems.json", self._systems_dict(mgr))
+        w["players"] = there(PLAYERS_FILE, mgr.player_data)
         for k, (fname, attr) in SERVER_LOGS.items():
             w[k] = there(fname, getattr(mgr, attr))
         w["matches"] = {mid: self._match_text(mgr, m)
@@ -1486,7 +1501,7 @@ class Storage:
             if m.journal is not None}
         for mid, m in mgr.matches.items():
             h = m.history
-            w["hist"][mid] = (h._seq, h._turn_index)
+            w["hist"][mid] = (h._seq, h._turn_index, list(h.player_log))
             if os.path.exists(os.path.join(self._history_dir(mgr.guild_key, mid),
                                            "index.json")):
                 w["index"][mid] = _dump(h.index())
@@ -1514,8 +1529,12 @@ class Storage:
             if text != w.get(k) or path in unsure:
                 plan[path] = text
                 after[k] = text
-        for k, d in (("workspace", self._workspace_dict(mgr)),
-                     ("systems", self._systems_dict(mgr))):
+        # No player data yet: no file.
+        after["players"] = w.get("players")
+        players = ([("players", mgr.player_data)] if mgr.player_data
+                   or w.get("players") is not None else [])
+        for k, d in [("workspace", self._workspace_dict(mgr)),
+                     ("systems", self._systems_dict(mgr))] + players:
             text = _dump(d)
             path = os.path.join(sdir, f"{k}.json")
             if text != w[k] or path in unsure:
@@ -1534,7 +1553,8 @@ class Storage:
                 plan[path] = text
                 after["matches"][mid] = text
             h = m.history
-            after["hist"][mid] = (h._seq, h._turn_index)
+            after["hist"][mid] = (h._seq, h._turn_index,
+                                  list(h.player_log))
             old_seqs = w["seqs"].get(mid, {})
             if self._persists_history(m):
                 # A snapshot whose state is lost (a missing or unreadable
@@ -2002,6 +2022,7 @@ class Storage:
         for k, (_f, attr) in SERVER_LOGS.items():
             if w.get(k) is not None:
                 _set_log(mgr, attr, json.loads(w[k]))
+        mgr.player_data = json.loads(w.get("players") or "{}")
         if w["workspace"] is not None:
             ws = json.loads(w["workspace"])
             mgr.active_by_channel = dict(ws.get("active_by_channel") or {})
@@ -2030,7 +2051,7 @@ class Storage:
                 m.history.definitions = DefinitionLog(json.loads(
                     (w.get("defs_of") or {}).get(mid) or "[]"))
             elif mid in w["hist"]:
-                seq, turn = w["hist"][mid]
+                seq, turn, plog = w["hist"][mid]
                 h = m.history
                 h.drop_sequences([s.sequence for s in h.all_snapshots()
                                   if s.sequence > seq])
@@ -2038,6 +2059,7 @@ class Storage:
                              if s.sequence > seq]:
                     del h.manual_saves[name]
                 h._seq, h._turn_index = seq, turn
+                h.player_log = list(plog)
                 h._defs_seen = None     # as they are now, not as refused
 
     # ---- command journals (journal.py) -----------------------------------
@@ -2455,8 +2477,8 @@ class Storage:
             self._write_label(os.path.join(self._trash_root(), key), key,
                               str(name), TRASH_DIR)
         ws = os.path.join(sdir, "workspace.json")
-        names = ["matches"] + (["systems.json", "saves", "templates",
-                                "prefabs"]
+        names = ["matches"] + (["systems.json", PLAYERS_FILE, "saves",
+                                "templates", "prefabs"]
                                if scope == "all" else [])
         moved: List[Tuple[str, str]] = []
         try:
@@ -2508,8 +2530,8 @@ class Storage:
         # theirs, which locks the server.
         moved: List[Tuple[str, str]] = []
         try:
-            for name in ("systems.json", "matches", "saves", "templates",
-                         "prefabs"):
+            for name in ("systems.json", PLAYERS_FILE, "matches", "saves",
+                         "templates", "prefabs"):
                 src, dest = os.path.join(entry, name), os.path.join(sdir, name)
                 if os.path.exists(src) and not _remove_path(dest):
                     raise OSError(f"{name} is in the way")

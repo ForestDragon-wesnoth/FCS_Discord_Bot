@@ -1,7 +1,7 @@
 <!-- Written by tools/make_reference.py from the bot's own help texts. Edit those, then run the script. -->
 # Gamerules
 
-477 rules, as `!help rule <rule>` describes them. `!system set <system> <rule> <value>` changes one for a game system.
+480 rules, as `!help rule <rule>` describes them. `!system set <system> <rule> <value>` changes one for a game system.
 
 ### action_actor_gone_message_format
 
@@ -2032,6 +2032,27 @@ Allowed: bool
 Default: `True`
 
 Whether a match's undo history (round / turn / command autosaves and manual saves) is written to disk with it, so undo still works after the bot restarts. A manual save is a full copy of the match, an autosave what changed since the autosave before it (a full copy every autosave_full_snapshot_interval, and each round's under autosave_round_snapshot_mode full); the history takes room in the server's storage limit. Off: the history lives in memory only (lost on restart) and its files are deleted.
+
+### player_data_visibility
+
+Allowed: enum: all, host, own  
+Default: `'own'`
+
+Whose player data (`!player`, the `player:<name>` stores) a player reads: `own` (default) their own, `all` everyone's, `host` nobody's. Hosts read everyone's. It covers `!player get` / `list`, Tab, and what a player types in `$()`, `!assert` and a read-only `!eval`; the formulas of the game read it all.
+
+### player_own_limit
+
+Allowed: int, 0 or more (-1 = unlimited)  
+Default: `5000`
+
+How many characters a player may keep under their own paths (player_own_paths) in all; a host's writes are not counted against it. -1 = no limit, 0 = none.
+
+### player_own_paths
+
+Allowed: str  
+Default: `'notes'`
+
+The paths of their own player data a player writes without a host's approval (`!player set me notes ...`), comma-separated: `notes` by default, `notes, preferences` for two. What lies under a path (`notes.shopping`) goes with it. Such a write is no undo step of the match. Empty = every write asks a host.
 
 ### pov_filters_queries
 

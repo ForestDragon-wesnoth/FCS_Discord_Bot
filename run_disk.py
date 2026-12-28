@@ -20,7 +20,8 @@ What it adds to each scenario:
 What it reports:
   - after a refusal, once a command has saved again: anything a fresh start
     would load differently from what the bot holds (matches, undo history,
-    journals, systems, templates, prefabs), and a storage counter that
+    journals, systems, templates, prefabs, player data), and a storage
+    counter that
     differs from the folder's size;
   - after a stop: a match, system, template or prefab that is neither as it
     was before the command nor as the command left it; a template or prefab
@@ -227,6 +228,8 @@ def picture(mgr) -> Dict[Tuple[str, ...], str]:
     out[("role permissions",)] = _text(mgr.role_perms)
     out[("active matches",)] = _text(mgr.active_by_channel)
     out[("earlier definitions of systems",)] = _text(mgr.definition_log)
+    out.update({("player data", uid): _text(rec)
+                for uid, rec in mgr.player_data.items()})
     for lib in ("templates", "prefabs"):
         for name, data in getattr(mgr, lib).items():
             out[(lib[:-1], name)] = _text(data)
@@ -243,6 +246,8 @@ def picture(mgr) -> Dict[Tuple[str, ...], str]:
                 state.pop("rules", None)
                 out[("undo step", mid, str(snap.sequence))] = _text(state)
             out[("earlier definitions", mid)] = _text(m.history.definitions)
+            out[("player changes to undo", mid)] = _text(
+                m.history.player_log)
         for i, entry in enumerate(m.journal.entries() if m.journal else ()):
             out[("journal entry", mid, str(entry.get("n", f"?{i}")))] = \
                 _text(entry)
@@ -565,6 +570,10 @@ class Play:
             lambda: f"!prefab remove {fab()}",
             lambda: f"!prefab restore {fab()}",
             lambda: f"!ent set_var {unit} disk_v {n(0, 99)}",
+            lambda: f"!player set me disk_v {n(0, 99)}",
+            lambda: f"!player add me notes.n {n(1, 9)}",
+            lambda: f"!player new disk_u{n(0, 1)}",
+            lambda: f"!player remove disk_u{n(0, 1)}",
             lambda: "!turn next",
             lambda: f"!func def disk_f a \"a + {n(0, 9)}\"",
             lambda: "!func revert disk_f",

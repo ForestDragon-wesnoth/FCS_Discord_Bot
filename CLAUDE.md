@@ -623,6 +623,8 @@ back, load the schema with `ToolSearch` before calling
 - **`journal.py`**: the per-match command journal (segments, entries, the
   state hash, the export bundle); recorded from `CommandRegistry._run`,
   replayed by `!match replay` (§7.16).
+- **`player_data.py`**: player data (#710, §7.1): the `player:<name>`
+  stores, a command's writes waiting on its match, `settle`, `take_back`.
 - **`prefab.py`**: prefabs (§7.19): `capture_prefab`, `check_prefab`, the
   `Turn` rotation / mirroring, `stamp_prefab` and its id / link remapping.
 - **`reactions.py`**: the reaction exchange (#36, §7.23): `begin` (a
@@ -1090,7 +1092,7 @@ from the user: **more gamerules, fewer hardcodes**.
 
 | Section | File in `docs/reference/` | Read it before touching |
 |---|---|---|
-| §7.1 | `7.1-units-vars-stores.md` | units, vars, `write_var`, var-name rules, ids, clamps, aliveness, var schemas, data warnings, stores (team / zone / map / match), container helpers, summons, clones, spatial indexes, shields |
+| §7.1 | `7.1-units-vars-stores.md` | units, vars, `write_var`, var-name rules, ids, clamps, aliveness, var schemas, data warnings, stores (team / zone / map / match / player), container helpers, summons, clones, spatial indexes, shields |
 | §7.2 | `7.2-passives-hooks-events.md` | passives (own, global, team, default, held), every hook and its bindings, hook chains and limits, template hooks, movement context, events, watchers, `say()` lines, schedules |
 | §7.3 | `7.3-turns-rounds-atb.md` | turn order, rounds, extra and group turns, forecast, cooldown and tick clocks, ATB, team turns, scratch vars, pause, reminders |
 | §7.4 | `7.4-statuses.md` | definitions and instances, stacking and layers, durations, ticks, resistance and immunity, team statuses, suppression, restrictions, taunt and fear, levels, looks, visibility |

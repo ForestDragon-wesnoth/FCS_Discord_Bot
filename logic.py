@@ -6847,6 +6847,37 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "teams is read by both, an empty one by hosts."
         ),
     },
+    "player_data_visibility": {
+        "default": "own",
+        "schema": {"type": "enum", "choices": ["own", "all", "host"]},
+        "desc": (
+            "Whose player data (`!player`, the `player:<name>` stores) a "
+            "player reads: `own` (default) their own, `all` everyone's, "
+            "`host` nobody's. Hosts read everyone's. It covers `!player get` "
+            "/ `list`, Tab, and what a player types in `$()`, `!assert` and "
+            "a read-only `!eval`; the formulas of the game read it all."
+        ),
+    },
+    "player_own_paths": {
+        "default": "notes",
+        "schema": {"type": "str"},
+        "desc": (
+            "The paths of their own player data a player writes without a "
+            "host's approval (`!player set me notes ...`), comma-separated: "
+            "`notes` by default, `notes, preferences` for two. What lies "
+            "under a path (`notes.shopping`) goes with it. Such a write is "
+            "no undo step of the match. Empty = every write asks a host."
+        ),
+    },
+    "player_own_limit": {
+        "default": 5000,
+        "schema": {"type": "int", "min": 0, "unlimited": -1},
+        "desc": (
+            "How many characters a player may keep under their own paths "
+            "(player_own_paths) in all; a host's writes are not counted "
+            "against it. -1 = no limit, 0 = none."
+        ),
+    },
     "entity_visibility_condition": {
         "default": "",
         "schema": {"type": "str", "formula": "expression"},
@@ -11204,10 +11235,12 @@ def _default_facing_for(
 RESERVED_IDS: Set[str] = {"current", "this", "self", "parent", "me", "match"}
 
 # A store other than a unit (#436): `team:<t>` (team data), `zone:<name>`
-# (a zone's data), `map:<name>` (map vars) and `match` (match vars), named
+# (a zone's data), `map:<name>` (map vars), `player:<name>` (what belongs to
+# a person, on the whole server: player_data.py) and `match` (match vars), named
 # wherever the container helpers and `!clamp` take a unit. `match` is a
 # reserved id, so the bare word never names a unit.
-STORE_KINDS: Tuple[str, ...] = ("team", "group", "zone", "map", "match")
+STORE_KINDS: Tuple[str, ...] = ("team", "group", "zone", "map", "player",
+                                "match")
 # Where team data and map vars keep their clamps (#364): a reserved key
 # no ordinary write may touch; zones and the match keep a `clamps` field.
 STORE_CLAMPS_KEY = "__clamps"
@@ -11301,13 +11334,14 @@ def _store_clamps_from(raw: Any) -> Dict[str, Dict[str, Any]]:
 
 def parse_store_ref(token: Any) -> Optional[Tuple[str, str]]:
     """(kind, name) for a store reference (`team:red`, `group:sq`,
-    `zone:chest`, `map:main`, `match`), else None (a unit or corpse id)."""
+    `zone:chest`, `map:main`, `player:ana`, `match`), else None (a unit or
+    corpse id)."""
     if not isinstance(token, str):
         return None
     if token == "match":
         return ("match", "")
     kind, sep, name = token.partition(":")
-    if sep and kind in ("team", "group", "zone", "map") and name:
+    if sep and kind in ("team", "group", "zone", "map", "player") and name:
         return (kind, name)
     return None
 
@@ -21030,6 +21064,11 @@ class Match:
     # which `me` names in their commands. Display state like `!map use`:
     # saved, outside undo, journaled (a replay resolves `me`).
     unit_focus: Dict[str, str] = field(default_factory=dict)
+    # Writes to player data (#710) the running command made from this match,
+    # applied when it ends (player_data.settle): empty between commands,
+    # saved in a state only while not (a rollback puts them back).
+    player_writes: List[List[Any]] = field(default_factory=list, repr=False,
+                                           compare=False)
 
     # Channels bound to this match. channel_key -> metadata dict (an
     # optional free-form {"label": ...} reserved for the upcoming
@@ -29004,13 +29043,15 @@ class Match:
     # ---------- stores beyond units (#436, #364) ----------
     # A store is a team's or a group's data, a zone's data, a map's vars or
     # the match vars, named `team:<t>`, `group:<name>`, `zone:<name>`,
-    # `map:<name>` or `match`
+    # `map:<name>`, `player:<name>` (player_data.py) or `match`
     # (parse_store_ref). The container helpers read and write them through
     # these; each store's own writer (team_set, Map.zone_set_path through
     # Match.zone_set_path, map_var_write, match_var_write) applies its
     # clamps. Writes fire no var hooks: these stores never did.
 
     def store_label(self, kind: str, name: str) -> str:
+        if kind == "player":
+            return player_data.label(self, name)
         return {"team": f"team `{name}`", "zone": f"zone `{name}`",
                 "group": f"group `{name}`",
                 "map": f"map `{name}`"}.get(kind, "the match")
@@ -29019,6 +29060,8 @@ class Match:
         """The dict a store's paths start in. A team or group with no data
         reads as empty; a group, zone or map that doesn't exist is
         refused."""
+        if kind == "player":
+            return player_data.root(self, name)
         if kind == "group" and name not in self.groups:
             raise NotFound(f"Group `{name}` not found.")
         if kind in ("team", "group"):
@@ -29036,9 +29079,19 @@ class Match:
             return mp.vars
         return self.vars
 
+    def store_check(self, kind: str, name: str) -> None:
+        """Refuse a store that doesn't exist (store_root, but reading none
+        of a player's data: the journal keeps what a command read)."""
+        if kind == "player":
+            player_data.resolve(self, name)
+        else:
+            self.store_root(kind, name)
+
     def store_read(self, kind: str, name: str, path: str
                    ) -> Tuple[bool, Any]:
         """(found, value) at a dotted path of a store ("" = its root)."""
+        if kind == "player":
+            return player_data.read(self, name, path)
         cur: Any = self.store_root(kind, name)
         if path:
             for k in path.split("."):
@@ -29051,6 +29104,8 @@ class Match:
                     value: Any) -> Any:
         """Write a store path through the store's own writer (its checks
         and clamps); returns the value stored."""
+        if kind == "player":
+            return player_data.write(self, name, path, value)
         if kind == "team":
             self.team_set(name, path, value)
         elif kind == "group":
@@ -29069,6 +29124,8 @@ class Match:
 
     def store_delete(self, kind: str, name: str, path: str) -> bool:
         """Delete a store path; False when it wasn't there."""
+        if kind == "player":
+            return player_data.delete(self, name, path)
         found, _v = self.store_read(kind, name, path)
         if not found:
             return False
@@ -29108,6 +29165,8 @@ class Match:
     # live, the zone's own winning per path, as hooks), the match in
     # Match.clamps. A bound path is read in the same store.
     def store_clamps(self, kind: str, name: str) -> Dict[str, Dict[str, Any]]:
+        if kind == "player":
+            return {}
         if kind in ("team", "group"):
             d = (self.holder_data(kind).get(name) or {}).get(STORE_CLAMPS_KEY)
             return d if isinstance(d, dict) else {}
@@ -29134,6 +29193,9 @@ class Match:
                          create: bool = False) -> Optional[Dict[str, Any]]:
         """The dict holding a store's OWN clamps (a zone's, not its
         definition's), made when `create`."""
+        if kind == "player":
+            raise VTTError("Player data has no clamps: it belongs to the "
+                           "person on the whole server, not to a match.")
         if kind in ("team", "group"):
             self.store_root(kind, name)
             d = self.holder_data(kind).get(name)
@@ -47372,6 +47434,8 @@ class Match:
             # deferred), saved while pending so a restart keeps it.
             **({"turn_order_dirty": True} if self._turn_order_dirty else {}),
             **({"watcher_backlog": True} if self._watcher_backlog else {}),
+            **({"player_writes": list(self.player_writes)}
+               if self.player_writes else {}),
             "global_passives": {pid: p.to_dict() for pid, p in self.global_passives.items()},
             "groups": {name: list(members) for name, members in self.groups.items()},
             "tile_templates": {
@@ -54837,6 +54901,17 @@ class MatchManager:
         # role ids. Saved in workspace.json; kept across `!server wipe`
         # and `!store load` (it is who may do what, not game data).
         self.role_perms: Dict[str, List[str]] = {}
+        # What belongs to the people of the server (#710, player_data.py):
+        # user id -> {"name", "data"}. Saved in players.json; changed only
+        # by player_data.settle, never in place.
+        self.player_data: Dict[str, Dict[str, Any]] = {}
+        # Runtime only: who typed a command since the start (id -> name),
+        # the data with the running command's writes in, the writes' counter
+        # and the audit lines of writes made without a match.
+        self.players_seen: Dict[str, str] = {}
+        self._player_view: Dict[str, Tuple[Any, ...]] = {}
+        self._player_serial = 0
+        self._player_notes: List[str] = []
 
     # ----- server-wide undo and audit -----
     def server_state(self) -> Dict[str, Any]:
@@ -56466,3 +56541,8 @@ class Workspaces:
                     "saving to disk", ex, server=key,
                     repeat_of=getattr(mgr, "_save_failure_ref", None))
         return gone
+
+
+# What belongs to a person (#710): the `player:<name>` stores. At the end:
+# it imports this module's names.
+import player_data  # noqa: E402

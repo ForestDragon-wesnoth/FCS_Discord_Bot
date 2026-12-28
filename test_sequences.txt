@@ -19642,7 +19642,7 @@ SCENARIO 707 — !server wipe: typed confirmation, refusals, undo
 !server wipe confirm wipe matches of local
 ?? That isn't the phrase
 !server wipe confirm Wipe ALL of   local
-?? Wiped 1 match(es), the game systems, the saves folder and the templates
+?? Wiped 1 match(es), the game systems, the saves folder, the player data and the templates
 !match
 ?? No matches
 !system
@@ -20214,7 +20214,7 @@ SCENARIO 722 — Templates and !server wipe
 !server wipe undo
 !server wipe all
 !server wipe confirm wipe all of local
-?? the saves folder and the templates
+?? the saves folder, the player data and the templates
 !template list
 ?? no saved templates
 !template import spy {"name": "Spy", "vars": {"hp": 4}}
@@ -20222,7 +20222,7 @@ SCENARIO 722 — Templates and !server wipe
 ?? templates `spy`
 !template delete spy
 !server wipe undo
-?? with the game systems, saves and templates
+?? with the game systems, saves, templates and player data
 !template list
 ?? `scout` — Scout
 ?! spy
@@ -64762,7 +64762,7 @@ SCENARIO 1616 — `!server wipe undo` refuses what it can't put back: a game sys
 !prefab remove shed
 !system table remove default loot
 !server wipe undo
-?? with the game systems, saves and templates
+?? with the game systems, saves, templates and player data
 !prefab list
 ?? hut
 !match use g
@@ -73650,3 +73650,283 @@ record holds when it is laid; the record's own words when an action is read.
 !assert "action_get('ann', 'cut', 'n') == action_get('ann', 'cut', 'n') and action_get('ann', 'cut', 'n') == action_get('ann', 'burn', 'n')"
 !match rng
 ?? 0 word(s) in
+
+SCENARIO 1836 — Player data outlives a character and its match (#710)
+----------------------------------------------------------------------
+!match new pd1836 Tale 8 6
+!match use pd1836
+!player get Bram
+?? No player `Bram` is known here >> !player new
+!player new Bram
+?? has player data now >> player:Bram
+!player set Bram hero_points 2
+!ent add ogre Ogre 30 4 4 2 footprint_w=2 footprint_h=2 player=Bram
+!ent set_var ogre actions.second_wind.condition "var_get('player:' + entity[self].player, 'hero_points', 0) > 0"
+!ent set_var ogre actions.second_wind.body "var_add('player:' + entity[self].player, 'hero_points', -1)\nentity[self].hp += 10"
+!gpassive add tally on_death "var_add('player:' + entity[self].player, 'deaths', 1)"
+!ent damage ogre 15
+!action ogre second_wind
+!assert "entity[ogre].hp == 25"
+!assert "var_get('player:Bram', 'hero_points') == 1"
+!action ogre second_wind
+!action ogre second_wind
+?? ❌
+!assert "var_get('player:Bram', 'hero_points') == 0"
+!ent kill ogre
+!player get Bram
+?? "deaths": 1, >> "hero_points": 0
+!match new pd1836b Sequel 8 6
+!match use pd1836b
+!match remove pd1836 confirm
+!as restart
+!assert "var_get('player:bram', 'deaths') == 1"
+!player new Cato
+!player set Cato deaths 4
+!player list deaths
+?? `Cato`: 4 >> `Bram`: 1
+!eval "var_get('player:Dido', 'deaths', 0)"
+?? No player `Dido` is known here
+
+Expected: HARNESS-ALLOWS-ERRORS. A record belongs to a person of the
+server, so an action spends their hero points, a passive counts their dead
+characters, and both numbers are there in the next match, after the first
+one was deleted and the bot restarted. A name nobody has is refused, so a
+typo never starts a second record. `!player list <path>` ranks a number.
+
+
+SCENARIO 1837 — Undoing a command takes its player-data changes back (#710)
+----------------------------------------------------------------------------
+!match new pd1837 One 8 6
+!match new pd1837b Two 8 6
+!match use pd1837
+!player set me gold 10
+!player set me title Squire
+!player set me kit.rope 1
+!undo command 1 preview
+?? Player data: >> `cli` kit.rope 1 -> unset
+!undo command 1
+?? Player data taken back: `cli`.kit.rope
+!player get me
+?! kit
+!batch player add me gold 5 ; player set me title Knight
+!match use pd1837b
+!player add me gold 100
+!player set me title Baron
+!match use pd1837
+!undo command 1
+?? Player data taken back: `cli`.gold >> changed since, left as it is: `cli`.title
+!assert "var_get('player:me', 'gold') == 110"
+!assert "var_get('player:me', 'title') == 'Baron'"
+!player remove me
+!player get me
+?? has no data
+!undo command 1
+!assert "var_get('player:me', 'gold') == 110"
+!as restart
+!undo command 1
+!player get me title
+?? 'Baron'
+!history save dawn
+!player set me gold 0
+!player new Ana
+!history restore dawn confirm
+?? Player data taken back >> `Ana` (the record) >> `cli`.gold
+!player get me gold
+?? = 110
+!player get Ana
+?? ❌ No player `Ana`
+
+Expected: HARNESS-ALLOWS-ERRORS. An undo takes back what the undone
+commands changed. Another match may have written since: a number gives back
+the difference the command made (115 + 100 - 5), any other value that moved
+on is left alone and the reply says so. The dicts and the record a write
+made go with it. The changes to take back survive a restart, and restoring
+a manual save takes back everything since it.
+
+
+SCENARIO 1838 — What is rolled back leaves player data alone (#710)
+--------------------------------------------------------------------
+!match new pd1838 Trial 8 6
+!match use pd1838
+!ent add hero Hero 20 1 1 5
+!ent add rat Rat 3 3 1 2
+!player set me luck 3
+!gpassive add spoils on_death "var_add('player:me', 'kills', 1)"
+!ent set_var hero actions.gamble.body "var_add('player:me', 'luck', -2)\nif var_get('player:me', 'luck') < 0:\n    fail('out of luck')"
+!action hero gamble
+!action hero gamble
+?? out of luck
+!assert "var_get('player:me', 'luck') == 1"
+!batch strict player set me luck 9 ; ent hp nobody 3
+?? undone
+!assert "var_get('player:me', 'luck') == 1"
+!dry ent damage rat 9
+?? Player data: >> `cli` kills = 1
+!simulate 10 ent damage rat 9
+!assert "var_get('player:me', 'kills', 0) == 0"
+!func def hire price "var_add('player:me', 'luck', -price)\nmount('hero', 'rat')"
+!eval "attempt('hire', 1)"
+!assert "var_get('player:me', 'luck') == 1"
+!ent damage rat 9
+!assert "var_get('player:me', 'kills') == 1"
+!eval var_set('player:me', 'luck', 7) and 1 / 0
+?? Nothing was changed
+!assert "var_get('player:me', 'luck') == 1"
+
+Expected: HARNESS-ALLOWS-ERRORS. A command's writes wait in its match until
+it ends, so whatever puts the match back drops them: an action that fails,
+a strict batch, a dry run (which lists them among the changes), a
+simulation, an attempt() that failed, a formula that raised.
+
+
+SCENARIO 1839 — Whose player data a player reads and writes (#710)
+-------------------------------------------------------------------
+!match new pd1839 Table 8 6
+!match use pd1839
+!player set me plan ambush at dawn
+!as player ana
+!player get cli
+?? isn't yours to read
+!roll $(var_get('player:cli', 'plan'))
+?? isn't yours to read
+!player list
+?? You have no player data yet
+!player set me notes owes Bram 20 gold
+?? player `ana`.notes = 'owes Bram 20 gold'
+!player get
+?? owes Bram
+!player set me hero_points 5
+?? needs host approval
+!player set cli notes hello
+?? needs host approval
+!as host
+!approve all
+!player get ana
+?? "hero_points": 5 >> owes Bram
+!undo command 1
+!undo command 1
+!player get ana
+?? owes Bram
+?! hero_points
+!system set default player_data_visibility all
+!as player ana
+!player get cli plan
+?? ambush at dawn
+!as host
+!system set default player_data_visibility host
+!system set default player_own_paths notes, look
+!system set default player_own_limit 12
+!as player ana
+!player get
+?? Player data is the hosts' to read
+!player set me look.hat red
+?? player_own_limit
+!player set me notes short
+!player set me look.hat red
+?? That makes 19 characters
+!player set me notesbook x
+?? needs host approval
+
+Expected: HARNESS-ALLOWS-ERRORS. player_data_visibility decides what a
+player reads: their own data by default (`!player get`, `!player list` and
+`$()` alike), everyone's, or none. They write the paths player_own_paths
+names without a host, up to player_own_limit characters in all; anything
+else they type waits for approval. Such a note is no undo step: the host's
+two `!undo` take back the two approved commands and Ana's note stays.
+
+
+SCENARIO 1840 — Journals and reruns leave player data alone (#710)
+-------------------------------------------------------------------
+!match new pd1840 Log 8 6
+!match use pd1840
+!ent add hero Hero 40 1 1 5 max_hp=90
+!player set me luck 3
+!ent set_var hero actions.pray.body "entity[self].hp += var_get('player:me', 'luck')\nvar_add('player:me', 'luck', -1)"
+!action hero pray
+!action hero pray
+!assert "entity[hero].hp == 45"
+!player set me luck 50
+!match journal export j1840.json overwrite
+!match replay j1840.json as=pd1840r
+?? Left the player data alone >> matched the recording
+!match use pd1840r
+!assert "entity[hero].hp == 45"
+!undo command 1
+!assert "var_get('player:me', 'luck') == 50"
+!match use pd1840
+!match rerun pd1840
+?? Every command ran as before
+!assert "entity[hero].hp == 45"
+!assert "var_get('player:me', 'luck') == 50"
+!undo command 1
+?? Player data taken back: `cli`.luck
+!assert "var_get('player:me', 'luck') == 1"
+!undo command 1
+!assert "entity[hero].hp == 43"
+!assert "var_get('player:me', 'luck') == 2"
+
+Expected: An entry of the journal carries the player data its command read,
+so a replay and a rerun heal the hero by 3 and by 2 again although the
+number is 50 by now. What they write is dropped: the game that was played
+changed it already. Undoing a rebuilt match's command still takes its
+change back; a replayed copy never made one.
+
+
+SCENARIO 1841 — Player data with the server: names, storage, wipe (#710)
+-------------------------------------------------------------------------
+!player set me rank 1
+?? player `cli`.rank = 1
+!player new <@424242>
+!player set 424242 rank 2
+!player set <@424242> rank 3
+!player new Two Words
+!player set "Two Words" rank 5
+!player list
+?? `424242` >> rank 3 >> `Two Words`: rank 5
+!match new pd1841 Host 6 6
+!match use pd1841
+!ent var_add "player:Two Words" rank 2
+?? 5 -> 7
+!eval "var_get('player:two words', 'rank')"
+?? 7
+!clamp add player:me rank max=3
+?? Player data has no clamps
+!eval "eval_at('player:me', 'rank')"
+?? player data holds no formulas
+!player new me
+?? `cli` has player data already
+!player new a`b
+?? can't name a player
+!player delete "Two Words"
+!undo command 1
+!player get "Two Words" rank
+?? = 7
+!as server other
+!player list
+?? No player data yet
+!as server local
+!server storage
+?? player data
+!server wipe all
+?? all player data
+!server wipe confirm wipe all of local
+!player list
+?? No player data yet
+!server wipe undo
+!player list
+?? `Two Words`: rank 7
+?file corrupt players.json
+!as restart
+?? players.json failed to load
+!player list
+?? No player data yet
+!server backups players
+?? players.json 1
+
+Expected: HARNESS-ALLOWS-ERRORS. A player is named by their id, a mention or
+the name shown, upper or lower case alike; one that isn't here yet starts
+with `!player new`. The records are one server's: `!server storage` counts
+them, a wipe of everything takes them and its undo brings them back. Clamps
+and stored formulas belong to matches and systems, so player data refuses
+both. A file the start can't read is set aside, and its dated copies stay for
+the bot owner to put back.

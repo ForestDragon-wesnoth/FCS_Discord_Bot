@@ -5516,6 +5516,10 @@ _ROLLBACK_FIELDS_CHECKED = False
 _SERIALIZED_FLAGS = {"_atb_last_skipped": "atb_turn_skipped",
                      "_turn_order_dirty": "turn_order_dirty",
                      "_watcher_backlog": "watcher_backlog"}
+# A list saved only while it holds something, which Match.from_dict leaves
+# out (a copy of a match, a restored snapshot has none): the rollback puts
+# it back from the pre-state itself.
+_ROLLED_BACK_LISTS = ("player_writes",)
 
 
 def _check_rollback_fields(preserved_attrs) -> None:
@@ -5535,9 +5539,12 @@ def _check_rollback_fields(preserved_attrs) -> None:
     # (a round wrap inside one cleared a deferred re-sort for good).
     for attr in _SERIALIZED_FLAGS:
         setattr(probe, attr, True)
+    for attr in _ROLLED_BACK_LISTS:
+        setattr(probe, attr, [[0]])
     carried = probe.to_dict(include_history=False)
     unsaved = [a for a, key in _SERIALIZED_FLAGS.items()
                if carried.get(key) is not True or a in preserved_attrs]
+    unsaved += [a for a in _ROLLED_BACK_LISTS if carried.get(a) != [[0]]]
     if unsaved:
         raise RuntimeError(
             f"action._rollback_match: flag(s) {unsaved} are listed as "
@@ -5545,7 +5552,8 @@ def _check_rollback_fields(preserved_attrs) -> None:
             f"them, or preserved_attrs keeps them across a rollback.")
     missing = [f.name for f in dataclasses.fields(Match)
                if f.name not in carried and f.name not in preserved_attrs
-               and f.name not in _SERIALIZED_FLAGS]
+               and f.name not in _SERIALIZED_FLAGS
+               and f.name not in _ROLLED_BACK_LISTS]
     if missing:
         raise RuntimeError(
             f"action._rollback_match: Match field(s) {missing} are neither "
@@ -5744,6 +5752,8 @@ def _rollback_match(match: "Match", mgr: Any, pre_state: Dict[str, Any]) -> None
     # Restore runtime-only state.
     for a, v in preserved.items():
         setattr(match, a, v)
+    for a in _ROLLED_BACK_LISTS:
+        setattr(match, a, list(pre_state.get(a) or []))
     # A unit or a map that stands on both sides keeps its OBJECT, holding
     # the restored state. A rollback can run in the middle of an engine
     # operation that goes on afterwards (damage_forecast or a failing

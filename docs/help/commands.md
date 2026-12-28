@@ -1,9 +1,9 @@
 <!-- Written by tools/make_reference.py from the bot's own help texts. Edit those, then run the script. -->
 # Commands
 
-69 commands, as `!help <command>` describes them. In a usage, `<x>` is a word you fill in, `[...]` may be left out, `|` separates alternatives and `...` means any number more.
+70 commands, as `!help <command>` describes them. In a usage, `<x>` is a word you fill in, `[...]` may be left out, `|` separates alternatives and `...` means any number more.
 
-[!action](#action) · [!again](#again) · [!alias](#alias) · [!approve](#approve) · [!as](#as) · [!assert](#assert) · [!at](#at) · [!batch](#batch) · [!cancel](#cancel) · [!clamp](#clamp) · [!corpse](#corpse) · [!damage](#damage) · [!defpassive](#defpassive) · [!defvar](#defvar) · [!deny](#deny) · [!dist](#dist) · [!dry](#dry) · [!edit](#edit) · [!emit](#emit) · [!ent](#ent) · [!eval](#eval) · [!find](#find) · [!foreach](#foreach) · [!func](#func) · [!gclamp](#gclamp) · [!gpassive](#gpassive) · [!healing](#healing) · [!help](#help) · [!history](#history) · [!host](#host) · [!list](#list) · [!log](#log) · [!macro](#macro) · [!map](#map) · [!match](#match) · [!match_toplevel](#match_toplevel) · [!mod](#mod) · [!mount](#mount) · [!owner](#owner) · [!part](#part) · [!passive](#passive) · [!pending](#pending) · [!prefab](#prefab) · [!react](#react) · [!remind](#remind) · [!reveal_fog](#reveal_fog) · [!roll](#roll) · [!run](#run) · [!say](#say) · [!schedule](#schedule) · [!search](#search) · [!selector](#selector) · [!server](#server) · [!simulate](#simulate) · [!sprite](#sprite) · [!state](#state) · [!status](#status) · [!store](#store) · [!system](#system) · [!table](#table) · [!team](#team) · [!template](#template) · [!tile](#tile) · [!turn](#turn) · [!undo](#undo) · [!var](#var) · [!watch](#watch) · [!whoami](#whoami) · [!zone](#zone)
+[!action](#action) · [!again](#again) · [!alias](#alias) · [!approve](#approve) · [!as](#as) · [!assert](#assert) · [!at](#at) · [!batch](#batch) · [!cancel](#cancel) · [!clamp](#clamp) · [!corpse](#corpse) · [!damage](#damage) · [!defpassive](#defpassive) · [!defvar](#defvar) · [!deny](#deny) · [!dist](#dist) · [!dry](#dry) · [!edit](#edit) · [!emit](#emit) · [!ent](#ent) · [!eval](#eval) · [!find](#find) · [!foreach](#foreach) · [!func](#func) · [!gclamp](#gclamp) · [!gpassive](#gpassive) · [!healing](#healing) · [!help](#help) · [!history](#history) · [!host](#host) · [!list](#list) · [!log](#log) · [!macro](#macro) · [!map](#map) · [!match](#match) · [!match_toplevel](#match_toplevel) · [!mod](#mod) · [!mount](#mount) · [!owner](#owner) · [!part](#part) · [!passive](#passive) · [!pending](#pending) · [!player](#player) · [!prefab](#prefab) · [!react](#react) · [!remind](#remind) · [!reveal_fog](#reveal_fog) · [!roll](#roll) · [!run](#run) · [!say](#say) · [!schedule](#schedule) · [!search](#search) · [!selector](#selector) · [!server](#server) · [!simulate](#simulate) · [!sprite](#sprite) · [!state](#state) · [!status](#status) · [!store](#store) · [!system](#system) · [!table](#table) · [!team](#team) · [!template](#template) · [!tile](#tile) · [!turn](#turn) · [!undo](#undo) · [!var](#var) · [!watch](#watch) · [!whoami](#whoami) · [!zone](#zone)
 
 ## !action
 
@@ -732,6 +732,27 @@ Manage entity-level passives. Each passive fires its formula when the given hook
 
 List the active match's pending approval requests — player commands awaiting a host's go-ahead. Each shows an id, the requester, the command and the time left before it expires (pending_request_expiry_seconds; expired ones are dropped and named). Approve with `!approve <id>` or reject with `!deny <id>`. Host-only.
 
+## !player
+
+`!player <get|set|add|unset|list|new|remove> ...`
+
+What belongs to a person and outlives their characters and matches (hero points, a win count, preferences, notes), kept for the whole server. A player is named by the name shown, an @mention, the user id, or `me`. Formulas reach the same data with the var functions: `var_get('player:ana', 'hero_points', 0)`, `var_add('player:me', 'wins', 1)`, `player:me` being whoever typed the command. Hosts read and write everyone's; players read their own (player_data_visibility) and write the paths player_own_paths names (`notes`) without a host's approval. Undoing a command takes back what it changed here.
+
+- `!player add <player> <path> <number>`  
+  Add to a number (0 when unset).
+- `!player get [<player>] [<path>]`  
+  A player's data (your own without a name), or one value of it.
+- `!player list [<path>]`  
+  Every player whose data you may read, or one value of each, the highest number first: `!player list wins`.
+- `!player new <name ...>`  
+  Start a record for someone who hasn't typed a command since the bot started: an @mention, or a name (a person at a table played from one screen).
+- `!player remove <player>`  
+  Delete a player's record with everything in it.
+- `!player set <player> <path> <value ...>`  
+  Write a value (a number, `true`, JSON, else text): `!player set ana hero_points 3`. The record is made with the first write. A player writes their own `notes` (player_own_paths, up to player_own_limit characters) without a host's approval: `!player set me notes owes Bram 20 gold`.
+- `!player unset <player> <path>`  
+  Delete one value.
+
 ## !prefab
 
 `!prefab <save|stamp|show|list|tags|import|rename|copy|delete|trash|restore|move|folders|folder> ...`
@@ -853,12 +874,12 @@ Named selectors (#151): `!find` words stored under a name, used as `@<name>` whe
 
 `!server <wipe|storage|audit|errors|backups|recover|perms> ...`
 
-This server's data. `!server storage` shows how much disk it uses against its limit. `!server wipe matches|all` (server administrators) deletes every match — `all` also resets the game systems to a fresh `default` and empties the saves folder and the entity templates; sprites are kept. It asks you to type a confirmation phrase naming the server within 2 minutes; the wiped data is kept 24 hours, and `!server wipe undo` brings it back. Only runs typed on its own. `!server perms` lists which roles hold which capabilities (administrators grant and revoke them).
+This server's data. `!server storage` shows how much disk it uses against its limit. `!server wipe matches|all` (server administrators) deletes every match — `all` also resets the game systems to a fresh `default` and empties the saves folder and the entity templates and the player data; sprites are kept. It asks you to type a confirmation phrase naming the server within 2 minutes; the wiped data is kept 24 hours, and `!server wipe undo` brings it back. Only runs typed on its own. `!server perms` lists which roles hold which capabilities (administrators grant and revoke them).
 
 - `!server audit [n]`  
   Who changed what server-wide, newest first (default the last 15): system edits and their undo, default vars / passives / clamps, log formats, `!store save/load`, `!run`, `!history export/import`, wipes and their undo, template saves / edits / renames / deletes, deleted matches. Administrators only; the bot owner sets how many entries a server keeps (audit_log_entries).
 - `!server backups [[file] | restore <n>]`  
-  The dated copies of this server's critical files (systems, workspace, system undo history, audit log), taken each time one changes and kept for the days the bot owner sets (server_backup_days, server_backup_count), numbered per file, newest first. `restore <n>` puts systems.json copy n back, re-applying rules to every match (one `!system undo` step); the other files can be copied back by hand. Administrators only.
+  The dated copies of this server's critical files (systems, workspace, player data, system undo history, audit log), taken each time one changes and kept for the days the bot owner sets (server_backup_days, server_backup_count), numbered per file, newest first. `restore <n>` puts systems.json copy n back, re-applying rules to every match (one `!system undo` step); the other files can be copied back by hand. Administrators only.
 - `!server errors [<n>] | !server errors show <ref>`  
   This server's crashes from the bot's error log, newest first (default 10): the ref an `Unexpected error (ref N)` reply named, who ran what, the error; `show <ref>` adds the traceback, to pass on to the bot's owner. Administrators only.
 - `!server perms [list] | !server perms grant <capability> <role ...> | !server perms revoke <capability> <role ...>`  
@@ -1040,7 +1061,7 @@ Save/load this server's matches, game systems and channel bindings (files in the
 - `!store load <name>`  
   Load matches, game systems and channel bindings from a JSON file in this server's saves folder, REPLACING the server's current matches and systems (server administrators). Gamerules the save lacks take their defaults; ones that no longer exist are dropped.
 - `!store save <name> [include_history=yes] [overwrite]`  
-  Save this server's matches, game systems and channel bindings to a JSON file in its saves folder (plain names only; server administrators). Each server has its own folder. By default excludes per-match autosave history (which can be large); pass `include_history=yes` to bundle the round/turn/command/manual saves for full campaign backup.
+  Save this server's matches, game systems and channel bindings to a JSON file in its saves folder (plain names only; server administrators); saved templates, prefabs and player data aren't in it. Each server has its own folder. By default excludes per-match autosave history (which can be large); pass `include_history=yes` to bundle the round/turn/command/manual saves for full campaign backup.
 
 ## !system
 
