@@ -58802,6 +58802,8 @@ SCENARIO 1489 — The formula index reads every slot kind (!search)
 !func def f1 who "say('mk_func')"
 !gpassive add g1 on_turn_start "say('mk_gpassive')"
 !team passive add red t1 on_turn_start "say('mk_tpassive')"
+!ent group add squad hero
+!ent group passive add squad sq on_turn_start "say('mk_gsquad')"
 !passive add hero p1 on_turn_start "say('mk_passive')"
 !passive add oarm pa on_turn_start "say('mk_part')"
 !ent set_var hero actions.zap.target none
@@ -58837,10 +58839,11 @@ SCENARIO 1489 — The formula index reads every slot kind (!search)
 !passive add rat pr on_turn_start "say('mk_corpse')"
 !ent kill rat
 !search mk_
-?? 🔎 `mk_` in match `fx`: 26 hit(s)
+?? 🔎 `mk_` in match `fx`: 27 hit(s)
 ?? - function `f1` line 1: `say('mk_func')`
 ?? - global passive `g1` line 1:
 ?? - team `red` passive `t1` line 1:
+?? - group `squad` passive `sq` line 1:
 ?? - `hero` passive `p1` line 1:
 ?? - `oarm` passive `pa` line 1:
 ?? - `hero` action `actions.zap` line 1:
@@ -58885,10 +58888,12 @@ SCENARIO 1489 — The formula index reads every slot kind (!search)
 ?? - template `herotpl` passive `r1` (`equipped.ring`) line 1:
 !search mk_tile prefabs
 ?? - prefab `camp` tile (2,2) hook `on_enter` line 1:
+!search mk_gsq prefabs
+?? - prefab `camp` group `squad` passive `sq` line 1:
 !search mk_ limit=3
-?? (+23 more)
+?? (+24 more)
 Expected: one formula, command or table text in each kind of place the
-match stores one: a `!func`, a global, team, unit and body-part passive,
+match stores one: a `!func`, a global, team, group, unit and body-part passive,
 a unit action, held passives in an equipped item and in a bag (outside
 the passive_sources roots), a modifier record's value, the 2×2 ogre's
 seat condition and per-unit death condition, a round schedule, a
@@ -58896,7 +58901,7 @@ watcher's condition and effect, a status definition's tick and hook, a
 tile's, a zone's and a zone definition's hooks, an aura's and a status
 aura's `when:` line kind (#479), a macro, an alias, a
 named table, a named selector's `where:` formula (#151) and a corpse's
-passive. `!search mk_` finds each once (26
+passive. `!search mk_` finds each once (27
 hits: the watcher's condition and effect and the status's tick and hook
 are separate slots), with the slot's label; a `when:` line kind's slot
 holds the expression after `when:`. A text search is case-sensitive unless
@@ -72951,3 +72956,171 @@ SCENARIO 1822 — an event sent by an action that fails is taken back (#693)
 Expected: an event a failed action sent never happened at the other match;
 two matches answering each other stop when their handlers do. The three rings
 kill the guard. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1823 — A group's own data: its pool, clamps, modifiers, tags and watchers reach its members, whatever their team (#701)
+----------------------------------------------------------------------
+!match new k K 8 6
+!match use k
+!ent add a Ann 10 1 1 5 team=red
+!ent add b Bob 10 2 1 4 team=red
+!ent add ogre Ogre 10 6 4 3 team=blue footprint_w=2 footprint_h=2
+!ent group add sq a ogre
+!ent group add yy a b
+!ent group set sq ammo 5
+?? group `sq`.ammo = 5
+!ent var_add group:sq ammo -2
+?? group `sq` `ammo`: 5 -> 3
+!clamp add group:sq ammo min=0 max=6
+!ent var_add group:sq ammo -9
+?? 3 -> 0
+!eval "var_add('group:sq', 'ammo', 40)"
+!eval "var_set('group:yy', 'ammo', 40)"
+!assert "var_get('group:sq', 'ammo') == 6 and var_get('group:yy', 'ammo') == 40"
+!assert "not var_has('a', 'ammo') and not var_has('ogre', 'ammo')"
+!ent var_add group:nope ammo 2
+?? ❌ Group `nope` not found.
+!ent group set sq modifiers.drill {"stat":"attack","value":2}
+!ent group set yy modifiers.drill {"stat":"attack","value":4}
+!assert "apply_mods('a', 'attack', 3) == 9 and apply_mods('ogre', 'attack', 3) == 5 and apply_mods('b', 'attack', 3) == 7"
+!ent group set sq grants_unit_tags ["elite"]
+!assert "unit_has_tag('a', 'elite') and unit_has_tag('ogre', 'elite') and not unit_has_tag('b', 'elite')"
+!ent group set sq watchers.low {"condition": "entity[self].hp < 5", "effect": "var_set('group:sq', 'alarm', self)"}
+!ent hp b -7
+!assert "not var_has('group:sq', 'alarm')"
+!ent hp ogre -7
+!assert "var_get('group:sq', 'alarm') == 'ogre'"
+!ent group remove sq ogre
+!assert "apply_mods('ogre', 'attack', 3) == 3 and not unit_has_tag('ogre', 'elite')"
+!ent group unset sq modifiers.drill
+?? Cleared group `sq`.modifiers.drill.
+!ent group unset sq modifiers.drill
+?? ❌ group `sq` has no `modifiers.drill`.
+!eval "var_del('group:sq', 'alarm')"
+!assert "apply_mods('a', 'attack', 3) == 7 and not var_has('group:sq', 'alarm')"
+!as restart
+!match use k
+!ent group get sq ammo
+?? group `sq`.ammo = 6
+!ent group info yy
+?? Data (`!ent group get yy`): `ammo`, `modifiers`
+!match clone k2
+!match use k2
+!assert "var_get('group:yy', 'ammo') == 40"
+!eval "var_set('group:yy', 'ammo', 1)"
+!match use k
+!assert "var_get('group:yy', 'ammo') == 40"
+!ent group delete yy
+?? Deleted group `yy` with its data.
+!assert "apply_mods('a', 'attack', 3) == 3"
+!undo command 1
+!assert "apply_mods('a', 'attack', 3) == 7 and var_get('group:yy', 'ammo') == 40"
+Expected: every read and write names its group, so the two pools called
+`ammo` never mix, and Ann, in both groups, folds both groups' `drill`
+records. The 2×2 ogre of the other team gets the squad's modifier, tag and
+watcher while it is a member. A group's data is saved, cloned and undone
+with it. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1824 — Passives a group gives its members, with data per group and unit; `group_emptied` when the last one leaves; prefabs carry both (#701)
+----------------------------------------------------------------------
+!match new k K 8 6
+!match use k
+!ent add a Ann 10 1 1 5 team=red
+!ent add ogre Ogre 10 6 4 3 team=blue footprint_w=2 footprint_h=2
+!ent group add sq a ogre
+!ent group add yy a
+!ent group passive add sq hurt on_damage_taken "var_add('group:sq', 'hits', 1); this_passive.n = var_get('group:sq', 'hits'); this_passive_unit.m = 1"
+?? Added group passive `hurt` (on_damage_taken) to `sq`.
+!eval "group_passive_add('yy', 'hurt', 'on_damage_taken', 'this_passive_unit.m = 7')"
+!ent group passive add sq hurt on_damage_taken "1"
+?? ❌ group `sq` already has passive `hurt`.
+!ent group passive add nope hurt on_damage_taken "1"
+?? ❌ Group `nope` not found.
+!ent damage a 2
+!ent damage ogre 2
+!assert "passive_get('group:sq', 'hurt', 'n') == 2 and var_get('group:sq', 'hits') == 2"
+!assert "passive_get('group:sq', 'hurt', 'm', 0, 'a') == 1 and passive_get('group:yy', 'hurt', 'm', 0, 'a') == 7"
+!ent group passive disable sq hurt
+!ent damage ogre 2
+!assert "var_get('group:sq', 'hits') == 2"
+!ent group passive enable sq hurt
+!ent group passive condition sq hurt entity[self].hp > 7
+!ent group passive list sq
+?? if `entity[self].hp > 7`
+!ent damage ogre 1
+!assert "var_get('group:sq', 'hits') == 2"
+!ent group passive priority sq hurt 5
+!prefab save camp 1 1 8 6
+!gpassive add bye event:group_emptied "match_var_set('gone', match_var_get('gone', '') + event_get('group') + str(var_get('group:' + event_get('group'), 'hits', 0)) + ' ')"
+!ent hp a -20
+!assert "match_var_get('gone', '') == 'yy0 '"
+!ent group remove sq ogre
+!assert "match_var_get('gone', '') == 'yy0 sq2 '"
+!ent group remove sq ogre
+!assert "match_var_get('gone', '') == 'yy0 sq2 '"
+!ent group list
+?? - `sq`: 0 member(s), data and passives
+!ent group delete sq
+?? Deleted group `sq` with its data and passives.
+!prefab stamp camp 1 1 mode=replace confirm
+!assert "passive_get('group:sq', 'hurt', 'n') == 2 and var_get('group:sq', 'hits') == 2 and group_size('sq') == 2"
+!eval "var_set('group:sq', 'hits', 9)"
+!prefab stamp camp 1 1 mode=replace confirm
+!assert "var_get('group:sq', 'hits') == 9"
+!ent group passive list sq
+?? pri 5
+!ent group passive remove sq hurt
+!ent group passive list sq
+?? group `sq` has no passives.
+!eval "group_passive_remove('sq', 'hurt')"
+?? = `False`
+Expected: a group passive fires for each member with self = the member; two
+groups' passives of one id keep their data apart, on the passive and per
+unit. The last member dying or leaving fires `group_emptied` once, with the
+group's data still readable. The prefab brings the group's data and passives
+back, and a stamp into a group that holds some keeps the match's.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1825 — Who reads a group's data: team_data_visibility by its members' teams (#701)
+----------------------------------------------------------------------
+!match new k K 8 6
+!match use k
+!ent add a Ann 10 1 1 5 team=red
+!ent add b Bob 10 2 1 4 team=blue
+!ent add c Cat 10 6 4 3 team=blue footprint_w=2 footprint_h=2
+!ent group add both a b
+!ent group add foes b c
+!ent group new lone
+!ent group set both ammo 5
+!ent group set foes ammo 7
+!ent group set lone ammo 9
+!as view red
+!as player pat
+!ent group get both ammo
+?? group `both`.ammo = 5
+!ent group get foes ammo
+?? ❌ Could not find a group named `foes`. Either it does not exist, or this channel currently does not have permission to view it.
+!ent group get nope ammo
+?? ❌ Could not find a group named `nope`. Either it does not exist, or this channel currently does not have permission to view it.
+!ent group get lone ammo
+?? ❌ Could not find a group named `lone`.
+!clamp list group:foes
+?? ❌ Could not find a group named `foes`.
+?tab "!ent group get "
+?? both
+?! foes
+!as host
+!ent group get foes ammo
+?? group `foes`.ammo = 7
+!system set default team_data_visibility all
+!as player pat
+!ent group get foes ammo
+?? group `foes`.ammo = 7
+!as host
+!system set default team_data_visibility host
+!as player pat
+!ent group get both ammo
+?? ❌ Could not find a group named `both`.
+Expected: a player under red's view reads the data of a group holding a red
+unit, whoever else is in it; a group of blue units alone reads like a
+missing one, as does an empty group. `all` opens every group's, `host` none.
+HARNESS-ALLOWS-ERRORS

@@ -2853,7 +2853,7 @@ Names a unit var: changing it renames that var on every unit of the system's mat
 Allowed: enum: all, host, own  
 Default: `'own'`
 
-Who may read team data (`!team list` / `!team get`: resources, team modifiers). `own` (default): a player in a channel with a team POV reads only that team's data; `!team list` names only that team. `all`: every player reads every team's data. `host`: only hosts read team data. Hosts, and players in an omniscient channel under `own`, always read everything. Formulas (team_get) are unaffected; lock inline `$()` args with inline_args_access.
+Who may read team data (`!team list` / `!team get`: resources, team modifiers). `own` (default): a player in a channel with a team POV reads only that team's data; `!team list` names only that team. `all`: every player reads every team's data. `host`: only hosts read team data. Hosts, and players in an omniscient channel under `own`, always read everything. Formulas (team_get) are unaffected; lock inline `$()` args with inline_args_access. A group's data (`!ent group get`) follows the same words by its members' teams: a group with units of two teams is read by both, an empty one by hosts.
 
 ### team_private_vars
 

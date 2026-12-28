@@ -402,11 +402,23 @@ def _zones(m, ctx) -> List[str]:
             if pov is None or m.zone_visible_to(z, pov)]
 
 
+def _group_names(m, ctx) -> List[str]:
+    """The groups this channel's view may name: under a team view those
+    whose data it reads (team_data_visibility)."""
+    if m is None:
+        return []
+    from vtt_commands import _group_data_open
+    pov = _view(m, ctx)
+    return [g for g in by_name(m.groups)
+            if pov is None or _group_data_open(m, g, pov)]
+
+
 def _store_names(mgr, m, ctx) -> List[str]:
     """The stores this channel's view may name (#436)."""
     if m is None:
         return []
     return ([f"team:{t}" for t in _teams(mgr, ctx)]
+            + [f"group:{g}" for g in _group_names(m, ctx)]
             + [f"zone:{z}" for z in _zones(m, ctx)]
             + [f"map:{n}" for n in _map_names(m, ctx)] + ["match"])
 
@@ -422,6 +434,9 @@ def _store_paths(m, ctx, ref: Tuple[str, str], reader: Any,
                 vis == "own" and name != str(pov))):
             return []
         return _var_paths(m.team_data.get(name), word)
+    if kind == "group":
+        return _var_paths(m.group_data.get(name), word) \
+            if name in _group_names(m, ctx) else []
     if kind == "zone":
         if name not in _zones(m, ctx):
             return []
@@ -571,6 +586,9 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         if root == "team" and m is not None:
             return _store_paths(m, ctx, ("team", binds.get("team", "")),
                                 None, word)
+        if root == "ent" and sub == "group" and m is not None:
+            return _store_paths(m, ctx, ("group", binds.get("group", "")),
+                                None, word)
         from vtt_commands import _var_reader
         reader = (_var_reader(ctx, mgr, mgr.active_by_channel.get(
             ctx.channel_key)) if m is not None else None)
@@ -707,6 +725,8 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         return by_name(set(function_reference()) | own)
     if slot == "team":
         return _teams(mgr, ctx)
+    if slot == "group":
+        return _group_names(m, ctx)
     if slot in ("when", "hook_name"):
         of = root if root != "system" else sub
         if of == "tile":
@@ -817,7 +837,7 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
             "at": m.history.manual_saves,
         }
         if root == "ent" and sub == "group":
-            return by_name(m.groups) if _view(m, ctx) is None else []
+            return []                       # a new group's
         if root == "zone" and sub == "def":
             return (by_name(m.zone_definitions) if _view(m, ctx) is None
                     else [])
@@ -910,6 +930,7 @@ def _named_slot(slot: str, root: str, sub: Optional[str],
         pools = [m.global_passives.values()]
         pools += [e.passives.values() for e in m.entities.values()]
         pools += [d.values() for d in m.team_passives.values()]
+        pools += [d.values() for d in m.group_passives.values()]
         for pool in pools:
             for p in pool:
                 for h in getattr(p, "hooks", None) or [p.when]:
@@ -963,7 +984,7 @@ _KIND_SLOTS = {"name", "template", "template_ref", "partial", "system", "map",
                "region", "layers", "cmd", "command", "subcommand", "token",
                "slot", "corpse_id", "key", "path", "sub", "definition",
                "prefab", "tag", "filter", "facing", "step", "folder",
-               "prefix"}
+               "prefix", "group"}
 
 
 # Placeholders _slot_names answers by an explicit case (beside the three

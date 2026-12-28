@@ -353,7 +353,8 @@ _READ_ONLY_FORMS = frozenset({("turn", "grant", "list")})
 _READ_ONLY_HEADS = frozenset({("system", "rule", "list"),
                               ("system", "rule", "show"),
                               ("system", "data", "list"),
-                              ("system", "data", "get")})
+                              ("system", "data", "get"),
+                              ("ent", "group", "get")})
 # Subcommands whose form with one name after them only reads (`!zone owner
 # <name>`, V30); a longer form writes and stays gated.
 _READ_ONLY_NAME_FORMS = frozenset({("zone", "owner"),
@@ -4603,6 +4604,7 @@ _NESTED_ALIASES: List[Tuple[str, Tuple[str, ...], int, Dict[str, str]]] = [
     ("prefab", ("folder",), 1, _creating("new", "set")),
     ("template", ("arg",), 2, _creating("add")),
     ("ent", ("group",), 1, _creating("new", "add", "set")),
+    ("ent", ("group", "passive"), 2, _creating("add")),
     ("match", ("var",), 1, _creating("set", "add")),
     ("map", ("var",), 1, _creating("set", "add")),
 ]
@@ -11139,7 +11141,9 @@ _FORMULA_HEADS: Dict[str, "re.Pattern[str]"] = {
                 rf"|def\s+data\s+{_W}{_PASSAGE_PATH}"
                 rf"|set\s+{_W}{_PASSAGE_PATH}"
                 rf"|(?:def\s+)?{_ACTION_EDIT}",
-        "ent": rf"set_var\s+{_W}{_FORMULA_PATH}",
+        "ent": rf"set_var\s+{_W}{_FORMULA_PATH}"
+               rf"|group\s+passive\s+add\s+{_W}{_W}{_W}{_POPT}"
+               rf"|group\s+passive\s+condition\s+{_W}{_W}",
         "system": rf"tile\s+hook\s+{_W}{_W}{_W}"
                   rf"|tile\s+(?:block|opaque|grant_condition)\s+{_W}{_W}"
                   rf"|tile\s+data\s+{_W}{_W}{_PASSAGE_PATH}"
@@ -11164,7 +11168,8 @@ _FORMULA_END_KEYS: Dict[str, str] = {
     "defpassive": _PASSIVE_KEYS, "team": _PASSIVE_KEYS,
     "status": _PASSIVE_KEYS, "system": f"{_PASSIVE_KEYS}|{_STEP_KEYS}",
     "damage": _STEP_KEYS, "healing": _STEP_KEYS,
-    "tile": "map", "schedule": _REPEAT_KEYS, "ent": "bypass_clamp"}
+    "tile": "map", "schedule": _REPEAT_KEYS,
+    "ent": f"bypass_clamp|{_PASSIVE_KEYS}"}
 _FORMULA_ENDS: Dict[str, "re.Pattern[str]"] = {
     root: re.compile(rf"(?:\s+(?:{keys})={_OPT_VALUE}(?!\S))+\s*$", re.I)
     for root, keys in _FORMULA_END_KEYS.items()}
@@ -11359,7 +11364,7 @@ _SCHEDULE_ADD = re.compile(
 _SPACED_EQUALS = {root: re.compile(
     rf"""(\s*{head})[^\s"'=]+\s+(=)\s+(?=\S)""", re.I)
                   for root, head in {
-    "ent": r"set_var\s+\S+\s+",
+    "ent": r"(?:set_var|group\s+set)\s+\S+\s+",
     "match": r"var\s+set\s+", "map": r"var\s+set\s+",
     "team": r"set\s+\S+\s+", "zone": r"set\s+\S+\s+",
     "system": r"set\s+\S+\s+", "defvar": r"add\s+"}.items()}
@@ -20445,6 +20450,8 @@ def _lint_undeclared_tags(mgr: MatchManager, s: Any,
                  extra=(tvar,))
         for team, d in sorted(m.team_data.items(), key=lambda kv: str(kv[0])):
             look(f"{at} team `{team}`", d)
+        for g, d in by_name(m.group_data.items()):
+            look(f"{at} group `{g}`", d)
         for kind, what in (("status_definitions", "status"),
                            ("zone_definitions", "zone definition")):
             for name, d in by_name(getattr(m, kind).items()):
@@ -23581,7 +23588,11 @@ async def _ent_group_subcmd(ctx, args, mgr, m):
         for name, members in m.groups.items():
             if seen is not None:
                 members = [x for x in members if seen(x)]
-            lines.append(f"- `{name}`: {len(members)} member(s)")
+            own = [w for w, d in (("data", m.group_data),
+                                  ("passives", m.group_passives))
+                   if d.get(name) and _group_data_readable(ctx, m, name)]
+            lines.append(f"- `{name}`: {len(members)} member(s)"
+                         + (f", {' and '.join(own)}" if own else ""))
         return await ctx.send("\n".join(lines))
 
     if action == "info":
@@ -23595,12 +23606,54 @@ async def _ent_group_subcmd(ctx, args, mgr, m):
         seen = _group_view_filter(ctx, m)
         if seen is not None:
             members = [x for x in members if seen(x)]
-        if not members:
-            return await ctx.send(f"Group `{name}` exists but has no members.")
-        lines = [f"**Group `{name}`** ({len(members)} member(s)):"]
+        lines = [f"**Group `{name}`** ({len(members)} member(s)):"] \
+            if members else [f"Group `{name}` exists but has no members."]
         for eid in members:
             lines.append(f"- `{eid}` — {m.entities[eid].name}")
+        if _group_data_readable(ctx, m, name):
+            data = m.group_data.get(name)
+            if data:
+                lines.append(f"Data (`!ent group get {name}`): "
+                             + ", ".join(f"`{k}`" for k in data))
+            if m.group_passives.get(name):
+                lines.append(f"Passives (`!ent group passive list {name}`): "
+                             + ", ".join(f"`{k}`" for k in
+                                         m.group_passives[name]))
         return await ctx.send("\n".join(lines))
+
+    if action == "passive":
+        return await _holder_passive(ctx, args, m, "group", 2)
+
+    if action in ("set", "get", "unset"):
+        if await return_help_if_not_enough_args(
+                ctx, args, {"set": 5, "get": 3}.get(action, 4),
+                "ent", "group"):
+            return
+        ref = _ent_store_end(ctx, m, f"group:{args[2]}")
+        name = ref[1]
+        data = m.group_data.get(name) or {}
+        path = args[3] if len(args) > 3 else ""
+        if action == "get" and not path:
+            if not data:
+                return await ctx.send(f"group `{name}` has no data.")
+            return await ctx.send(
+                f"**group `{name}`**\n```json\n"
+                f"{json.dumps(_hide_formula_fields(data), indent=2, sort_keys=True)}\n```")
+        if action == "get":
+            found, v = m.store_read("group", name, path)
+            if not found:
+                return await ctx.send(f"group `{name}`.{path} is unset.")
+            return await ctx.send(f"group `{name}`.{path} = "
+                                  f"{_hide_formula_at(path, v, data)!r}")
+        if action == "unset":
+            if not m.store_delete("group", name, path):
+                return await refuse(ctx, f"❌ group `{name}` has no `{path}`.")
+            return await ctx.send(f"Cleared group `{name}`.{path}.")
+        value = _parse_scalar(args[4], path)
+        m.group_set(name, path, value)
+        value = m.store_read("group", name, path)[1]
+        return await ctx.send(f"group `{name}`.{path} = {value!r}"
+                              + _modifier_lines(m, path, value))
 
     if action == "new":
         if await return_help_if_not_enough_args(ctx, args, 3, "ent", "group"):
@@ -23654,14 +23707,19 @@ async def _ent_group_subcmd(ctx, args, mgr, m):
             parts.append(f"removed {', '.join(f'`{e}`' for e in removed)}")
         if not_in:
             parts.append(f"not members: {', '.join(f'`{e}`' for e in not_in)}")
-        return await ctx.send(f"{parts[0]} {'; '.join(parts[1:])}")
+        return await ctx.send("\n".join(
+            [f"{parts[0]} {'; '.join(parts[1:])}"] + m.groups_emptied()))
 
     if action == "delete":
         if await return_help_if_not_enough_args(ctx, args, 3, "ent", "group"):
             return
         name = args[2]
+        had = [w for w, d in (("data", m.group_data),
+                              ("passives", m.group_passives)) if d.get(name)]
         m.delete_group(name)
-        return await ctx.send(f"Deleted group `{name}`.")
+        return await ctx.send(f"Deleted group `{name}`"
+                              + (f" with its {' and '.join(had)}" if had
+                                 else "") + ".")
 
     # Fallback: show authoritative help for !ent group
     return await _help_fallback(ctx, ["ent", "group"], args[1] if len(args) > 1 else None)
@@ -23956,7 +24014,9 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # Formula substitution is deferred to the per-member recursive call so
     # $(entity[self].x) resolves freshly for each member rather than once
     # against an unbound self.
-    if len(args) >= 2 and isinstance(args[1], str) and args[1].startswith("group:"):
+    # The container commands read `group:NAME` as the group's own data (#701).
+    if len(args) >= 2 and isinstance(args[1], str) \
+            and args[1].startswith("group:") and sub not in _ENT_STORE_SUBS:
         return await _ent_group_dispatch(ctx, args, mgr, m, sub)
 
     # ---- formula substitution ----------------------------------------------
@@ -25734,8 +25794,25 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 #annonate subcommands next to the command itself:
 registry.annotate_sub(
     "ent", "group",
-    usage=("!ent group <list | info <name> | new <name> | add <name> <eid ...> | "
-           "remove <name> <eid ...> | delete <name>>"),
+    usage=("!ent group <list | info <group> | new <name> | add <group> <eid ...> | "
+           "remove <group> <eid ...> | delete <group> | "
+           "set <group> <path> <value> | get <group> [<path>] | "
+           "unset <group> <path>>"
+           " | !ent group passive add <group> <passive_id> <when> "
+           "[target=PATH] [scope=exact|children|deep] [priority=<n>] "
+           "[extra_turns=on|off] [joiners=on|off] [group_turns=on|off] "
+           "[condition=<expr>] <formula ...>"
+           " | !ent group passive list <group>"
+           " | !ent group passive remove <group> <passive_id>"
+           " | !ent group passive <enable | disable> <group> <passive_id | all>"
+           " | !ent group passive priority <group> <passive_id> <n>"
+           " | !ent group passive condition <group> <passive_id> "
+           "[<expression ...> | -]"
+           " | !ent group passive data <group> <passive_id> "
+           "[<path> [<value ...> | -]]"
+           " | !ent group passive <extra_turns | joiners | group_turns> "
+           "<group> <passive_id> <on|off|default> | "
+           + effect_usage("!ent group passive effect <group> <passive_id>")),
     desc=(
         "Manage named entity groups in the active match. An entity can "
         "belong to any number of groups; group membership is stored "
@@ -25750,7 +25827,18 @@ registry.annotate_sub(
         "`new <name>` (create an empty group), "
         "`add <name> <eid> [eid ...]` (add entities), "
         "`remove <name> <eid> [eid ...]` (remove entities; aliases rm/del), "
-        "`delete <name>` (drop the group entirely; members are unaffected)."
+        "`delete <name>` (drop the group with its data and passives; members "
+        "are unaffected).\n"
+        "A group holds data of its own (#701): `set <group> <path> <value>` / "
+        "`get <group> [path]` / `unset <group> <path>`, and formulas and the "
+        "container commands name it `group:<name>` (`var_get('group:sq', "
+        "'ammo')`, `!ent var_add group:sq ammo -1`, `!clamp add group:sq "
+        "ammo min=0`). `modifiers`, `grants_unit_tags`, `watchers` and "
+        "`sprite_effects` in it reach every member, as a team's do, and "
+        "`passive add ...` gives every member a passive (self = the member). "
+        "The last member leaving fires the event `group_emptied` (payload "
+        "`group`); the data stays until the group is deleted. Who may read "
+        "it: team_data_visibility, by the members' teams."
     ),
 )
 registry.annotate_sub(
@@ -27569,6 +27657,26 @@ def _team_data_readable(ctx: ReplyContext, m: "Match", team: str) -> bool:
     return pov is None or str(pov) == str(team)
 
 
+def _group_data_readable(ctx: ReplyContext, m: "Match", name: str) -> bool:
+    """Whether the caller may read group `name`'s data (#701): the
+    team_data_visibility rule by its members' teams, so a group with units
+    of two teams is open to both. A group with no members left is a
+    host's."""
+    return _acts_as_host(ctx, m) or _group_data_open(
+        m, name, _view_pov(ctx, m, []))
+
+
+def _group_data_open(m: "Match", name: str, pov: Optional[str]) -> bool:
+    """Whether a player under view `pov` (None = omniscient) reads group
+    `name`'s data."""
+    mode = str(m.rules.get("team_data_visibility", "own"))
+    if mode != "own":
+        return mode == "all"
+    return pov is None or any(
+        str(m.entities[i].team) == str(pov) for i in m.groups.get(name, ())
+        if i in m.entities)
+
+
 def _host_names_hidden(ctx: ReplyContext, m: "Match") -> bool:
     """Whether the caller, a host of `m`, may name units the channel's view
     hides (W16): the match var pov_host_names_hidden when it is a bool,
@@ -27638,15 +27746,15 @@ _ENT_CORPSE_SUBS = frozenset({"info", "get", "set_var", "unset_var", "tp",
                               "var_add", "clear_var", "var_move",
                               "var_copy"})
 # The `!ent` container commands that take a store in a unit's place (#436:
-# `team:<t>`, `zone:<name>`, `map:<name>`, `match`).
+# `team:<t>`, `group:<name>`, `zone:<name>`, `map:<name>`, `match`).
 _ENT_STORE_SUBS = frozenset({"var_add", "clear_var", "var_move", "var_copy"})
 
 
 def _ent_store_end(ctx: ReplyContext, m: "Match", token: Any
                    ) -> Optional[Tuple[str, str]]:
-    """(kind, name) when `token` names a store (#436), checked: the zone or
-    map exists, and a non-host's view may see the zone and read the team's
-    data; None for a unit or corpse id."""
+    """(kind, name) when `token` names a store (#436), checked: the group,
+    zone or map exists, and a non-host's view may see the zone and read the
+    team's or group's data; None for a unit or corpse id."""
     ref = parse_store_ref(token)
     if ref is None:
         return None
@@ -27660,7 +27768,20 @@ def _ent_store_end(ctx: ReplyContext, m: "Match", token: Any
         raise NotFound(f"Map `{name}` not found.")
     elif kind == "team" and not _team_data_readable(ctx, m, name):
         raise VTTError(f"team `{name}`'s data is hidden from this channel.")
+    elif kind == "group" and (name not in m.groups or
+                              not _group_data_readable(ctx, m, name)):
+        raise NotFound(_no_group_text(ctx, m, name))
     return ref
+
+
+def _no_group_text(ctx: ReplyContext, m: "Match", name: str) -> str:
+    """The refusal for a group that is missing, or whose data this view may
+    not read: one wording for both under a team view."""
+    if _acts_as_host(ctx, m) or _query_pov(ctx, m) is None:
+        return f"Group `{name}` not found."
+    return (f"Could not find a group named `{name}`. Either it does not "
+            f"exist, or this channel currently does not have permission to "
+            f"view it.")
 
 
 def _query_zone(ctx: ReplyContext, m: "Match", name: str) -> None:
@@ -34687,7 +34808,8 @@ def _diff_entity(eid: str, ea: Dict[str, Any], eb: Dict[str, Any],
 # command appends to it, so it would appear in every diff.
 _DIFF_SKIP_KEYS = frozenset({
     "round_number", "active_index", "turn_order", "rules", "entities",
-    "global_passives", "groups", "maps", "map_order", "vars", "team_data",
+    "global_passives", "groups", "group_data", "maps", "map_order", "vars",
+    "team_data",
     "outcome", "event_log", "turns_elapsed", "turn_vacated", "round_started",
     "rng_seed", "rng_pos", "round_acted", "turn_order_dirty",
     "extra_turns", "extra_turn", "side_key", "side_units", "side_skipped",
@@ -34935,6 +35057,8 @@ def _format_snapshot_diff(snap_a: Snapshot, snap_b: Snapshot,
     for name in by_name(set(ga) | set(gb), key=str):
         if not same_value(ga.get(name), gb.get(name)):
             group_lines.append(f"  group `{name}`: {ga.get(name)!r} -> {gb.get(name)!r}")
+    group_lines += _diff_flat("data", sa.get("group_data") or {},
+                              sb.get("group_data") or {}, "  ")
     if group_lines:
         lines.append("- Groups:")
         lines.extend(group_lines)
@@ -36147,6 +36271,8 @@ def _clamp_store_refs(ctx: ReplyContext, m: "Match") -> List[Tuple[str, str]]:
                  if pov is None or m.zone_visible_to(z, pov, mp)]
     refs += [("team", t) for t in by_name(m.team_data)
              if _team_data_readable(ctx, m, t)]
+    refs += [("group", g) for g in by_name(m.group_data)
+             if _group_data_readable(ctx, m, g)]
     return refs
 
 
@@ -36233,6 +36359,7 @@ registry.annotate_sub(
         "the legal side); 'hard' always enforces. Entity-level clamps "
         "completely override system-level clamps on the same path. In the "
         "unit's place a STORE (#364): `team:<t>` (team data), "
+        "`group:<name>` (a group's), "
         "`zone:<name>` (a zone's data; its definition's clamps, `!zone def "
         "clamp`, apply too, the zone's own winning), `map:<name>` (map vars) "
         "or `match` (match vars): a shared mana pool stops at 0, a door's "
@@ -36245,6 +36372,7 @@ registry.annotate_sub(
     "clamp", "remove",
     usage="!clamp remove <eid> <path>",
     desc=("Remove an entity-level clamp, or a store's own (`team:<t>`, "
+          "`group:<name>`, "
           "`zone:<name>`, `map:<name>`, `match`). Aliases: del, rm."),
 )
 registry.annotate_sub(
@@ -36261,7 +36389,8 @@ registry.annotate_sub(
     usage="!clamp list [eid]",
     desc=("List entity-level clamps for one entity (if eid given) or all, "
           "with the stores' clamps (#364) the channel may read; a store "
-          "(`team:<t>`, `zone:<name>`, `map:<name>`, `match`) lists its own "
+          "(`team:<t>`, `group:<name>`, `zone:<name>`, `map:<name>`, "
+          "`match`) lists its own "
           "and, for a zone, its definition's."),
 )
 
@@ -48100,7 +48229,8 @@ def _event_only_on_units(m: Match, name: str) -> bool:
                 or any(p.fires_on(hook) for p in m.held_passives(e)):
             return True
     return any(p.fires_on(hook)
-               for ps in m.team_passives.values() for p in ps.values())
+               for ps in (*m.team_passives.values(),
+                          *m.group_passives.values()) for p in ps.values())
 
 
 @registry.command(
@@ -48109,12 +48239,13 @@ def _event_only_on_units(m: Match, name: str) -> bool:
     desc=(
         "Fire a custom EVENT on the event bus. Every passive subscribed via "
         "`when` = `event:<name>` runs: global passives fire once; passing "
-        "`to=<eid>` ALSO fires that entity's team + own handlers (self = the "
+        "`to=<eid>` ALSO fires that entity's team, group and own handlers (self = the "
         "target) — a directed event. Any other `key=value` pairs form the "
         "event PAYLOAD, readable inside a handler with event_get(key[, "
         "default]) / event_has(key); the handler also sees `event_name`. "
         "Subscribe a handler with `!passive add <eid> <pid> event:<name> "
-        "\"<formula>\"` (or !gpassive / !team passive). The same event fires "
+        "\"<formula>\"` (or !gpassive / !team passive / !ent group passive). "
+        "The same event fires "
         "from formulas via emit(name, payload, target). Decouples cause from "
         "effect — the GM's extensible hook surface. Zones answer events too "
         "(#438): a zone (or zone definition) holding an `event:<name>` hook "
@@ -48160,9 +48291,9 @@ async def emit_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     tail = ("\n" + "\n".join(x for x in log if x)) if any(log) else ""
     if not fired and target is None and zone is None \
             and _event_only_on_units(m, name):
-        # An own or team passive never hears an event sent to nobody.
-        tail += (f"\n💡 A unit's own passives, its statuses' and its team's "
-                 f"answer an event sent to that unit: `!emit {name} "
+        # An own, team or group passive never hears an event sent to nobody.
+        tail += (f"\n💡 A unit's own passives, its statuses', its team's and "
+                 f"its groups' answer an event sent to that unit: `!emit {name} "
                  f"to=<id>`; a `!gpassive` answers every `{name}`.")
     return await ctx.send(
         f"Emitted `{name}`{at}; {fired} handler(s) fired.{tail}")
@@ -48176,6 +48307,120 @@ for _subs, _usage in (
         (('clear',), '!team clear <team> [path]'),
         (('passive',), '!team passive <add <team> <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] <formula ...> | remove <team> <pid> | list <team> | priority <team> <pid> <n> | extra_turns <team> <pid> <on|off|default> | joiners <team> <pid> <on|off|default> | group_turns <team> <pid> <on|off|default> | condition <team> <pid> [<expr ...> | -] | data <team> <pid> [<path> [<value ...> | -]] | enable <team> <pid|all> | disable <team> <pid|all> | effect <team> <pid> <add <name> <effect> [<field>=<value> ...] | remove <name> | list | clear>>')):
     registry.annotate_sub('team', *_subs, usage=_usage)
+
+
+async def _holder_passive(ctx: ReplyContext, args: List[str], m: "Match",
+                          kind: str, at: int) -> Any:
+    """`!team passive ...` and `!ent group passive ...` (#701): the passives
+    a team or a group gives its units. `at` is where the verb stands in
+    `args`; the holder's name and the passive's id follow it."""
+    head = ("team", "passive") if kind == "team" else ("ent", "group")
+    cmd = "!team passive" if kind == "team" else "!ent group passive"
+    noun = kind.capitalize()
+    psub = args[at].lower() if len(args) > at else ""
+    words = args[at + 1:]
+
+    async def short(n: int) -> bool:
+        return await return_help_if_not_enough_args(ctx, args, at + 1 + n,
+                                                    *head)
+    known = ("add", "remove", "del", "rm", "list", "priority", "extra_turns",
+             "joiners", "group_turns", "condition", "data", "enable",
+             "disable", "effect")
+    if psub not in known:
+        return await refuse(ctx, f"❌ Usage: `{cmd} <add|remove|list|priority|"
+                                 f"extra_turns|joiners|group_turns|condition|"
+                                 f"data|enable|disable|effect> ...`")
+    if await short({"add": 4, "list": 1, "condition": 2, "data": 2,
+                    "enable": 2, "disable": 2, "remove": 2, "del": 2,
+                    "rm": 2}.get(psub, 3)):
+        return
+    name = words[0]
+    if kind == "group" and name not in m.groups:
+        raise NotFound(f"Group `{name}` not found.")
+    held = m.holder_passives(kind)
+    if psub == "list":
+        _check_tail(args, at + 2, (), f"{cmd} list <{kind}>")
+        bucket = held.get(name) or {}
+        if not bucket:
+            return await ctx.send(f"{kind} `{name}` has no passives.")
+        lines = [f"{noun} passives for `{name}`:"]
+        for pid, p in bucket.items():
+            lines.append(_format_passive_line(pid, p))
+        return await ctx.send("\n".join(lines))
+    if psub in ("enable", "disable"):
+        _check_tail(args, at + 3, (), f"{cmd} {psub} <{kind}> "
+                                      f"<passive_id|all>")
+        if not held.get(name):
+            return await refuse(ctx, f"❌ {kind} `{name}` has no passives.")
+        return await ctx.send(_toggle_passives(
+            held[name], words[1], psub == "enable", f"{kind} `{name}`"))
+    pid = words[1]
+    if psub == "add":
+        target_val, scope_val, prio, xturns, joiners, gturns, cond, rest = \
+            _passive_opts(words[3:], words[2])
+        formula = normalize_body_source(" ".join(rest).strip())
+        try:
+            when = ",".join(passive_hooks(words[2].lower()))
+        except VTTError as ex:
+            return await _refuse_ex(ctx, ex)
+        if not formula:
+            return await refuse(ctx, "❌ passive formula cannot be empty.")
+        try:
+            _check_passive_formulas(formula, cond, m.formula_functions.keys())
+        except VTTError as ex:
+            return await _refuse_ex(ctx, ex)
+        if pid in (held.get(name) or {}):
+            return await refuse(ctx, f"❌ {kind} `{name}` already has passive "
+                                     f"`{pid}`.")
+        held.setdefault(name, {})[pid] = Passive(
+            id=pid, when=when, formula=formula, target=target_val,
+            scope=scope_val, priority=prio, extra_turns=xturns,
+            joiners=joiners, group_turns=gturns, condition=cond)
+        return await ctx.send(
+            f"Added {kind} passive `{pid}` ({when}) to `{name}`."
+            + _selfless_warning("", when, formula))
+    p = (held.get(name) or {}).get(pid)
+    if p is None:
+        return await refuse(ctx, f"❌ {kind} `{name}` has no passive `{pid}`.")
+    label = f"{noun} passive `{name}.{pid}`"
+    if psub in ("remove", "del", "rm"):
+        _check_tail(args, at + 3, (), f"{cmd} remove <{kind}> <passive_id>")
+        del held[name][pid]
+        if not held[name]:
+            del held[name]
+        return await ctx.send(f"Removed {kind} passive `{pid}` from "
+                              f"`{name}`.")
+    if psub == "effect":
+        # #624: sprite effects on every unit of the holder.
+        new, reply = edit_effects(
+            words[2:], p.sprite_effects, f"{kind} passive `{name}.{pid}`",
+            effect_usage(f"{cmd} effect <{kind}> <passive_id>"))
+        if new is not _UNCHANGED:
+            p.sprite_effects = new
+        return await ctx.send(reply)
+    if psub in ("condition", "data"):
+        _c, reply = _passive_field_edit(psub, p, words[2:], label,
+                                        m.formula_functions.keys())
+        return await ctx.send(reply)
+    if psub == "priority":
+        _check_tail(args, at + 4, (),
+                    f"{cmd} priority <{kind}> <passive_id> <n>")
+        p.priority = checked_priority(words[2], "priority")
+        return await ctx.send(f"{label} now has priority {p.priority} "
+                              f"(higher runs first).")
+    _check_tail(args, at + 4, (), f"{cmd} {psub} <{kind}> <passive_id> "
+                                  f"<on|off|default>")
+    if psub == "extra_turns":
+        p.extra_turns = _extra_turns_word(words[2], psub)
+        return await ctx.send(f"{label} on extra turns: "
+                              f"{_extra_turns_text(p.extra_turns)}.")
+    if psub == "joiners":
+        p.joiners = _joiners_word(words[2], psub)
+        return await ctx.send(f"{label} for joiners: "
+                              f"{_joiners_text(p.joiners)}.")
+    p.group_turns = _group_turns_word(words[2], psub)
+    return await ctx.send(f"{label} for group turns: "
+                          f"{_group_turns_text(p.group_turns)}.")
 
 
 @registry.command(
@@ -48286,137 +48531,7 @@ async def team_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"Cleared all data + passives for team `{team}`.")
 
     if sub == "passive":
-        psub = args[1].lower() if len(args) >= 2 else ""
-        if psub == "add":
-            if await return_help_if_not_enough_args(ctx, args, 6, "team", "passive"):
-                return
-            team, pid, when = args[2], args[3], args[4]
-            target_val, scope_val, prio, xturns, joiners, gturns, cond, words = _passive_opts(args[5:], when)
-            formula = normalize_body_source(" ".join(words).strip())
-            try:
-                when = ",".join(passive_hooks(when.lower()))
-            except VTTError as ex:
-                return await _refuse_ex(ctx, ex)
-            if not formula:
-                return await refuse(ctx, "❌ passive formula cannot be empty.")
-            try:
-                _check_passive_formulas(formula, cond,
-                                        m.formula_functions.keys())
-            except VTTError as ex:
-                return await _refuse_ex(ctx, ex)
-            bucket = m.team_passives.setdefault(team, {})
-            if pid in bucket:
-                return await refuse(ctx, f"❌ team `{team}` already has passive `{pid}`.")
-            bucket[pid] = Passive(id=pid, when=when, formula=formula,
-                                  target=target_val, scope=scope_val,
-                                  priority=prio, extra_turns=xturns, joiners=joiners, group_turns=gturns,
-                                  condition=cond)
-            return await ctx.send(
-                f"Added team passive `{pid}` ({when}) to `{team}`."
-                + _selfless_warning("", when, formula))
-        if psub == "priority":
-            if await return_help_if_not_enough_args(ctx, args, 5, "team", "passive"):
-                return
-            _check_tail(args, 5, (),
-                        "!team passive priority <team> <passive_id> <n>")
-            team, pid = args[2], args[3]
-            p = m.team_passives.get(team, {}).get(pid)
-            if p is None:
-                return await refuse(ctx, f"❌ team `{team}` has no passive `{pid}`.")
-            p.priority = checked_priority(args[4], "priority")
-            return await ctx.send(f"Team passive `{team}.{pid}` now has "
-                                  f"priority {p.priority} (higher runs first).")
-        if psub == "effect":
-            # #624: sprite effects on every unit of the team.
-            if await return_help_if_not_enough_args(ctx, args, 5, "team", "passive"):
-                return
-            team, pid = args[2], args[3]
-            p = m.team_passives.get(team, {}).get(pid)
-            if p is None:
-                return await refuse(ctx, f"❌ team `{team}` has no passive `{pid}`.")
-            new, reply = edit_effects(
-                args[4:], p.sprite_effects, f"team passive `{team}.{pid}`",
-                effect_usage("!team passive effect <team> <passive_id>"))
-            if new is not _UNCHANGED:
-                p.sprite_effects = new
-            return await ctx.send(reply)
-        if psub in ("enable", "disable"):
-            if await return_help_if_not_enough_args(ctx, args, 4, "team", "passive"):
-                return
-            _check_tail(args, 4, (), f"!team passive {psub} <team> "
-                                     f"<passive_id|all>")
-            team = args[2]
-            if team not in m.team_passives:
-                return await refuse(ctx, f"❌ team `{team}` has no passives.")
-            return await ctx.send(_toggle_passives(
-                m.team_passives[team], args[3], psub == "enable",
-                f"team `{team}`"))
-        if psub in ("condition", "data"):
-            if await return_help_if_not_enough_args(ctx, args, 4, "team", "passive"):
-                return
-            team, pid = args[2], args[3]
-            p = m.team_passives.get(team, {}).get(pid)
-            if p is None:
-                return await refuse(ctx, f"❌ team `{team}` has no passive `{pid}`.")
-            _c, reply = _passive_field_edit(psub, p, args[4:],
-                                            f"Team passive `{team}.{pid}`",
-                                            m.formula_functions.keys())
-            return await ctx.send(reply)
-        if psub == "extra_turns":
-            if await return_help_if_not_enough_args(ctx, args, 5, "team", "passive"):
-                return
-            _check_tail(args, 5, (), "!team passive extra_turns <team> "
-                                     "<passive_id> <on|off|default>")
-            team, pid = args[2], args[3]
-            p = m.team_passives.get(team, {}).get(pid)
-            if p is None:
-                return await refuse(ctx, f"❌ team `{team}` has no passive `{pid}`.")
-            p.extra_turns = _extra_turns_word(args[4], "extra_turns")
-            return await ctx.send(f"Team passive `{team}.{pid}` on extra "
-                                  f"turns: {_extra_turns_text(p.extra_turns)}.")
-        if psub == "joiners":
-            if await return_help_if_not_enough_args(ctx, args, 5, "team", "passive"):
-                return
-            _check_tail(args, 5, (), "!team passive joiners <team> "
-                                     "<passive_id> <on|off|default>")
-            team, pid = args[2], args[3]
-            p = m.team_passives.get(team, {}).get(pid)
-            if p is None:
-                return await refuse(ctx, f"❌ team `{team}` has no passive `{pid}`.")
-            p.joiners = _joiners_word(args[4], "joiners")
-            return await ctx.send(f"Team passive `{team}.{pid}` for "
-                                  f"joiners: {_joiners_text(p.joiners)}.")
-        if psub == "group_turns":
-            if await return_help_if_not_enough_args(ctx, args, 5, "team", "passive"):
-                return
-            _check_tail(args, 5, (), "!team passive group_turns <team> "
-                                     "<passive_id> <on|off|default>")
-            team, pid = args[2], args[3]
-            p = m.team_passives.get(team, {}).get(pid)
-            if p is None:
-                return await refuse(ctx, f"❌ team `{team}` has no passive `{pid}`.")
-            p.group_turns = _group_turns_word(args[4], "group_turns")
-            return await ctx.send(f"Team passive `{team}.{pid}` for "
-                                  f"group turns: {_group_turns_text(p.group_turns)}.")
-        if psub in ("remove", "del", "rm"):
-            if await return_help_if_not_enough_args(ctx, args, 4, "team", "passive"):
-                return
-            team, pid = args[2], args[3]
-            bucket = m.team_passives.get(team, {})
-            if bucket.pop(pid, None) is None:
-                return await refuse(ctx, f"❌ team `{team}` has no passive `{pid}`.")
-            return await ctx.send(f"Removed team passive `{pid}` from `{team}`.")
-        if psub == "list":
-            if await return_help_if_not_enough_args(ctx, args, 3, "team", "passive"):
-                return
-            bucket = m.team_passives.get(args[2], {})
-            if not bucket:
-                return await ctx.send(f"team `{args[2]}` has no passives.")
-            lines = [f"Team passives for `{args[2]}`:"]
-            for pid, p in bucket.items():
-                lines.append(_format_passive_line(pid, p))
-            return await ctx.send("\n".join(lines))
-        return await refuse(ctx, "❌ Usage: `!team passive <add|remove|list|priority|extra_turns|condition|data|enable|disable|effect> ...`")
+        return await _holder_passive(ctx, args, m, "team", 1)
 
     return await _help_fallback(ctx, ["team"], args[0] if args else None)
 
@@ -54246,12 +54361,13 @@ def _help_effects() -> str:
                 parts.append(f"{k} {'/'.join(spec[1])}, default {spec[2]}")
         out.append(f"• `{eff}`: " + "; ".join(parts))
     out.append("Holders: `!ent effect`, `!status effect` / `overlay_effect`, "
-               "`!passive` / `!gpassive` / `!team passive` / `!defpassive "
+               "`!passive` / `!gpassive` / `!team passive` / `!ent group "
+               "passive` / `!defpassive "
                "effect`, `!zone effect`, `!zone def effect`, `!tile effect`, "
                "`!tile def effect`, `!map effect` (a whole map: colours "
                "only), `!system effect <system> team|active|"
                "corpse`; containers under the sprite_effect_sources roots "
-               "and team data hold a `sprite_effects` key. `!map scene list` "
+               "and team or group data hold a `sprite_effects` key. `!map scene list` "
                "shows what each placement gets.")
     return "\n".join(out)
 

@@ -5928,7 +5928,7 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     "watch_add", "watch_remove", "watch_exists", "watchers_of",
     # Passives, watchers, reveals and parts from formulas (#394, #55,
     # #392, #393): the twins of their commands.
-    "passive_add", "passive_remove", "gpassive_add", "gpassive_remove", "team_passive_add", "team_passive_remove", "passive_enable", "gpassive_enable", "team_passive_enable", "watcher_enable", "reveal_cells", "reveal_clear", "part_attach", "part_detach", "part_remove",
+    "passive_add", "passive_remove", "gpassive_add", "gpassive_remove", "team_passive_add", "team_passive_remove", "group_passive_add", "group_passive_remove", "group_passive_enable", "passive_enable", "gpassive_enable", "team_passive_enable", "watcher_enable", "reveal_cells", "reveal_clear", "part_attach", "part_detach", "part_remove",
     # Entity-anchored auras: bind a zone to an entity so its cells track
     # the entity's footprint (re-stamped on move). radius 0 = the
     # footprint itself.
@@ -6172,7 +6172,7 @@ ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "zone_place", "zone_move", "zone_step", "zone_set_owner",
     "zone_grow", "zone_shrink",
     "watch_add", "watch_remove",
-    "passive_add", "passive_remove", "gpassive_add", "gpassive_remove", "team_passive_add", "team_passive_remove", "passive_enable", "gpassive_enable", "team_passive_enable", "watcher_enable", "reveal_cells", "reveal_clear", "part_attach", "part_detach", "part_remove",
+    "passive_add", "passive_remove", "gpassive_add", "gpassive_remove", "team_passive_add", "team_passive_remove", "group_passive_add", "group_passive_remove", "group_passive_enable", "passive_enable", "gpassive_enable", "team_passive_enable", "watcher_enable", "reveal_cells", "reveal_clear", "part_attach", "part_detach", "part_remove",
     "mount", "dismount", "switch_slot",
     "damage_part", "damage_spread",
     "team_set", "team_add",
@@ -9486,7 +9486,9 @@ class FormulaEngine:
                 raise FormulaError(str(ex))
         def _group_remove(name: Any, eid_token: Any) -> bool:
             """group_remove(name, eid): take the unit out of group `name`;
-            False when it wasn't there (or no such group)."""
+            False when it wasn't there (or no such group). The last one
+            leaving fires the event `group_emptied` (payload `group`); the
+            group keeps its data."""
             if not isinstance(name, str):
                 raise FormulaError("group_remove(name, eid): name must be a string.")
             eid = _eid(eid_token)
@@ -9497,7 +9499,9 @@ class FormulaEngine:
             # rather than crashing the passive chain.
             if name not in match.groups:
                 return False
-            return match.remove_from_group(name, eid)
+            left = match.remove_from_group(name, eid)
+            match.surface_log(match.groups_emptied())
+            return left
         def _self_id() -> str:
             """self_id(): the id `self` names in this formula (the passive's
             unit, the action's actor, ...)."""
@@ -11576,8 +11580,8 @@ class FormulaEngine:
             order — formulas iterating this get a stable order. Engine
             keys (`__template`, `__follows`, any `__name`) are left out, so
             a loop over an inventory sees only its items. `eid` may be a
-            corpse or a store (#436: `team:<t>`, `zone:<name>`,
-            `map:<name>`, `match`)."""
+            corpse or a store (#436: `team:<t>`, `group:<name>`,
+            `zone:<name>`, `map:<name>`, `match`)."""
             if not isinstance(path, str):
                 raise FormulaError("var_keys(eid, path): path must be a string.")
             eid, e = _var_end(eid_t, "var_keys")
@@ -11595,7 +11599,7 @@ class FormulaEngine:
             """var_has(eid, path): True iff the dotted vars path resolves
             on this entity. Off-grid / nested-into-scalar / missing all
             return False (no raise). `eid` may be a corpse or a store
-            (`team:<t>`, `zone:<name>`, `map:<name>`, `match`)."""
+            (`team:<t>`, `group:<name>`, `zone:<name>`, `map:<name>`, `match`)."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("var_has(eid, path): path must be a non-empty string.")
             handled, found, _v = _other_read(eid_t, path, "var_has")
@@ -11620,7 +11624,7 @@ class FormulaEngine:
             supplied, in which case it's returned instead (mirrors corpse_var,
             so `var_get('hero','alarms',0)+1` works — the obvious create-or-read
             idiom without a var_has guard). `eid` may be a corpse or a
-            store (`team:<t>`, `zone:<name>`, `map:<name>`, `match`)."""
+            store (`team:<t>`, `group:<name>`, `zone:<name>`, `map:<name>`, `match`)."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("var_get(eid, path): path must be a non-empty string.")
             handled, found, v = _other_read(eid_t, path, "var_get")
@@ -11640,10 +11644,17 @@ class FormulaEngine:
         def _var_set(eid_t: Any, path: Any, value: Any) -> Any:
             """var_set(eid, path, value): runtime-path equivalent of
             entity[eid].path = value, var hooks included — the same as the static-path
-            form, just with a computed path. Returns the written value."""
+            form, just with a computed path. Returns the written value. `eid`
+            may be a corpse or a store (`group:sq`, `team:red`,
+            `zone:<name>`, `map:<name>`, `match`), whose writes fire no var
+            hooks."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("var_set(eid, path, value): path must be a non-empty string.")
-            eid, e = _resolve_entity(eid_t, "var_set")
+            eid, e = _var_end(eid_t, "var_set")
+            if e is None or _is_store(e):
+                _end_write(eid, e, path, value, "var_set")
+                _end_note(eid, e)
+                return value
             # Mirror the positional-axis safety check in _write: x/y
             # are read-only here too. Reusing the same set keeps the
             # static and dynamic paths consistent.
@@ -11658,12 +11669,17 @@ class FormulaEngine:
             """var_del(eid, path): runtime-path equivalent of removing
             a var, on_var_removed hooks included. Returns True iff the path existed (and was removed);
             False if absent (no error, no hook). Vital vars (hp,
-            max_hp, initiative) can't be removed."""
+            max_hp, initiative) can't be removed. `eid` may be a corpse or a
+            store, as in var_set."""
             if not isinstance(path, str) or not path:
                 raise FormulaError("var_del(eid, path): path must be a non-empty string.")
-            eid, e = _resolve_entity(eid_t, "var_del")
+            eid, e = _var_end(eid_t, "var_del")
             if not _var_has(eid_t, path):
                 return False
+            if e is None or _is_store(e):
+                _end_delete(eid, e, path, "var_del")
+                _end_note(eid, e)
+                return True
             try:
                 match.surface_log(e.remove_var(path))
             except VTTError as ex:
@@ -11702,7 +11718,7 @@ class FormulaEngine:
             """One end of a container helper (#436): (id, the living unit),
             (id, None) for a corpse (#268), or (store ref, (kind, name))
             for team data, a zone's data, a map's vars or the match vars
-            (`team:<t>`, `zone:<name>`, `map:<name>`, `match`)."""
+            (`team:<t>`, `group:<name>`, `zone:<name>`, `map:<name>`, `match`)."""
             ref = parse_store_ref(token)
             if ref is not None:
                 try:
@@ -11784,7 +11800,7 @@ class FormulaEngine:
             moved); False if absent (no-op). The loot / give / drop primitive.
             Either end may be a corpse (#268): looting a body, or planting
             something on one (a corpse write runs no hooks), or a store
-            (#436): `team:<t>` (team data), `zone:<name>` (a chest's
+            (#436): `team:<t>` (team data), `group:<name>`, `zone:<name>` (a chest's
             loot), `map:<name>` or `match`; a store end fires no var
             hooks, the unit end its own."""
             if not (isinstance(src_path, str) and src_path):
@@ -15317,6 +15333,43 @@ class FormulaEngine:
             bucket[p.id] = p
             return True
 
+        def _group_named(fname: str, name: Any) -> str:
+            if not isinstance(name, str) or name not in match.groups:
+                raise FormulaError(f"{fname}: no group {name!r}.")
+            return name
+
+        def _group_passive_add(name: Any, pid: Any, when: Any, formula: Any,
+                               priority: Any = 0, target: Any = "",
+                               scope: Any = "deep", extra_turns: Any = None,
+                               condition: Any = "", joiners: Any = None,
+                               group_turns: Any = None) -> bool:
+            """group_passive_add(name, id, when, formula, priority=0,
+            target='', scope='deep', extra_turns=None, condition='', joiners=None, group_turns=None): a passive on every
+            unit of group `name` (#701), as `!ent group passive add`
+            (self = the member). Refused when the group has one of that id.
+            Returns True."""
+            g = _group_named("group_passive_add", name)
+            p = _new_passive("group_passive_add", pid, when, formula,
+                             priority, target, scope, extra_turns, condition,
+                             joiners, group_turns)
+            bucket = match.group_passives.setdefault(g, {})
+            if p.id in bucket:
+                raise FormulaError(f"group_passive_add: group `{g}` already "
+                                   f"has a passive `{p.id}`.")
+            bucket[p.id] = p
+            return True
+
+        def _group_passive_remove(name: Any, pid: Any) -> bool:
+            """group_passive_remove(name, id): remove the group's passive
+            `id`. Returns True iff there was one."""
+            g = _group_named("group_passive_remove", name)
+            bucket = match.group_passives.get(g) or {}
+            if bucket.pop(str(pid), None) is None:
+                return False
+            if not bucket:
+                match.group_passives.pop(g, None)
+            return True
+
         def _team_passive_remove(team: Any, pid: Any) -> bool:
             """team_passive_remove(team, id): remove the team passive
             `id`. Returns True iff there was one."""
@@ -15370,6 +15423,14 @@ class FormulaEngine:
             t = _team_key("team_passive_enable", team)
             return _toggle("team_passive_enable",
                            match.team_passives.get(t) or {}, pid, on)
+
+        def _group_passive_enable(name: Any, pid: Any, on: Any = True) -> int:
+            """group_passive_enable(name, id, on=True): switch group `name`'s
+            passive `id` (or `all`) on or off (#701). Returns how many
+            changed."""
+            g = _group_named("group_passive_enable", name)
+            return _toggle("group_passive_enable",
+                           match.group_passives.get(g) or {}, pid, on)
 
         def _watcher_enable(name: Any, on: Any = True) -> bool:
             """watcher_enable(name, on=True): switch the match watcher
@@ -15468,6 +15529,9 @@ class FormulaEngine:
         ns["gpassive_remove"]      = _gpassive_remove
         ns["team_passive_add"]     = _team_passive_add
         ns["team_passive_remove"]  = _team_passive_remove
+        ns["group_passive_add"]    = _group_passive_add
+        ns["group_passive_remove"] = _group_passive_remove
+        ns["group_passive_enable"] = _group_passive_enable
         ns["passive_enable"]       = _passive_enable
         ns["gpassive_enable"]      = _gpassive_enable
         ns["team_passive_enable"]  = _team_passive_enable
@@ -16052,7 +16116,7 @@ class FormulaEngine:
         def _passive_where(owner: Any, pid: Any, fn: str):
             """(place, passive id) of the passive `pid` of `owner`: a unit
             id (its own passive, else one it holds in a status or an item),
-            `global` or `team:<team>`."""
+            `global`, `team:<team>` or `group:<name>`."""
             from logic import passive_place
             if not isinstance(pid, str) or not pid:
                 raise FormulaError(f"{fn}: `id` is a passive id.")
@@ -16060,12 +16124,13 @@ class FormulaEngine:
                 if pid not in match.global_passives:
                     raise FormulaError(f"{fn}: no global passive `{pid}`.")
                 return ("global",), pid
-            if isinstance(owner, str) and owner.startswith("team:"):
-                team = owner[5:]
-                if pid not in (match.team_passives.get(team) or {}):
-                    raise FormulaError(f"{fn}: team `{team}` has no passive "
-                                       f"`{pid}`.")
-                return ("team", team), pid
+            if isinstance(owner, str) and owner.startswith(("team:",
+                                                            "group:")):
+                kind, _, name = owner.partition(":")
+                if pid not in (match.holder_passives(kind).get(name) or {}):
+                    raise FormulaError(f"{fn}: {kind} `{name}` has no "
+                                       f"passive `{pid}`.")
+                return (kind, name), pid
             eid, e = _resolve_entity(owner, fn)
             if pid in e.passives:
                 return ("own", eid), pid
@@ -16079,7 +16144,8 @@ class FormulaEngine:
             """passive_get(owner, id, key, default=None, unit=None): the
             value at `key` (a dotted path) in passive `id`'s own data, else
             `default`. `owner` is a unit id (its own passive, else one a
-            status or an item of it holds), `global` or `team:<team>`.
+            status or an item of it holds), `global`, `team:<team>` or
+            `group:<name>`.
             With `unit`, the data the passive keeps for that unit
             (`this_passive_unit` when it fires there) instead."""
             from logic import (passive_data_read, passive_unit_key,
@@ -18900,7 +18966,7 @@ class FormulaEngine:
             container's `formulas` dict; the path leaves that word out:
             eval_at('hero', 'equipped.sword.to_hit', target='gob')
             runs hero.equipped.sword.formulas.to_hit. `owner` is a unit, a store
-            (`zone:<name>`, `team:<t>`, `map:<name>`, `match`), or `source` /
+            (`zone:<name>`, `team:<t>`, `group:<name>`, `map:<name>`, `match`), or `source` /
             `this_action` in an action; 'status:burn.tick_damage' names a
             status the unit holds. Inside it `self` is that unit (the
             caller's for a store or a source), `source` the container, and

@@ -909,9 +909,11 @@ def match_slots(m: Match) -> Iterator[Slot]:
                    func_name=fname, write=fwrite)
     for pid, p in by_name(m.global_passives.items()):
         yield from _passive_obj_slots(f"global passive `{pid}`", p)
-    for team, ps in by_name(m.team_passives.items()):
-        for pid, p in by_name(ps.items()):
-            yield from _passive_obj_slots(f"team `{team}` passive `{pid}`", p)
+    for kind in ("team", "group"):
+        for name, ps in by_name(m.holder_passives(kind).items()):
+            for pid, p in by_name(ps.items()):
+                yield from _passive_obj_slots(
+                    f"{kind} `{name}` passive `{pid}`", p)
     for eid, e in by_name(m.entities.items()):
         for pid, p in by_name(e.passives.items()):
             yield from _passive_obj_slots(f"`{eid}` passive `{pid}`", p,
@@ -940,11 +942,13 @@ def match_slots(m: Match) -> Iterator[Slot]:
         yield from watcher_record_slots(
             f"watcher `{wname}`", w, (),
             lambda p, t, _w=wname: set_in(m.watchers[_w], p, t))
-    for team, td in by_name(m.team_data.items()):
-        yield from walk_data(f"team `{team}`", td if isinstance(td, dict)
-                             else {},
-                             setter=lambda p, t, _t=team: m.team_set(
-                                 _t, ".".join(p), t), root_tag=None)
+    for kind in ("team", "group"):
+        for name, td in by_name(m.holder_data(kind).items()):
+            yield from walk_data(f"{kind} `{name}`", td
+                                 if isinstance(td, dict) else {},
+                                 setter=lambda p, t, _k=kind, _n=name:
+                                 m.store_write(_k, _n, ".".join(p), t),
+                                 root_tag=None)
     for sname, sdef in by_name(m.status_definitions.items()):
         yield from status_def_slots(
             f"status `{sname}`", sdef,
@@ -1343,6 +1347,19 @@ def prefab_slots(name: str, pf: Any,
             return None
         return lambda p, t: setter(base + p, t)
     yield from _saved_area_slots(owner, pf, setter)
+    for key in ("group_data", "group_passives"):
+        held = pf.get(key)
+        for g, d in by_name(held.items()) if isinstance(held, dict) else ():
+            if not isinstance(d, dict):
+                continue
+            if key == "group_data":
+                yield from walk_data(f"{owner} group `{g}`", d,
+                                     setter=sub((key, g)), root_tag=None)
+                continue
+            for pid, rec in by_name(d.items()):
+                yield from passive_record_slots(
+                    f"{owner} group `{g}` passive `{pid}`", rec, (),
+                    sub((key, g, pid)))
     yield from definition_slots(owner, pf.get("definitions"),
                                 sub(("definitions",)))
 
@@ -1584,6 +1601,10 @@ NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
     "team_passive_add": {"pid": "passive", "formula": "formula",
                          "condition": "formula"},
     "team_passive_enable": {"pid": "passive"},
+    "group_passive_add": {"name": "group", "pid": "passive",
+                          "formula": "formula", "condition": "formula"},
+    "group_passive_enable": {"name": "group", "pid": "passive"},
+    "group_passive_remove": {"name": "group", "pid": "passive"},
     "team_passive_remove": {"pid": "passive"},
     # watchers
     "watch_add": {"name": "watcher", "condition": "formula",
@@ -1606,6 +1627,8 @@ _FORMULA_ARG_MODES: Dict[Tuple[str, str], str] = {
     ("gpassive_add", "condition"): "eval",
     ("team_passive_add", "formula"): "exec",
     ("team_passive_add", "condition"): "eval",
+    ("group_passive_add", "formula"): "exec",
+    ("group_passive_add", "condition"): "eval",
 }
 
 # Parameter names that could name a stored thing; a built-in taking one
@@ -1780,7 +1803,7 @@ _MEMO: Dict[Tuple[Any, ...], Analysis] = {}
 MEMO_LIMIT = 5000
 
 _TOKENS = frozenset({"self", "this", "current", "parent"})
-_STORE_PREFIXES = ("team:", "zone:", "map:")
+_STORE_PREFIXES = ("team:", "group:", "zone:", "map:")
 
 
 class _Text:
@@ -2827,8 +2850,9 @@ def match_data_stores(m: Match) -> Iterator[Tuple[str, Any]]:
             if isinstance(tile, dict):
                 yield f"tile ({x},{y})", {k: v for k, v in tile.items()
                                           if k != "hooks"}
-    for team, td in by_name(m.team_data.items()):
-        yield f"team `{team}` data", td
+    for kind in ("team", "group"):
+        for name, td in by_name(m.holder_data(kind).items()):
+            yield f"{kind} `{name}` data", td
     yield "match var", m.vars
     for zname in m.zone_names():
         z = m.find_zone(zname) or {}

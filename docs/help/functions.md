@@ -1,7 +1,7 @@
 <!-- Written by tools/make_reference.py from the bot's own help texts. Edit those, then run the script. -->
 # Formula functions
 
-494 functions, as `!help function <name>` describes them.
+497 functions, as `!help function <name>` describes them.
 
 ### abs
 
@@ -813,7 +813,7 @@ zone names the entity currently stands in (sorted; loopable); tag= / definition=
 `eval_at(owner, path, default=None, **args)`
 
 *changes the match (not allowed in $() arguments).*  
-run a formula kept in data and return its value. Formulas stand in a container's `formulas` dict; the path leaves that word out: eval_at('hero', 'equipped.sword.to_hit', target='gob') runs hero.equipped.sword.formulas.to_hit. `owner` is a unit, a store (`zone:<name>`, `team:<t>`, `map:<name>`, `match`), or `source` / `this_action` in an action; 'status:burn.tick_damage' names a status the unit holds. Inside it `self` is that unit (the caller's for a store or a source), `source` the container, and each named argument its value. An entry is a text, which takes any argument, or {"params": "target, bonus=0", "body": "..."}. With default=, a missing formula gives that value.
+run a formula kept in data and return its value. Formulas stand in a container's `formulas` dict; the path leaves that word out: eval_at('hero', 'equipped.sword.to_hit', target='gob') runs hero.equipped.sword.formulas.to_hit. `owner` is a unit, a store (`zone:<name>`, `team:<t>`, `group:<name>`, `map:<name>`, `match`), or `source` / `this_action` in an action; 'status:burn.tick_damage' names a status the unit holds. Inside it `self` is that unit (the caller's for a store or a source), `source` the container, and each named argument its value. An entry is a text, which takes any argument, or {"params": "target, bonus=0", "body": "..."}. With default=, a missing formula gives that value.
 
 ### event_get
 
@@ -1067,12 +1067,33 @@ the ids in group `name`, in the order they joined (loopable; [] for no such grou
 *reads the match; usable in $(); loopable (`for x in ...`).*  
 the names of the match's unit groups (`!ent group`), sorted. Loopable.
 
+### group_passive_add
+
+`group_passive_add(name, id, when, formula, priority=0, target='', scope='deep', extra_turns=None, condition='', joiners=None, group_turns=None)`
+
+*changes the match (not allowed in $() arguments).*  
+a passive on every unit of group `name` (#701), as `!ent group passive add` (self = the member). Refused when the group has one of that id. Returns True.
+
+### group_passive_enable
+
+`group_passive_enable(name, id, on=True)`
+
+*changes the match (not allowed in $() arguments).*  
+switch group `name`'s passive `id` (or `all`) on or off (#701). Returns how many changed.
+
+### group_passive_remove
+
+`group_passive_remove(name, id)`
+
+*changes the match (not allowed in $() arguments).*  
+remove the group's passive `id`. Returns True iff there was one.
+
 ### group_remove
 
 `group_remove(name, eid)`
 
 *changes the match (not allowed in $() arguments).*  
-take the unit out of group `name`; False when it wasn't there (or no such group).
+take the unit out of group `name`; False when it wasn't there (or no such group). The last one leaving fires the event `group_emptied` (payload `group`); the group keeps its data.
 
 ### group_size
 
@@ -1744,7 +1765,7 @@ switch the unit's own passive `id` (or `all`) on or off (#55). A disabled passiv
 `passive_get(owner, id, key, default=None, unit=None)`
 
 *reads the match; usable in $().*  
-the value at `key` (a dotted path) in passive `id`'s own data, else `default`. `owner` is a unit id (its own passive, else one a status or an item of it holds), `global` or `team:<team>`. With `unit`, the data the passive keeps for that unit (`this_passive_unit` when it fires there) instead.
+the value at `key` (a dotted path) in passive `id`'s own data, else `default`. `owner` is a unit id (its own passive, else one a status or an item of it holds), `global`, `team:<team>` or `group:<name>`. With `unit`, the data the passive keeps for that unit (`this_passive_unit` when it fires there) instead.
 
 ### passive_remove
 
@@ -3046,21 +3067,21 @@ number of immediate children at the dotted vars path. Empty path = number of top
 `var_del(eid, path)`
 
 *changes the match (not allowed in $() arguments).*  
-runtime-path equivalent of removing a var, on_var_removed hooks included. Returns True iff the path existed (and was removed); False if absent (no error, no hook). Vital vars (hp, max_hp, initiative) can't be removed.
+runtime-path equivalent of removing a var, on_var_removed hooks included. Returns True iff the path existed (and was removed); False if absent (no error, no hook). Vital vars (hp, max_hp, initiative) can't be removed. `eid` may be a corpse or a store, as in var_set.
 
 ### var_get
 
 `var_get(eid, path[, default])`
 
 *reads the match; usable in $().*  
-runtime-path equivalent of entity[eid].path. Raises on a missing path UNLESS a `default` is supplied, in which case it's returned instead (mirrors corpse_var, so `var_get('hero','alarms',0)+1` works — the obvious create-or-read idiom without a var_has guard). `eid` may be a corpse or a store (`team:<t>`, `zone:<name>`, `map:<name>`, `match`).
+runtime-path equivalent of entity[eid].path. Raises on a missing path UNLESS a `default` is supplied, in which case it's returned instead (mirrors corpse_var, so `var_get('hero','alarms',0)+1` works — the obvious create-or-read idiom without a var_has guard). `eid` may be a corpse or a store (`team:<t>`, `group:<name>`, `zone:<name>`, `map:<name>`, `match`).
 
 ### var_has
 
 `var_has(eid, path)`
 
 *reads the match; usable in $().*  
-True iff the dotted vars path resolves on this entity. Off-grid / nested-into-scalar / missing all return False (no raise). `eid` may be a corpse or a store (`team:<t>`, `zone:<name>`, `map:<name>`, `match`).
+True iff the dotted vars path resolves on this entity. Off-grid / nested-into-scalar / missing all return False (no raise). `eid` may be a corpse or a store (`team:<t>`, `group:<name>`, `zone:<name>`, `map:<name>`, `match`).
 
 ### var_has_key
 
@@ -3074,7 +3095,7 @@ True iff the value at `path` is a dict that contains `key`. Tolerant — returns
 `var_keys(eid, path="")`
 
 *reads the match; usable in $(); loopable (`for x in ...`).*  
-keys at a dotted vars path. Empty path = top-level var names. Non-dict at the path errors (you can't list keys of a scalar). Returns insertion order — formulas iterating this get a stable order. Engine keys (`__template`, `__follows`, any `__name`) are left out, so a loop over an inventory sees only its items. `eid` may be a corpse or a store (#436: `team:<t>`, `zone:<name>`, `map:<name>`, `match`).
+keys at a dotted vars path. Empty path = top-level var names. Non-dict at the path errors (you can't list keys of a scalar). Returns insertion order — formulas iterating this get a stable order. Engine keys (`__template`, `__follows`, any `__name`) are left out, so a loop over an inventory sees only its items. `eid` may be a corpse or a store (#436: `team:<t>`, `group:<name>`, `zone:<name>`, `map:<name>`, `match`).
 
 ### var_max_key
 
@@ -3095,7 +3116,7 @@ the immediate-child key whose numeric value is smallest. None if path missing, n
 `var_move(src_eid, src_path, dest_eid, dest_path)`
 
 *changes the match (not allowed in $() arguments).*  
-MOVE a var (or a whole var subtree) from one entity/path to another — reads src_path, writes a DEEP COPY to dest_path on the destination, then deletes src_path. Returns True iff the source existed (and was moved); False if absent (no-op). The loot / give / drop primitive. Either end may be a corpse (#268): looting a body, or planting something on one (a corpse write runs no hooks), or a store (#436): `team:<t>` (team data), `zone:<name>` (a chest's loot), `map:<name>` or `match`; a store end fires no var hooks, the unit end its own.
+MOVE a var (or a whole var subtree) from one entity/path to another — reads src_path, writes a DEEP COPY to dest_path on the destination, then deletes src_path. Returns True iff the source existed (and was moved); False if absent (no-op). The loot / give / drop primitive. Either end may be a corpse (#268): looting a body, or planting something on one (a corpse write runs no hooks), or a store (#436): `team:<t>` (team data), `group:<name>`, `zone:<name>` (a chest's loot), `map:<name>` or `match`; a store end fires no var hooks, the unit end its own.
 
 ### var_pick_random
 
@@ -3109,7 +3130,7 @@ a randomly-chosen immediate- child key. None if path missing / non-dict / empty.
 `var_set(eid, path, value)`
 
 *changes the match (not allowed in $() arguments).*  
-runtime-path equivalent of entity[eid].path = value, var hooks included — the same as the static-path form, just with a computed path. Returns the written value.
+runtime-path equivalent of entity[eid].path = value, var hooks included — the same as the static-path form, just with a computed path. Returns the written value. `eid` may be a corpse or a store (`group:sq`, `team:red`, `zone:<name>`, `map:<name>`, `match`), whose writes fire no var hooks.
 
 ### var_sum
 

@@ -6776,7 +6776,9 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "only hosts read team data. Hosts, and players in an omniscient "
             "channel under `own`, always read everything. Formulas "
             "(team_get) are unaffected; lock inline `$()` args with "
-            "inline_args_access."
+            "inline_args_access. A group's data (`!ent group get`) follows "
+            "the same words by its members' teams: a group with units of two "
+            "teams is read by both, an empty one by hosts."
         ),
     },
     "entity_visibility_condition": {
@@ -11137,7 +11139,7 @@ RESERVED_IDS: Set[str] = {"current", "this", "self", "parent", "me", "match"}
 # (a zone's data), `map:<name>` (map vars) and `match` (match vars), named
 # wherever the container helpers and `!clamp` take a unit. `match` is a
 # reserved id, so the bare word never names a unit.
-STORE_KINDS: Tuple[str, ...] = ("team", "zone", "map", "match")
+STORE_KINDS: Tuple[str, ...] = ("team", "group", "zone", "map", "match")
 # Where team data and map vars keep their clamps (#364): a reserved key
 # no ordinary write may touch; zones and the match keep a `clamps` field.
 STORE_CLAMPS_KEY = "__clamps"
@@ -11155,6 +11157,14 @@ def _dict_set_path(d: Dict[str, Any], path: str, value: Any) -> None:
     cur[keys[-1]] = value
 
 
+def _holder_passives_from(raw: Any) -> Dict[str, Dict[str, "Passive"]]:
+    """Saved team or group passives ({name: {pid: record}}) as objects."""
+    return {name: {str(pid): Passive.from_dict(spec)
+                   for pid, spec in pd.items() if isinstance(spec, dict)}
+            for name, pd in (raw.items() if isinstance(raw, dict) else ())
+            if isinstance(name, str) and isinstance(pd, dict)}
+
+
 def _store_clamps_from(raw: Any) -> Dict[str, Dict[str, Any]]:
     """A saved clamp table (path -> ClampSpec dict), unusable entries
     dropped."""
@@ -11167,14 +11177,14 @@ def _store_clamps_from(raw: Any) -> Dict[str, Dict[str, Any]]:
 
 
 def parse_store_ref(token: Any) -> Optional[Tuple[str, str]]:
-    """(kind, name) for a store reference (`team:red`, `zone:chest`,
-    `map:main`, `match`), else None (a unit or corpse id)."""
+    """(kind, name) for a store reference (`team:red`, `group:sq`,
+    `zone:chest`, `map:main`, `match`), else None (a unit or corpse id)."""
     if not isinstance(token, str):
         return None
     if token == "match":
         return ("match", "")
     kind, sep, name = token.partition(":")
-    if sep and kind in ("team", "zone", "map") and name:
+    if sep and kind in ("team", "group", "zone", "map") and name:
         return (kind, name)
     return None
 
@@ -13534,10 +13544,11 @@ def _run_passive_line(engine, p: "Passive", ctx, *, target_id: str,
         # list` where it isn't. Name the table it actually lives in.
         m = getattr(engine, "_match", None)
         if m is not None and m.global_passives.get(p.id) is not p:
-            for team, tps in (getattr(m, "team_passives", None) or {}).items():
-                if tps.get(p.id) is p:
-                    label = f"team passive `{team}.{p.id}`"
-                    break
+            for kind in ("team", "group"):
+                for name, ps in m.holder_passives(kind).items():
+                    if ps.get(p.id) is p:
+                        label = f"{kind} passive `{name}.{p.id}`"
+                        break
     when = p.when
     if len(p.hooks) > 1:
         fired = (getattr(ctx, "extras", None) or {}).get("hook_name")
@@ -13600,7 +13611,7 @@ def _passive_switch_off(m: "Match", place: Tuple[str, ...],
     """Switch passive `p` off where it lives; returns how to switch it on
     again."""
     kind = place[0]
-    if kind in ("own", "global", "team"):
+    if kind in ("own", "global", "team", "group"):
         p.enabled = False
         if kind == "own":
             e = m.entities.get(place[1])
@@ -13609,7 +13620,8 @@ def _passive_switch_off(m: "Match", place: Tuple[str, ...],
             return f"`!passive enable {place[1]} {p.id}` switches it on."
         if kind == "global":
             return f"`!gpassive enable {p.id}` switches it on."
-        return f"`!team passive enable {place[1]} {p.id}` switches it on."
+        cmd = "!team passive" if kind == "team" else "!ent group passive"
+        return f"`{cmd} enable {place[1]} {p.id}` switches it on."
     e = m.entities[place[1]]
     if kind == "item":
         path = f"{place[2]}.{PASSIVES_KEY}.{p.id}.enabled"
@@ -13691,7 +13703,7 @@ STATUS_PASSIVE_DATA_KEY = "passive_data"
 def passive_place(m: "Match", p: "Passive", target_id: str
                   ) -> Tuple[str, ...]:
     """Where passive `p` firing on `target_id` lives: ("own", unit),
-    ("global",), ("team", team), ("item", unit, container path) or
+    ("global",), ("team", team), ("group", group), ("item", unit, container path) or
     ("status", unit, status name)."""
     held = getattr(p, "held", None)
     if held is not None:
@@ -13704,9 +13716,10 @@ def passive_place(m: "Match", p: "Passive", target_id: str
         return ("own", target_id)
     if m.global_passives.get(p.id) is p:
         return ("global",)
-    for team, tps in (m.team_passives or {}).items():
-        if tps.get(p.id) is p:
-            return ("team", team)
+    for kind in ("team", "group"):
+        for name, ps in m.holder_passives(kind).items():
+            if ps.get(p.id) is p:
+                return (kind, name)
     return ("own", target_id)
 
 
@@ -13717,6 +13730,9 @@ def passive_unit_key(place: Tuple[str, ...], pid: str) -> str:
         return f"item:{place[2]}:{pid}"
     if kind == "status":
         return f"status:{place[2]}:{pid}"
+    if kind == "group":
+        # A unit in two groups holding a passive of one id keeps two.
+        return f"group:{place[1]}:{pid}"
     return f"{kind}:{pid}"
 
 
@@ -13747,8 +13763,8 @@ def passive_data_read(m: "Match", place: Tuple[str, ...], pid: str
     if kind == "global":
         p = m.global_passives.get(pid)
         return p.data if p is not None else {}
-    if kind == "team":
-        p = (m.team_passives.get(place[1]) or {}).get(pid)
+    if kind in ("team", "group"):
+        p = (m.holder_passives(kind).get(place[1]) or {}).get(pid)
         return p.data if p is not None else {}
     e = m.entities.get(place[1])
     if e is None:
@@ -13775,7 +13791,8 @@ def passive_data_write(m: "Match", place: Tuple[str, ...], pid: str,
                        key: str, value: Any, quiet: bool = False
                        ) -> List[str]:
     """Write `key` (a dotted path) in the data of the passive at `place`:
-    the Passive's own `data` (a unit's, the match's, a team's), an item
+    the Passive's own `data` (a unit's, the match's, a team's, a group's),
+    an item
     record's `data` through write_var, a status's instance
     `passive_data.<id>` as a status change. Returns the log lines.
     `quiet` (the engine's error tally, L64) writes in place with no var
@@ -13784,11 +13801,11 @@ def passive_data_write(m: "Match", place: Tuple[str, ...], pid: str,
     check_store_path(key, "passive data path")
     kind = place[0]
     what = f"passive `{pid}`'s data"
-    if kind in ("global", "team", "own"):
+    if kind in ("global", "team", "group", "own"):
         if kind == "global":
             p = m.global_passives.get(pid)
-        elif kind == "team":
-            p = (m.team_passives.get(place[1]) or {}).get(pid)
+        elif kind in ("team", "group"):
+            p = (m.holder_passives(kind).get(place[1]) or {}).get(pid)
         else:
             e = m.entities.get(place[1])
             p = e.passives.get(pid) if e is not None else None
@@ -17000,6 +17017,21 @@ class Entity:
     def remove(self, *, despawn: bool = True,
                corpse_kept: bool = False,
                defer_riders: bool = False) -> List[str]:
+        """_remove, then the `group_emptied` events (#701) of the groups it
+        left without a member, once the whole removal (or the death it is
+        part of) is over."""
+        m = self._require_match()
+        m._removals += 1
+        try:
+            log = self._remove(despawn=despawn, corpse_kept=corpse_kept,
+                               defer_riders=defer_riders)
+        finally:
+            m._removals -= 1
+        return log + m.groups_emptied()
+
+    def _remove(self, *, despawn: bool = True,
+                corpse_kept: bool = False,
+                defer_riders: bool = False) -> List[str]:
         """
         Remove this entity from its match and turn order.
         Also scrubs the entity from every group it was a member of, so
@@ -20935,6 +20967,15 @@ class Match:
     # team -> {pid: Passive}: passives that fire for events on any member of
     # the team (self = the member), alongside global + entity passives.
     team_passives: Dict[str, Dict[str, "Passive"]] = field(default_factory=dict)
+    # The same for the groups (#701): the store `group:<name>` and the
+    # passives firing for events on a member. A group's go with it
+    # (delete_group); an emptied group keeps them. Serialized.
+    group_data: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    group_passives: Dict[str, Dict[str, "Passive"]] = field(default_factory=dict)
+    # Removals under way, and the groups they emptied (groups_emptied fires
+    # the events once they are over). Runtime.
+    _removals: int = field(default=0, repr=False)
+    _emptied: List[str] = field(default_factory=list, repr=False)
 
     # ---- table pause (`!match pause` / `!match resume`) ----
     # None while play runs; {"by": user name, "reason": str} while paused.
@@ -24005,7 +24046,7 @@ class Match:
             if isinstance(rec, list) and len(rec) == 2 and rec[1] == old:
                 rec[1] = new
         n = 0
-        stores: List[Any] = [self.vars, self.team_data]
+        stores: List[Any] = [self.vars, self.team_data, self.group_data]
         stores += [e.vars for e in self.entities.values()]
         stores += [e.status for e in self.entities.values()]
         stores += [d.get("data") for d in self.status_definitions.values()]
@@ -28201,6 +28242,10 @@ class Match:
                 for key, rec in self._bundle_items(tdata["modifiers"]):
                     out.append((rec, self._mod_source(f"team:{team}", key),
                                 ""))
+        # And of each group it is in (#701).
+        for name, gdata in self._groups_holding(e.id, "modifiers"):
+            for key, rec in self._bundle_items(gdata["modifiers"]):
+                out.append((rec, self._mod_source(f"group:{name}", key), ""))
         out += [(r, s_, e.id) for r, s_ in self._vars_modifier_records(e)]
         # A teammate's records reaching the team (W21): `applies_to` team
         # or team_others, while the teammate is alive in the match.
@@ -28676,25 +28721,36 @@ class Match:
     def team_set(self, team: str, path: str, value: Any) -> None:
         """Set a dotted path in a team's data dict (creating it + nested
         dicts as needed)."""
-        check_store_path(path, "team path")
-        msg = store_clamp_key_error(path, f"team `{team}`")
+        self._holder_set("team", self.team_data, str(team), path, value)
+
+    def group_set(self, name: str, path: str, value: Any) -> None:
+        """Set a dotted path in a group's data (#701), as team_set; the
+        group has to exist."""
+        self.store_root("group", name)
+        self._holder_set("group", self.group_data, name, path, value)
+
+    def _holder_set(self, kind: str, data: Dict[str, Dict[str, Any]],
+                    team: str, path: str, value: Any) -> None:
+        """The writer of the team and group stores."""
+        where = f"{kind} `{team}`"
+        check_store_path(path, f"{kind} path")
+        msg = store_clamp_key_error(path, where)
         if msg:
             raise VTTError(msg)
-        check_no_value_ancestor(self.team_data.get(str(team), {}), path,
-                                f"team `{team}`")
+        check_no_value_ancestor(data.get(team, {}), path, where)
         # The tags every member carries (`grants_unit_tags` at the top of
-        # the team's data) and the team's own `tags`: checked tag lists,
+        # the data) and the team's or group's own `tags`: checked tag lists,
         # nothing under them.
         seg0 = str(path).split(".", 1)[0]
         if seg0 in (GRANTS_UNIT_TAGS, "tags"):
             if "." in str(path):
-                raise VTTError(f"team `{team}`: `{seg0}` is a list of tags; "
+                raise VTTError(f"{where}: `{seg0}` is a list of tags; "
                                f"nothing nests under it.")
-            value = checked_tag_list(value, f"team `{team}` {path}",
+            value = checked_tag_list(value, f"{where} {path}",
                                      engine_ok=(seg0 == "tags"))
-        value = self._store_clamped("team", str(team), str(path), value)
+        value = self._store_clamped(kind, team, str(path), value)
         owned = _own_value(value)
-        cur = self.team_data.setdefault(str(team), {})
+        cur = data.setdefault(team, {})
         segs = str(path).split(".")
         for seg in segs[:-1]:
             nxt = cur.get(seg)
@@ -28721,8 +28777,9 @@ class Match:
         return self.team_get(team, path, new)
 
     # ---------- stores beyond units (#436, #364) ----------
-    # A store is a team's data, a zone's data, a map's vars or the match
-    # vars, named `team:<t>`, `zone:<name>`, `map:<name>` or `match`
+    # A store is a team's or a group's data, a zone's data, a map's vars or
+    # the match vars, named `team:<t>`, `group:<name>`, `zone:<name>`,
+    # `map:<name>` or `match`
     # (parse_store_ref). The container helpers read and write them through
     # these; each store's own writer (team_set, Map.zone_set_path through
     # Match.zone_set_path, map_var_write, match_var_write) applies its
@@ -28730,13 +28787,17 @@ class Match:
 
     def store_label(self, kind: str, name: str) -> str:
         return {"team": f"team `{name}`", "zone": f"zone `{name}`",
+                "group": f"group `{name}`",
                 "map": f"map `{name}`"}.get(kind, "the match")
 
     def store_root(self, kind: str, name: str) -> Dict[str, Any]:
-        """The dict a store's paths start in. A team with no data reads as
-        empty; a zone or map that doesn't exist is refused."""
-        if kind == "team":
-            d = self.team_data.get(name)
+        """The dict a store's paths start in. A team or group with no data
+        reads as empty; a group, zone or map that doesn't exist is
+        refused."""
+        if kind == "group" and name not in self.groups:
+            raise NotFound(f"Group `{name}` not found.")
+        if kind in ("team", "group"):
+            d = self.holder_data(kind).get(name)
             return d if isinstance(d, dict) else {}
         if kind == "zone":
             mp = self.zone_map(name)
@@ -28767,6 +28828,8 @@ class Match:
         and clamps); returns the value stored."""
         if kind == "team":
             self.team_set(name, path, value)
+        elif kind == "group":
+            self.group_set(name, path, value)
         elif kind == "zone":
             self.store_root(kind, name)
             self.zone_set_path(name, path, value, create=False)
@@ -28785,7 +28848,7 @@ class Match:
         if not found:
             return False
         msg = store_clamp_key_error(path, self.store_label(kind, name))
-        if msg and kind in ("team", "map"):
+        if msg and kind in ("team", "group", "map"):
             raise VTTError(msg)
         if kind == "zone":
             self.zone_del_path(name, path)
@@ -28798,13 +28861,30 @@ class Match:
         del cur[keys[-1]]
         return True
 
-    # Store clamps (#364): team data and map vars keep them under
+    def holder_data(self, kind: str) -> Dict[str, Dict[str, Any]]:
+        """The `team` or `group` stores, by name."""
+        return self.team_data if kind == "team" else self.group_data
+
+    def holder_passives(self, kind: str) -> Dict[str, Dict[str, "Passive"]]:
+        """The passives teams or groups hold, by name."""
+        return self.team_passives if kind == "team" else self.group_passives
+
+    def _groups_holding(self, eid: str, key: str
+                        ) -> List[Tuple[str, Dict[str, Any]]]:
+        """(name, data) of each group with unit `eid` in it whose data holds
+        `key`, in the order the groups were made."""
+        if not self.group_data:
+            return []
+        return [(g, self.group_data[g]) for g, members in self.groups.items()
+                if key in (self.group_data.get(g) or ()) and eid in members]
+
+    # Store clamps (#364): team and group data and map vars keep them under
     # STORE_CLAMPS_KEY, a zone in its `clamps` field (its definition's read
     # live, the zone's own winning per path, as hooks), the match in
     # Match.clamps. A bound path is read in the same store.
     def store_clamps(self, kind: str, name: str) -> Dict[str, Dict[str, Any]]:
-        if kind == "team":
-            d = (self.team_data.get(name) or {}).get(STORE_CLAMPS_KEY)
+        if kind in ("team", "group"):
+            d = (self.holder_data(kind).get(name) or {}).get(STORE_CLAMPS_KEY)
             return d if isinstance(d, dict) else {}
         if kind == "map":
             mp = self.maps.get(name)
@@ -28829,12 +28909,13 @@ class Match:
                          create: bool = False) -> Optional[Dict[str, Any]]:
         """The dict holding a store's OWN clamps (a zone's, not its
         definition's), made when `create`."""
-        if kind == "team":
-            d = self.team_data.get(name)
+        if kind in ("team", "group"):
+            self.store_root(kind, name)
+            d = self.holder_data(kind).get(name)
             if d is None:
                 if not create:
                     return None
-                d = self.team_data[name] = {}
+                d = self.holder_data(kind)[name] = {}
         elif kind == "map":
             mp = self.maps.get(name)
             if mp is None:
@@ -28871,9 +28952,9 @@ class Match:
         if not d or path not in d:
             return False
         del d[path]
-        if not d and kind in ("team", "map"):
-            root = (self.team_data.get(name) if kind == "team"
-                    else self.maps[name].vars)
+        if not d and kind in ("team", "group", "map"):
+            root = (self.maps[name].vars if kind == "map"
+                    else self.holder_data(kind).get(name))
             root.pop(STORE_CLAMPS_KEY, None)
         elif not d and kind == "zone":
             mp = self.zone_map(name)
@@ -29201,7 +29282,8 @@ class Match:
         own `watchers` var (source `unit`), each `watchers` dict found
         under its watcher_sources roots (source = the container's path,
         `equipped.ring`), each status's `watchers` (instance, definition
-        and level entries, `status:<name>`) and its team's (`team:<t>`).
+        and level entries, `status:<name>`), its team's (`team:<t>`) and its
+        groups' (`group:<name>`).
         `problem` names why an entry can't be read (None = usable)."""
         out: List[Tuple[str, str, Any, Optional[str]]] = []
 
@@ -29238,6 +29320,8 @@ class Match:
             td = self.team_data.get(str(e.team))
             if isinstance(td, dict) and WATCHERS_KEY in td:
                 _bundle(td[WATCHERS_KEY], f"team:{e.team}")
+        for name, gdata in self._groups_holding(e.id, WATCHERS_KEY):
+            _bundle(gdata[WATCHERS_KEY], f"group:{name}")
         return out
 
     def _effective_passive_sources(self, e: "Entity") -> List[str]:
@@ -29399,10 +29483,13 @@ class Match:
                     for v in (d.get(STATUS_LEVELS_FIELD) or {}).values()))}
         teams = {t for t, td in self.team_data.items()
                  if isinstance(td, dict) and WATCHERS_KEY in td}
-        if not defs and not teams:
+        grouped = {i for g, gd in self.group_data.items()
+                   if WATCHERS_KEY in gd for i in self.groups.get(g, ())}
+        if not defs and not teams and not grouped:
             return False
         return any(e.is_alive and (
             (e.team is not None and str(e.team) in teams)
+            or e.id in grouped
             or any(sn in defs for sn in e.status))
             and self.held_watchers(e) for e in self.entities.values())
 
@@ -35639,14 +35726,15 @@ class Match:
 
     def _has_round_logic(self) -> bool:
         """Whether any round-coupled behavior exists (used to warn once that
-        it's dormant under ATB): on_round_* passives (global/team/entity),
+        it's dormant under ATB): on_round_* passives (global/team/group/entity),
         round status ticks (global rule or a status def), round schedules, or
         tile/zone on_round_* time-hooks."""
         rnames = ("on_round_start", "on_round_end")
         for p in self.global_passives.values():
             if any(h in rnames for h in p.hooks):
                 return True
-        for ps in self.team_passives.values():
+        for ps in (*self.team_passives.values(),
+                   *self.group_passives.values()):
             for p in ps.values():
                 if any(h in rnames for h in p.hooks):
                     return True
@@ -37542,9 +37630,11 @@ class Match:
 
     def _own_and_granted_tags(self, vars_: Dict[str, Any],
                               statuses: Dict[str, Any], team: Optional[str],
+                              eid: Optional[str] = None
                               ) -> List[Tuple[str, str]]:
         """(tag, source) for a unit's own tags var and what its statuses,
-        scanned containers and team grant, in that order."""
+        scanned containers, team and (with `eid`) groups grant, in that
+        order."""
         out: List[Tuple[str, str]] = []
         tags_var = str(self.rules.get("tags_var", "tags"))
         out += [(t, "own") for t in self._read_tags(vars_.get(tags_var))]
@@ -37570,6 +37660,10 @@ class Match:
             if isinstance(tdata, dict):
                 out += [(t, f"team {team}") for t in
                         self._read_tags(tdata.get(GRANTS_UNIT_TAGS))]
+        for name, gdata in (self._groups_holding(eid, GRANTS_UNIT_TAGS)
+                            if eid else ()):
+            out += [(t, f"group {name}") for t in
+                    self._read_tags(gdata[GRANTS_UNIT_TAGS])]
         return out
 
     def unit_tag_sources(self, e: "Entity", pov_team: Optional[str] = None
@@ -37587,15 +37681,17 @@ class Match:
             t = team_text(vars_.get(str(self.rules.get("team_var", "team"))))
             team = t if t not in (None, "") else None
             status = self.presented_statuses(e, pov_team)
-        pairs = self._own_and_granted_tags(vars_, active_statuses(status),
-                                           team)
+        # (A disguise hides the groups, as it does the real team.)
+        pairs = self._own_and_granted_tags(
+            vars_, active_statuses(status), team,
+            e.id if vars_ is e.vars else None)
         if e.part_of:
             root = self.body_root(e)
             if root is not e:
                 pairs += [(t, f"root {root.id}") for t, _s in
                           self._own_and_granted_tags(
                               root.vars, active_statuses(root.status),
-                              root.team)]
+                              root.team, root.id)]
         engine = [("part", bool(e.part_of)),
                   ("segment", bool(e.vars.get("__segment"))),
                   ("rider", bool(e.mounted_on)),
@@ -43080,7 +43176,7 @@ class Match:
         if self._death_depth == 0 and self._death_recheck \
                 and not self._death_draining:
             log.extend(self._drain_held_deaths())
-        return log
+        return log + self.groups_emptied()
 
     def _drain_held_deaths(self) -> List[str]:
         """Run the death checks held while a death was under way, one unit
@@ -45807,10 +45903,10 @@ class Match:
         """The passives a hook on `target_eid` fires whose `pred` holds, as
         (passive, kind) pairs, kind `global`, `team`, `own` or `held` (the
         passives its statuses and items hold, #411 / #208; `held` defaults
-        to `own`). Highest `priority` first (the engine-wide rule, as
+        to `own`), or `group` (its groups', #701, with `team`). Highest `priority` first (the engine-wide rule, as
         modifiers fold and shield pools drain); ties keep the order they had
         before priorities: the match's globals, the target's team passives,
-        its own, then its held ones, each in insertion order. Fire sites
+        its groups', its own, then its held ones, each in insertion order. Fire sites
         skip an `own` or `held` passive once the target is gone (ghost
         firing)."""
         if held is None:
@@ -45824,6 +45920,11 @@ class Match:
             if team and e.team is not None:
                 out += [(p, "team") for p in
                         list((self.team_passives.get(e.team) or {}).values())
+                        if pred(p)]
+            if team and self.group_passives:
+                out += [(p, "group") for g, members in self.groups.items()
+                        if e.id in members for p in
+                        list((self.group_passives.get(g) or {}).values())
                         if pred(p)]
             if own:
                 out += [(p, "own") for p in list(e.passives.values())
@@ -45925,8 +46026,8 @@ class Match:
           - GLOBAL passives fire ONCE (self = `target` if given, else
             unbound; `this` is the turn unit): match-level decoupled
             handlers.
-          - When `target` is given, the target's TEAM passives + its OWN
-            passives also fire (self = target): a DIRECTED event.
+          - When `target` is given, the target's TEAM and GROUP passives +
+            its OWN passives also fire (self = target): a DIRECTED event.
         For a broadcast to many entities the GM loops emit per target (cause
         and effect stay explicit). `payload` (a dict) is readable inside a
         handler via event_get / event_has; `event_name` is bound. Re-entrancy
@@ -45986,7 +46087,7 @@ class Match:
                 else:
                     log.extend(_run_passive_safely(
                         engine, p, tctx, target_id=target,
-                        is_global=kind == "team"))
+                        is_global=kind in ("team", "group")))
                 ran += engine.last_passive_kind != "skip"
             # The zones answering it (#438): levers and doors are objects.
             listeners = [(mp, zn) for mp in list(self.maps.values())
@@ -47004,6 +47105,11 @@ class Match:
                 team: {pid: p.to_dict() for pid, p in d.items()}
                 for team, d in self.team_passives.items()
             },
+            "group_data": copy.deepcopy(self.group_data),
+            "group_passives": {
+                g: {pid: p.to_dict() for pid, p in d.items()}
+                for g, d in self.group_passives.items()
+            },
             "vars": copy.deepcopy(self.vars),
             "clamps": copy.deepcopy(self.clamps),
             "scheduled": copy.deepcopy(self.scheduled),
@@ -47353,16 +47459,15 @@ class Match:
             str(k): copy.deepcopy(v) for k, v in raw_td.items()
             if isinstance(k, str) and isinstance(v, dict)
         } if isinstance(raw_td, dict) else {}
-        raw_tp = d.get("team_passives", {}) or {}
-        m.team_passives = {}
-        if isinstance(raw_tp, dict):
-            for team, pd in raw_tp.items():
-                if not isinstance(team, str) or not isinstance(pd, dict):
-                    continue
-                m.team_passives[team] = {
-                    str(pid): Passive.from_dict(spec)
-                    for pid, spec in pd.items() if isinstance(spec, dict)
-                }
+        m.team_passives = _holder_passives_from(d.get("team_passives"))
+        raw_gd = d.get("group_data")
+        m.group_data = {
+            str(k): copy.deepcopy(v) for k, v in raw_gd.items()
+            if isinstance(k, str) and isinstance(v, dict) and k in m.groups
+        } if isinstance(raw_gd, dict) else {}
+        m.group_passives = {
+            g: ps for g, ps in _holder_passives_from(
+                d.get("group_passives")).items() if g in m.groups}
         raw_vars = d.get("vars", {})
         m.vars = copy.deepcopy(raw_vars) if isinstance(raw_vars, dict) else {}
         m.clamps = _store_clamps_from(d.get("clamps"))
@@ -48853,8 +48958,9 @@ class Match:
                             ) -> List[Tuple[Any, str]]:
         """(record, source) of every sprite effect `e` holds, gathered in
         order: its statuses' (as the view sees them), its effects var, the
-        bundles under its sprite_effect_sources roots, its team data's, then
-        the passives on it (global, team, own, by priority). Under a
+        bundles under its sprite_effect_sources roots, its team data's and its
+        groups', then the passives on it (global, team, group, own, by
+        priority). Under a
         disguise fooling the view only the disguise's own key and the
         global passives' records speak. Vars are read through the command's
         reader, so a record under a private path doesn't draw."""
@@ -48896,6 +49002,10 @@ class Match:
                 if isinstance(tdata, dict):
                     items += self._bundle_effect_items(
                         tdata.get(SPRITE_EFFECTS_KEY), f"team {e.team}")
+            for name, gdata in self._groups_holding(e.id,
+                                                    SPRITE_EFFECTS_KEY):
+                items += self._bundle_effect_items(
+                    gdata[SPRITE_EFFECTS_KEY], f"group {name}")
             kinds = {}
         for p, kind in self._ordered_passives(
                 e.id, lambda p: p.sprite_effects is not None, held=False,
@@ -50875,6 +50985,8 @@ class Match:
         if entity_id not in self.groups[name]:
             return False
         self.groups[name].remove(entity_id)
+        if not self.groups[name]:
+            self._emptied.append(name)      # the caller runs groups_emptied
         return True
 
     def delete_group(self, name: str) -> None:
@@ -50884,14 +50996,30 @@ class Match:
         if name not in self.groups:
             raise NotFound(f"Group '{name}' not found in match '{self.id}'.")
         del self.groups[name]
+        self.group_data.pop(name, None)
+        self.group_passives.pop(name, None)
 
     def _scrub_entity_from_groups(self, entity_id: str) -> None:
         """Remove `entity_id` from every group it's in. Called by
         Entity.remove() so a deleted entity doesn't leave dangling
         references in group membership lists."""
-        for members in self.groups.values():
-            while entity_id in members:
-                members.remove(entity_id)
+        for name, members in self.groups.items():
+            if entity_id in members:
+                members[:] = [i for i in members if i != entity_id]
+                if not members:
+                    self._emptied.append(name)
+
+    def groups_emptied(self) -> List[str]:
+        """Fire `group_emptied` (payload `group`) for every group whose last
+        member left since, unless a removal or a death is still under way
+        (its end fires them) or someone joined it again. The group stays,
+        with its data and passives."""
+        log: List[str] = []
+        while self._emptied and not self._removals and not self._death_depth:
+            name = self._emptied.pop(0)
+            if self.groups.get(name) == []:
+                log += self.emit_event("group_emptied", {"group": name})
+        return log
 
     # ---- atomic group movement ----
     # Apply the same move sequence to every member of a group at once.
