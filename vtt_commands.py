@@ -34,7 +34,7 @@ from logic import (
 )
 
 # Passive system
-from logic import (TEMPLATE_MAX_LAYERS_KEY, TEMPLATE_LAYERS, template_max_layers, marker_names, marker_text, file_stack, stack_ref, is_file_ref, is_change, _leaf_paths, rename_in_layers, TEMPLATE_GIVE_PATH_KEY, TEMPLATE_ARGS_KEY, TEMPLATE_ON_GIVE_KEY, TEMPLATE_ON_SPAWN_KEY, SPRITE_EFFECTS_KEY, OVERLAY_EFFECTS_KEY, PASSIVES_KEY, held_passive_spec, SPRITE_EFFECT_FIELDS, SPRITE_LINE_STYLES,
+from logic import (TEMPLATE_MAX_LAYERS_KEY, TEMPLATE_LAYERS, template_max_layers, marker_names, marker_text, file_stack, stack_ref, is_file_ref, is_change, _leaf_paths, rename_in_layers, TEMPLATE_GIVE_PATH_KEY, TEMPLATE_ARGS_KEY, TEMPLATE_ON_GIVE_KEY, TEMPLATE_ON_SPAWN_KEY, SPRITE_EFFECTS_KEY, OVERLAY_EFFECTS_KEY, PASSIVES_KEY, held_passive_spec, SPRITE_EFFECT_FIELDS, SPRITE_LINE_STYLES, check_map_effects,
                    check_sprite_effect, check_sprite_effects, sprite_effect_items,
                    sprite_effect_text, EFFECT_PROBLEMS)
 from logic import EVERY_ACTION_WORDS, watched_path_problem, stored_unit_name, SUPPRESSED_COUNTDOWNS, STATUS_SUPPRESSED_KEY, STATUS_DURATION_MODES, STATUS_TICK_WHENS, STATUS_LAYERS_KEY, STATUS_SUM_LAYERS_KEY, STACK_MODES, STACK_OVERRIDE_MODES, stored_status_layers, TRANSFORM_STATUS_FLAGS, STATUS_SOURCE_LOST_MODES, SOURCE_TICK_WHENS, TRANSFORM_MODE_KEY, glyph_problem
@@ -47,12 +47,13 @@ from logic import _resolve_clamp_bound, STATUS_LINES_SKIP, STATUS_HIDE_RE, STATU
 # Clamp system
 from action import INTERACTIVE_ANSWERS as _INTERACTIVE_ANSWERS
 import editor
+import sprite_files
 import formula_index
 from formula_index import (_function_or_none, _status_level_formulas,
                            _system_formula_slots)
 from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, known_systems, maybe_roll, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
 from logic import reserved_var_path_error, file_refs, _check_template_passives_clamps, reserved_path_meaning
-from logic import WATCHERS_KEY, near_rules, checked_new_var, check_template_looks, checked_glyph_write, checked_lifetime_when, cell_of_word, join_cell_words, is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD, FORMULAS_KEY, TEMPLATE_DEFINITIONS_KEY, TEMPLATE_DEFINITION_MODES
+from logic import WATCHERS_KEY, near_rules, checked_new_var, check_template_looks, checked_glyph_write, checked_lifetime_when, cell_of_word, join_cell_words, is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD, FORMULAS_KEY, TEMPLATE_DEFINITIONS_KEY, TEMPLATE_DEFINITION_MODES
 
 # Formula engine (expression-only $(...) substitution here; full program eval used by !eval)
 from formula import eval_typed, unknown_calls, STORED_FORMULAS, note_stored, UNKNOWN_FUNC_RE, function_ref_text, near_functions, is_dice_text, code_range as formula_code_range, resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL, validate_arg_safe
@@ -390,7 +391,7 @@ ELEVATED_ARGS: Dict[str, frozenset] = {
                       "legend", "autoupdate", "background", "border", "mode",
                       "coords", "new", "remove", "rename", "copy", "use",
                       "var", "unseen", "attach", "detach", "void", "shape",
-                      "raycast", "random", "ground"}),
+                      "raycast", "random", "ground", "effect"}),
     "list": frozenset({"full", "autoupdate"}),
     # `!log` reads for anyone, but `clear` wipes the match's event log.
     "log": frozenset({"clear", "add"}),
@@ -401,6 +402,7 @@ ELEVATED_ARGS: Dict[str, frozenset] = {
 # setting-changing forms of the same subcommand are host-gated.
 _ELEVATED_READ_FORMS = frozenset({("map", "layer", "list"),
                                   ("map", "teamcolor", "list"),
+                                  ("map", "effect", "list"),
                                   ("map", "void", "list")})
 # Elevated subcommands whose BARE form only reports (`!map use` names the
 # channel's map). Map vars are the GM's data, so `!map var` stays host-gated
@@ -2742,7 +2744,8 @@ def _snapshot_by_args(name: str, args: List[str]) -> bool:
 # Commands that only read the match (no undo snapshot either): the journal
 # doesn't serialize it around them.
 _JOURNAL_READS = frozenset({"assert", "at", "dist", "dry", "find",
-                            "pending", "roll", "simulate", "whoami"})
+                            "pending", "roll", "simulate", "sprite",
+                            "whoami"})
 
 
 def _turn_next_text(ctx: ReplyContext, m: Match) -> str:
@@ -5749,7 +5752,7 @@ def _changed_for_undo(pre: Dict[str, Any], post: Dict[str, Any],
 _HOST_ONLY_SUBS = frozenset({("match", "rng"), ("match", "journal")})
 
 _HOST_READS: Dict[str, Optional[frozenset]] = {
-    "assert": None, "pending": None,
+    "assert": None, "pending": None, "sprite": None,
     "ent": frozenset({"dump", "diff", "why"}),
     "clamp": frozenset({"why"}),
     "status": frozenset({"view", "why", "resist", "history"}),
@@ -20099,6 +20102,10 @@ def _system_lint(mgr: MatchManager, s: Any) -> str:
         if need is not None:
             warn.append(f"⚠️ rule `{key}` is set and does nothing: it needs "
                         f"{need}")
+    # #698: pictures the system names that this server lacks.
+    warn += [f"⚠️ no picture {ln}" for ln in sprite_files.missing_lines(
+        sprite_files.missing(sprite_files.loader_of(mgr),
+                             sprite_files.wanted_by_system(mgr, s)))]
     head = (f"🔍 `{s.name}` and its {len(matches)} match"
             f"{'es' if len(matches) != 1 else ''}: {n} formula slot(s) "
             f"checked")
@@ -28981,6 +28988,8 @@ for _sub, _usage in (
         ("teamcolor", "!map teamcolor <list | clear <team> | <team> <color> [ascii=<name>] [style=solid|dashed|dotted|double]>"),
         ("resize", "!map resize <w> <h> [anchor] [map=<map>]"),
         ("layer", "!map layer <list | <name> <on|off>> [map=<map>]"),
+        ("effect", " | ".join(f"{u} [map=<map>]" for u in effect_usage(
+            "!map effect").split(" | "))),
         ("autoupdate", "!map autoupdate [on|off]"),
         ("legend", "!map legend <on|off>"),
         ("coords", "!map coords [on|off|clear]"),
@@ -29265,16 +29274,9 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
         if len(args) < 4:
             raise VTTError("Usage: `!map var set <path> <value>`.")
         value = _parse_scalar(args[3], args[2])
-        setting = {m.map_var_name(k): k for k in MAP_SETTING_RULES}.get(
-            args[2].split(".")[0])
-        if setting is not None:
-            # A setting's var takes what its own command would store
-            # (`!match fog`, `!map border`, `!map background`, `!map
-            # layer`): a value it can't read used to fall back silently.
-            if "." in args[2]:
-                raise VTTError(f"`{args[2].split('.')[0]}` is the map's "
-                               f"{setting} setting: it holds one value.")
-            value = map_setting_value(setting, value)
+        # A setting's var takes what its own command would store: a value it
+        # can't read used to fall back silently.
+        setting, value = m.map_setting_write(mp, args[2], value)
         check_no_value_ancestor(mp.vars, args[2], "map var")
         if setting == "tags":
             note_stored_tags(m.system_name, mp.vars.get(args[2]), value,
@@ -29352,7 +29354,7 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                   and args[1].lower() != "list")
               or (sub in ("background", "border", "unseen", "ground")
                   and len(args) >= 2)
-              or (sub == "layer" and len(args) >= 2
+              or (sub in ("layer", "effect") and len(args) >= 2
                   and args[1].lower() != "list"))
     unit = None
     named = (args[1:2] if sub in ("center", "ent_sight")
@@ -29597,6 +29599,9 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 for r in m.settle_effects(m._read_effects(
                     m._rule_effect_items("team_sprite_effects"), None,
                     {"pov_team": pov}))) or "none")
+            + (", map look: " + ", ".join(
+                sprite_effect_text(r) for r in scene["map_effects"])
+               if scene.get("map_effects") else "")
             + (f", legend: {len(scene['legend'])} entr"
                f"{'y' if len(scene['legend']) == 1 else 'ies'}"
                if "legend" in scene else "") + "."] \
@@ -29794,6 +29799,18 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if log:
             msg = msg + "\n" + "\n".join(log)
         return await ctx.send(msg + "\n" + _map_render_reply(ctx, m, [], mp=mp))
+    # ---- !map effect add|remove|list|clear (#696) ----
+    if args and args[0].lower() == "effect":
+        what = (f"map `{mp.name}`" if len(m.maps) > 1
+                else f"**{m.name}**'s map")
+        new, reply = edit_effects(
+            args[1:], m.map_setting(mp, "sprite_effects"), what,
+            effect_usage("!map effect"))
+        if new is not _UNCHANGED:
+            if new is not None:
+                check_map_effects(new, "The effect")
+            m.set_map_setting(mp, "sprite_effects", new)
+        return await ctx.send(reply)
     # ---- !map layer <name> on|off | !map layer list ----
     if args and args[0].lower() == "layer":
         if len(args) < 2:
@@ -44733,7 +44750,7 @@ class _PastCtx:
         put("refused", False)
         for k in ("prompt_choice", "offer_resume", "offer_confirm",
                   "offer_choice", "offer_actions", "offer_suggestions",
-                  "offer_editor",
+                  "offer_editor", "post_picture",
                   "set_autoupdate", "set_roster_autoupdate",
                   "retire_server_boards", "post_to_channel"):
             put(k, None)
@@ -44985,7 +45002,7 @@ class _SimCtx:
         object.__setattr__(self, "replies", [])
         for k in ("prompt_choice", "offer_resume", "offer_confirm",
                   "offer_choice", "offer_actions", "offer_suggestions",
-                  "offer_editor",
+                  "offer_editor", "post_picture",
                   "post_scene_image",
                   "show_scene_view", "set_autoupdate", "set_roster_autoupdate",
                   "retire_server_boards", "post_to_channel"):
@@ -45362,12 +45379,7 @@ async def _system_tryout(ctx: ReplyContext, args: List[str],
         raise VTTError("`!system tryout` can't run inside `!"
                        f"{_DRY_ACTIVE.get()}`.")
     m = active_match(mgr, ctx)
-    pov = _view_pov(ctx, m, [])
-    if pov is not None:
-        raise VTTError(f"`!system tryout` prints formulas and unit ids, and "
-                       f"this channel shows team `{pov}`'s view, which "
-                       f"players read: run it in a channel without a team "
-                       f"view.")
+    _whole_view_only(ctx, m, "!system tryout", "formulas and unit ids")
     from tryout import tryout
     return await ctx.send(await tryout(ctx, mgr, m, n,
                                        seed or new_rng_seed()[:8], full))
@@ -53495,6 +53507,139 @@ async def _edit_store(ctx: ReplyContext, mgr: MatchManager,
                       if t not in named]
 
 
+# How many names `!sprite list` prints without `limit=`.
+_SPRITE_LIST = 200
+
+
+@registry.command(
+    "sprite", access="host_only", snapshot=False,
+    usage="!sprite <list [<prefix>] [limit=<n>] | show <picture> | missing>",
+    desc=(
+        "The pictures this server has (#698): PNG files in its own sprites "
+        "folder and in the shared one, each named by its path without "
+        "`.png` (`mobs/orc`). `list [<prefix>]` names them, the server's "
+        "own marked `*`. `show <picture>` posts one and says what in the "
+        "channel's match asks for it. `missing` names every picture the "
+        "match asks for that the server lacks, with the places asking "
+        "(units, their statuses, corpses, tiles, zones, definitions, map "
+        "backgrounds, the picture rules, the unit templates you may read) "
+        "and the closest names; such a thing is drawn as its glyph. "
+        "`!system lint <system>` lists the same for a system. The bot's "
+        "operator puts the files there. Hosts only; `missing` is refused in "
+        "a channel showing a team's view."
+    ),
+)
+async def sprite_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
+    sub = args[0].lower() if args else ""
+    loader = sprite_files.loader_of(mgr)
+    m = mgr.matches.get(mgr.active_by_channel.get(ctx.channel_key) or "")
+    if sub == "list":
+        known = sprite_files.files(loader)
+        prefix, limit = "", _SPRITE_LIST
+        for w in args[1:]:
+            if w.lower().startswith("limit="):
+                limit = _parse_count(w[6:], "!sprite list [<prefix>] "
+                                            "[limit=<n>]")
+                if limit < 1:
+                    raise VTTError("`limit=` takes a number of at least 1.")
+            else:
+                prefix = w
+        names = [k for k in by_name(known)
+                 if k.lower().startswith(prefix.lower())]
+        said = f" starting with `{prefix}`" if prefix else ""
+        if not names:
+            near = sprite_files.closest(prefix, known) if prefix else []
+            return await ctx.send(
+                f"No pictures{said} on this server."
+                + (" Closest: " + ", ".join(f"`{k}`" for k in near) + "."
+                   if near else ""))
+        own = sum(known[k] for k in names)
+        head = (f"🖼️ {len(names)} picture{'s' if len(names) != 1 else ''}"
+                f"{said}"
+                + (f", {own} of them this server's own (`*`)" if own else "")
+                + ":")
+        rest = len(names) - limit
+        return await ctx.send(
+            head + "\n" + ", ".join(
+                f"`{k}`" + ("*" if known[k] else "") for k in names[:limit])
+            + (f", and {rest} more (`limit=<n>` shows them, a prefix "
+               f"narrows the list)" if rest > 0 else ""))
+    if sub == "missing":
+        m = active_match(mgr, ctx)
+        _whole_view_only(ctx, m, "!sprite missing", "unit ids")
+        found = sprite_files.missing(loader, itertools.chain(
+            sprite_files.wanted_by_match(m),
+            *(sprite_files.in_data(f"template `{n}`", t)
+              for n, t in by_name(mgr.templates.items())
+              if not _template_hidden(ctx, mgr, t))))
+        if not found:
+            return await ctx.send(f"✅ The server has every picture "
+                                  f"`{m.name}` asks for.")
+        return await ctx.send("\n".join(
+            [f"🖼️ {len(found)} picture{'s' if len(found) != 1 else ''} "
+             f"`{m.name}` asks for {'are' if len(found) != 1 else 'is'} "
+             f"missing (a unit, tile or zone shows its glyph):"]
+            + [f"- {ln}" for ln in sprite_files.missing_lines(found)]))
+    if sub != "show":
+        return await _help_fallback(ctx, ["sprite"], sub or None)
+    if await return_help_if_not_enough_args(ctx, args, 2, "sprite", "show"):
+        return
+    key = args[1]
+    why = sprite_files.problem(loader, key)
+    if why is not None:
+        near = sprite_files.closest(key, sprite_files.files(loader))
+        return await refuse(ctx, f"❌ No picture `{key}` on this server: "
+                              f"{why}." + (" Closest: " + ", ".join(
+                                  f"`{k}`" for k in near) + "."
+                                  if near else ""))
+    path = sprite_files.path_of(loader, key) or ""
+    own = not path.startswith(loader.folder + os.sep)
+    img = await asyncio.to_thread(loader.get, key) if sprite_files.PIL_OK else None
+    if sprite_files.PIL_OK and img is None:
+        return await refuse(ctx, f"❌ The file of `{key}` is damaged: it "
+                              f"can't be drawn.")
+    text = (f"🖼️ `{key}`"
+            + (f", {img.width} by {img.height} pixels" if img else "")
+            + (", this server's own" if own else ", from the shared folder"))
+    try:
+        pov = _view_pov(ctx, m, []) if m is not None else None
+    except VTTError:
+        pov = None
+    if m is not None and pov is None:
+        same = sprite_files.path_of(loader, key)
+        at = [w for w, k in sprite_files.wanted_by_match(m)
+              if k == key or sprite_files.path_of(loader, k) == same]
+        text += (": asked for by " + ", ".join(at[:10])
+                 + (f" and {len(at) - 10} more" if len(at) > 10 else "")
+                 if at else f"; nothing in `{m.name}` asks for it")
+    post = getattr(ctx, "post_picture", None)
+    if post is not None and img is not None:
+        return await post(img, f"{key.rsplit('/', 1)[-1]}", text + ".")
+    await ctx.send(text + ".")
+
+
+registry.annotate_sub(
+    "sprite", "list", usage="!sprite list [<prefix>] [limit=<n>]",
+    desc="Names the server's pictures, its own marked `*`.")
+registry.annotate_sub(
+    "sprite", "show", usage="!sprite show <picture>",
+    desc="Posts a picture and says what in the match asks for it.")
+registry.annotate_sub(
+    "sprite", "missing", usage="!sprite missing",
+    desc="Every picture the match asks for that the server lacks.")
+
+
+def _whole_view_only(ctx: ReplyContext, m: Match, cmd: str,
+                     what: str) -> None:
+    """Refuses a host's read that prints `what` of the whole match in a
+    channel showing a team's view (players read it)."""
+    pov = _view_pov(ctx, m, [])
+    if pov is not None:
+        raise VTTError(f"`{cmd}` prints {what}, and this channel shows team "
+                       f"`{pov}`'s view, which players read: run it in a "
+                       f"channel without a team view.")
+
+
 @registry.command(
     "search", access="host_only", snapshot=False,
     usage=("!search <query> [i] [system] [templates] [prefabs] [server] "
@@ -53663,7 +53808,8 @@ def _help_effects() -> str:
     out.append("Holders: `!ent effect`, `!status effect` / `overlay_effect`, "
                "`!passive` / `!gpassive` / `!team passive` / `!defpassive "
                "effect`, `!zone effect`, `!zone def effect`, `!tile effect`, "
-               "`!tile def effect`, `!system effect <system> team|active|"
+               "`!tile def effect`, `!map effect` (a whole map: colours "
+               "only), `!system effect <system> team|active|"
                "corpse`; containers under the sprite_effect_sources roots "
                "and team data hold a `sprite_effects` key. `!map scene list` "
                "shows what each placement gets.")

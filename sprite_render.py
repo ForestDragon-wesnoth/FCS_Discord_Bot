@@ -372,6 +372,16 @@ class SceneRenderer:
             if in_window(f.get("x"), f.get("y")):
                 self._draw_fog(canvas, f, *px(f["x"], f["y"]))
 
+        fx = scene.get("map_effects")
+        if fx:
+            # The whole map's effects (#696): what is drawn so far, but the
+            # void cells, which aren't there.
+            plain, canvas = canvas, self._apply_effects(canvas, fx, None)
+            for gx, gy in voids if not scene.get("void_sprite") else ():
+                at = px(gx, gy)
+                canvas.paste(plain.crop((*at, at[0] + cell, at[1] + cell)),
+                             at)
+
         # Highlights (`!map preview`): translucent squares over the covered
         # cells, drawn last so they sit ABOVE units (and fog).
         for hl in scene.get("highlights") or []:

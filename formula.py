@@ -405,7 +405,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import random
 
-from logic import Refusal, STORE_CLAMPS_KEY, store_clamp_key_error, parse_store_ref, CURRENT_WORKSPACE, PARTIAL_CACHE, _node_count, SECRET_RULES, TEMPLATE_MARKER, VTTError, NotFound, RESERVED_VAR_PATHS, reserved_var_path_error, reserved_path_meaning, COMMAND_VIEW, MAP_SETTING_RULES, map_setting_value, COMMAND_USER, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, CROSS_MATCH_GUARD, MOVE_HOOK_DEPTH, move_hook_limit, _own_value, check_store_path, check_no_value_ancestor, checked_status_value, _coerce_number, VAR_TRACE, record_trace, tag_filter_matches, team_text, note_stored_tags, normalize_direction, parse_move_words, DIRECTION_VECTORS, prefab_read, prefab_read_names, FORMULA_RULES, FORMULA_HOLDING_RULES, FORMULA_TEXT_HIDDEN, size_number_ok, SIZE_LIMIT, VAR_READER as _VAR_READER, reader_template, private_templates_hidden, private_template_names, PRIVATE_REF_TEXT, jcopy, template_hidden, template_private_level, TEMPLATE_CREATOR_ONLY, template_route, ZONE_GRANT_KEY
+from logic import Refusal, STORE_CLAMPS_KEY, store_clamp_key_error, parse_store_ref, CURRENT_WORKSPACE, PARTIAL_CACHE, _node_count, SECRET_RULES, TEMPLATE_MARKER, VTTError, NotFound, RESERVED_VAR_PATHS, reserved_var_path_error, reserved_path_meaning, COMMAND_VIEW, COMMAND_USER, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, CROSS_MATCH_GUARD, MOVE_HOOK_DEPTH, move_hook_limit, _own_value, check_store_path, check_no_value_ancestor, checked_status_value, _coerce_number, VAR_TRACE, record_trace, tag_filter_matches, team_text, note_stored_tags, normalize_direction, parse_move_words, DIRECTION_VECTORS, prefab_read, prefab_read_names, FORMULA_RULES, FORMULA_HOLDING_RULES, FORMULA_TEXT_HIDDEN, size_number_ok, SIZE_LIMIT, VAR_READER as _VAR_READER, reader_template, private_templates_hidden, private_template_names, PRIVATE_REF_TEXT, jcopy, template_hidden, template_private_level, TEMPLATE_CREATOR_ONLY, template_route, ZONE_GRANT_KEY
 from logic import segment_pieces as _segment_pieces
 from logic import entry_bodies as _entry_bodies
 from logic import held_arrivals as _held_arrivals
@@ -12090,16 +12090,9 @@ class FormulaEngine:
             what its command would store. Returns the stored value."""
             _map_var_path("map_var_set", path)
             mp = _var_map("map_var_set", map)
-            setting = {match.map_var_name(k): k for k in MAP_SETTING_RULES}.get(
-                path.split(".")[0])
             try:
                 check_store_path(path, "map var")
-                if setting is not None:
-                    if "." in path:
-                        raise VTTError(f"`{path.split('.')[0]}` is the map's "
-                                       f"{setting} setting: it holds one "
-                                       f"value.")
-                    value = map_setting_value(setting, value)
+                setting, value = match.map_setting_write(mp, path, value)
                 check_no_value_ancestor(mp.vars, path, "map var")
                 stored = _own_value(value)
             except VTTError as ex:

@@ -27,9 +27,10 @@ from typing import Optional, Dict, Any, Tuple, List
 # Discord image surface can reuse them without depending on tkinter. gui.py is
 # the tkinter glue around them.
 from sprite_render import (
-    _PIL_OK, SpriteLoader, SceneRenderer, SPRITES_DIR_DEFAULT, fit_cell_size,
+    _PIL_OK, SceneRenderer, SPRITES_DIR_DEFAULT, fit_cell_size,
 )
 
+import sprite_files
 from logic import LOCAL_WORKSPACE, is_refusal
 from storage import open_workspaces, load_local_settings, local_persistence_note
 from vtt_commands import (registry, _view_pov, split_command_line,
@@ -60,6 +61,11 @@ class GuiCtx:
         if is_refusal(message):
             self.refused = str(message)     # what an editor window shows
         self.app.log(message)
+
+    async def post_picture(self, img, name: str, text: str) -> None:
+        """`!sprite show`: the picture in a window of its own."""
+        await self.send(text)
+        self.app.show_picture(img, name)
 
     async def offer_editor(self, form) -> None:
         """#735: the text in an editor window; its Save runs `!edit`."""
@@ -311,8 +317,9 @@ class GuiApp:
             lambda mgr: "the GUI shows it" if mgr is self.mgr else None)
         self.ctx = GuiCtx(self)
         self.editors = {}     # `!edit` windows open, by the text's place
-        self.loader = SpriteLoader(
-            sprites_dir, first=self.workspaces.storage.sprites_dir(LOCAL_WORKSPACE))
+        # The folder `!sprite` reads too.
+        sprite_files.SHARED_DIR = sprites_dir
+        self.loader = sprite_files.loader_of(self.mgr)
         self._preview = None  # highlight squares from `!map preview`
         self._preview_map = None  # ... and the map they are on
         self._view = None     # a `!map` / `!map image` view, until the next command
@@ -751,6 +758,19 @@ class GuiApp:
         self.canvas.config(scrollregion=(0, 0, img.width, img.height))
         self.canvas.delete("all")
         self.canvas.create_image(0, 0, anchor="nw", image=self._photo)
+
+    def show_picture(self, img, name: str) -> None:
+        """A sprite in its own window, at most as large as most screens."""
+        from PIL import ImageTk
+        img = img.copy()
+        img.thumbnail((800, 600))
+        top = self.tk.Toplevel(self.root)
+        top.title(name)
+        label = self.tk.Label(top, bg="#0e0e12")
+        label.photo = ImageTk.PhotoImage(img)       # kept from Tk's GC
+        label.configure(image=label.photo)
+        label.pack()
+        top.bind("<Escape>", lambda _e: top.destroy())
 
     def _update_map_pick(self, m, pov, listed, shown) -> None:
         """The map menu: the maps the view knows of, as it names them (with

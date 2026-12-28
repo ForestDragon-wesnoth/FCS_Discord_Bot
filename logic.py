@@ -545,6 +545,29 @@ def check_sprite_effects(bundle: Any, what: str,
             raise VTTError(f"{what}{name}: {ex}")
 
 
+# The effects that act on a whole map's picture (#696): those that change its
+# colours. The rest move or cut the picture (its coordinates would lie) or
+# draw around a body.
+MAP_EFFECTS = ("tint", "blend", "hue", "saturation", "greyscale",
+               "brightness", "contrast", "invert")
+
+
+def check_map_effects(bundle: Any, what: str) -> None:
+    """A map's effects bundle (#696): check_sprite_effects, every record one
+    of MAP_EFFECTS and no team colour (a map has no team). Loose, as a unit
+    var's: a record may be built one field at a time."""
+    check_sprite_effects(bundle, what, partial=True)
+    for key, rec in sprite_effect_items(bundle) if bundle is not None else ():
+        name = f"{what} `{key}`" if key else what
+        eff = str((rec or {}).get("effect") or "").strip().lower()
+        if eff and SPRITE_EFFECT_ALIASES.get(eff, eff) not in MAP_EFFECTS:
+            raise VTTError(f"{name}: `{eff}` doesn't apply to a whole map; "
+                           f"these do: {', '.join(MAP_EFFECTS)}.")
+        if (rec or {}).get("color") in SPRITE_TEAM_COLORS:
+            raise VTTError(f"{name}: a map has no team, so it can't take "
+                           f"the colour `{rec['color']}`.")
+
+
 def sprite_effect_text(rec: Dict[str, Any], source: bool = True) -> str:
     """One effect record for a reader: its type and fields in order, then
     its priority / group when set and, with `source`, where it comes from
@@ -7017,6 +7040,23 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "ground. Changing this rule renames the var on every map."
         ),
     },
+    "map_effects_var": {
+        "default": "sprite_effects",
+        "schema": {"type": "str"},
+        "desc": (
+            "Images only: map var holding the map's own effects (#696, `!map "
+            "effect`, `!help effects`), drawn over the finished picture: a "
+            "night tint, a sepia flashback, a red alert. An object of named "
+            "effect records or a list; the ones that change colours apply "
+            "(tint, blend, hue, saturation, greyscale, brightness, contrast, "
+            "invert). A record's `condition` is an expression with "
+            "`pov_team` (the view's team) and `data` (the map's vars) bound: "
+            "`match.hour >= 20`, `data.weather == 'storm'`. The coordinates, "
+            "the legend, previews and void cells stay as they are. "
+            "`default_map_vars` can give new maps effects. Changing this "
+            "rule renames the var on every map."
+        ),
+    },
     "map_unseen_var": {
         "default": "unseen",
         "schema": {"type": "str"},
@@ -11189,7 +11229,7 @@ MAP_RESERVED_NAMES = frozenset({
     "legend", "coords", "pan", "center", "new", "list", "delete", "rename",
     "remove", "del", "drop", "rm",
     "copy", "use", "var", "fog", "unseen", "attach", "detach", "void",
-    "shape", "raycast", "random", "ground",
+    "shape", "raycast", "random", "ground", "effect",
     "add", "create", "make", "def", "define"})
 
 
@@ -28625,6 +28665,30 @@ class Match:
         _dict_set_path(self.vars, path, owned)
         return owned
 
+    def map_setting_write(self, mp: "Map", path: str, value: Any
+                          ) -> Tuple[Optional[str], Any]:
+        """(the map setting the var `path` holds or None, `value` as its own
+        command would store it): `!match fog`, `!map border`, `!map
+        background`, ... on every route a map var is written by (L92: the
+        container helpers wrote any value, and a dotted path under `fog`
+        turned the fog on)."""
+        root, *more = path.split(".")
+        setting = {self.map_var_name(k): k for k in MAP_SETTING_RULES}.get(
+            root)
+        if setting is None:
+            return None, value
+        if more and setting == "sprite_effects":
+            # A record or one of its fields (#696), checked as it will stand.
+            whole = {root: jcopy(mp.vars[root])} if root in mp.vars else {}
+            check_no_value_ancestor(whole, path, "map var")
+            _dict_set_path(whole, path, _own_value(value))
+            check_map_effects(whole[root], "The map's effect")
+            return setting, value
+        if more:
+            raise VTTError(f"`{root}` is the map's {setting} setting: it "
+                           f"holds one value.")
+        return setting, map_setting_value(setting, value)
+
     def map_var_write(self, mp: "Map", path: str, value: Any) -> Any:
         """Write a map var (map_var_set, `!map var set`; the caller has
         read a setting's value): the clamp key refused, then its clamp."""
@@ -28632,16 +28696,7 @@ class Match:
         if msg:
             raise VTTError(msg)
         check_store_path(path, "map var")
-        # L92: a setting's var takes what its own command stores, on every
-        # route (the container helpers' store ends wrote any value, and a
-        # dotted path under `fog` turned the fog on).
-        setting = {self.map_var_name(k): k for k in MAP_SETTING_RULES}.get(
-            path.split(".")[0])
-        if setting is not None:
-            if "." in path:
-                raise VTTError(f"`{path.split('.')[0]}` is the map's "
-                               f"{setting} setting: it holds one value.")
-            value = map_setting_value(setting, value)
+        value = self.map_setting_write(mp, path, value)[1]
         check_no_value_ancestor(mp.vars, path, "map var")
         value = self._store_clamped("map", mp.name, path, value)
         owned = _own_value(value)
@@ -48615,6 +48670,20 @@ class Match:
              "zone_map": mp.name if mp is not None else None}, problems,
             data))
 
+    def map_effects(self, mp: "Map", pov_team: Optional[str] = None,
+                    problems: Optional[List[str]] = None
+                    ) -> List[Dict[str, Any]]:
+        """The effects drawn over map `mp`'s whole picture (#696,
+        map_effects_var), in order; conditions read with `pov_team`,
+        `tile_map` (this map) and `data` (its vars) bound."""
+        bundle = self.map_setting(mp, "sprite_effects")
+        if not isinstance(bundle, (dict, list)) or not bundle:
+            return []
+        return [r for r in self.settle_effects(self._read_effects(
+            self._bundle_effect_items(bundle, f"map {mp.name}"), None,
+            {"pov_team": pov_team, "tile_map": mp.name}, problems, mp.vars))
+            if r["effect"] in MAP_EFFECTS]
+
     # ---- overlay sprites (status FX + entity overlay var) ----
     @staticmethod
     def _overlay_num(v: Any) -> Optional[int]:
@@ -50073,7 +50142,9 @@ class Match:
         if viewport is not None:
             vx, vy, vw, vh = viewport
             vp = {"x": vx, "y": vy, "w": vw, "h": vh}
+        map_fx = self.map_effects(mp, pov_team)
         return {
+            **({"map_effects": map_fx} if map_fx else {}),
             "grid_width": mp.grid_width, "grid_height": mp.grid_height,
             "viewport": vp, "background": self.background_layer(mp),
             "placements": placements, "fog": fog,
@@ -53003,6 +53074,7 @@ MAP_VAR_NAME_RULES: Dict[str, Tuple[str, Optional[str]]] = {
                                      "nested_vehicle_moves"),
     "map_void_blocks_sight_var": ("void_blocks_sight", "void_blocks_sight"),
     "map_ground_var": ("ground", None),
+    "map_effects_var": ("sprite_effects", None),
 }
 # setting -> its rule
 MAP_SETTING_RULES: Dict[str, str] = {v[0]: k for k, v in MAP_VAR_NAME_RULES.items()}
@@ -53048,6 +53120,9 @@ def map_setting_value(setting: str, value: Any) -> Any:
         return str(value).lower()
     if setting == "tags":
         return checked_tag_list(value, "The map's tags", engine_ok=True)
+    if setting == "sprite_effects":
+        check_map_effects(value, "The map's effect")
+        return value
     if setting == "ground":
         if not isinstance(value, str) or not value.strip():
             raise VTTError(f"The ground setting names a tile template, got "

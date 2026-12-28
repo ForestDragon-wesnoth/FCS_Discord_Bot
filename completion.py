@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import logic
 import formula
+import sprite_files
 from logic import by_name
 from match_history import DEFINITION_KINDS
 from vtt_commands import (registry, _reason_cut, _usage_tokens, _split_top, _usage_tails,
@@ -504,6 +505,9 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
         # `func:dmg`: the kind stays, the name after it completes.
         kind, colon, _rest = word.rpartition(":")
         return [kind + colon + w for w in _edit_words(ctx, m)]
+    if slot == "picture" or (root == "sprite" and slot == "prefix"):
+        return by_name(sprite_files.files(sprite_files.loader_of(mgr))) \
+            if m is None or _acts_host(ctx, m) else []
     if root == "remind" and slot == "id":
         # The secret ones are listed to a host in a channel without a view.
         host = m is not None and _view(m, ctx) is None and _acts_host(ctx, m)
@@ -967,7 +971,7 @@ _KIND_SLOTS = {"name", "template", "template_ref", "partial", "system", "map",
 # four (L151): a new one completed from the general name pool (unit and
 # system names where a number or a status goes) until someone noticed.
 _CASE_SLOTS = {"action", "capability", "dest_eid", "holder", "other",
-               "place", "reaction", "request id", "shape", "status", "var_path",
+               "picture", "place", "reaction", "request id", "shape", "status", "var_path",
                "zone_def"}
 
 

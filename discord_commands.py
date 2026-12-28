@@ -5,6 +5,7 @@ from typing import Any, List, Dict, Optional, Tuple
 import discord
 from discord.ext import commands
 from logic import MatchManager, Workspaces
+import sprite_files
 import vtt_commands
 from vtt_commands import registry, run_approved_request
 import json
@@ -564,6 +565,16 @@ class DiscordCtxWrapper:
         # The attachment is the reply, plus a render note (looks past
         # look_condition_reads, #264).
         return "\n".join(scene.get("notes") or [])
+
+    async def post_picture(self, img, name: str, text: str) -> None:
+        """`!sprite show`: a picture of the server with its text."""
+        import io
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        buf.seek(0)
+        self._output.append(text)
+        await self._post(text, file=discord.File(
+            buf, filename=f"{name}.png", description=f"Picture {name}"))
 
     async def send_approval(self, req: dict):
         """Post an approval request with clickable Approve/Deny buttons.
@@ -1828,18 +1839,7 @@ _MAP_SLOT = "\0map"
 # (the hook reports graphics as unavailable instead of crashing the adapter).
 # One loader per server: its own data/<guild>/sprites/ folder is searched
 # before the shared sprites/ folder.
-_sprite_loaders: Dict[Any, Any] = {}
-
-
-def _get_sprite_loader(mgr=None):
-    key = getattr(mgr, "guild_key", None)
-    if key not in _sprite_loaders:
-        from sprite_render import SpriteLoader
-        from storage import storage_of
-        st = storage_of(mgr)
-        _sprite_loaders[key] = SpriteLoader(
-            first=st.sprites_dir(key) if st is not None and key else None)
-    return _sprite_loaders[key]
+_get_sprite_loader = sprite_files.loader_of
 
 
 def _board_render(m, channel_key: str, kind: str = "map") -> Tuple[str, bool]:

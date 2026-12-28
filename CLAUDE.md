@@ -259,7 +259,8 @@ code. How the harness works (`run_scenarios.py`, scenarios in
   (a new modification time) or move a file or folder as an operator
   would (1203-1204); `?file write <path> <text>` writes a file (`\n` a
   line break: a `!run` file, a hand-made system file, 1221, 1224), and
-  `?file set` reads a number as a list index.
+  `?file set` reads a number as a list index; `?file picture <path>`
+  draws a small PNG (1813).
 - **Tab completion** is tested in scenarios too: `?tab "<text>"` replies with
   what Tab does at the end of the text (`→ '<line>'` and `candidates: ...`)
   in the scenario's workspace; check it with `??` / `?!` (738-739).
@@ -642,6 +643,8 @@ back, load the schema with `ToolSearch` before calling
   tokenizer) and offers the literal words, `key=` options and names a
   placeholder takes (`_slot_names`: unit ids filtered by the channel's POV,
   templates, rules, var paths one segment at a time, ...). Read-only.
+- **`sprite_files.py`**: `!sprite` (#698, §7.15): the pictures a server
+  has, the ones its data asks for and lacks, the shared loaders.
 - **`sprite_render.py`**: the surface-agnostic Pillow renderer
   (`SpriteLoader`, `SceneRenderer`, `render_scene_png`, `fit_cell_size`).
 - **Surfaces:** `bot.py` + `discord_commands.py` (Discord: per-server
@@ -657,6 +660,7 @@ back, load the schema with `ToolSearch` before calling
   `auto_approve`, `post_scene_image`, `show_scene_view`, `set_autoupdate`,
   `set_roster_autoupdate`, `offer_resume`, `offer_confirm`, `prompt_choice`,
   `offer_choice` / `offer_actions` (#633), `offer_editor` (`!edit`, #735),
+  `post_picture` (`!sprite show`, #698),
   `retire_server_boards`, `post_to_channel` (a post to another channel of
   the server: a reaction window, §7.23). The Discord adapter also routes `!<alias>`
   through `on_command_error`, never pings (`AllowedMentions.none()`),

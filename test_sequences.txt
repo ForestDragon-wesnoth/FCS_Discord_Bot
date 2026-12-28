@@ -72385,3 +72385,127 @@ prints it: what the channel's view draws, by the legend's names.
 HARNESS-ALLOWS-ERRORS: `describe` and `list` are two forms.
 
 Expected: only what the view shows is named, and a crowd is cut to whole units with the number left out.
+
+
+SCENARIO 1813 — !sprite: the pictures a server has, and the ones it lacks (#698)
+--------------------------------------------------------------------------------
+A sprite key without a file was stored and drawn as a glyph without a word.
+
+!match new k K 8 6
+!match use k
+?file picture sprites/mobs/orc.png
+?file write sprites/broken.png hello
+!sprite list
+?? 5 pictures, 2 of them this server's own
+?? `mobs/orc`*
+!sprite list mobs
+?? `mobs/orc`*
+?! ground_default
+!sprite list limit=2
+?? and 3 more
+!ent add orc Orc 5 1 1 5 sprite=mobs/orc
+!ent add ogre Ogre 9 3 2 5 sprite=orc footprint_w=2 footprint_h=2 sprites.left=mobs/orc.png
+!ent add wisp Wisp 5 6 1 5 sprite=broken
+!ent set_var orc overlays {"crown": "crown", "halo": {"sprite": "halo"}}
+!tile def new lava
+!tile def data lava sprite_variants ["lava1", "ground_cave"]
+!zone new camp rect 5 5 6 6
+!zone sprite camp Ground_Default
+!status define burning sprite=flame.jpg
+!map background swamp
+!template save ogre ogretpl
+!sprite missing
+?? 8 pictures
+?? `Ground_Default`: zone `camp` `sprite`. Closest: `ground_default`.
+?? `broken` (the file is no PNG): `wisp` var `sprite`.
+?? `crown`: `orc` var `overlays.crown`.
+?? `flame.jpg` (only .png files are read): status `burning` `sprite`.
+?? `halo`: `orc` var `overlays.halo.sprite`.
+?? `lava1`: tile template `lava` `sprite_variants`.
+?? `orc`: `ogre` var `sprite`, template `ogretpl` >> Closest: `mobs/orc`.
+?? `swamp`: map `main` background.
+!sprite show mobs/orc
+?? 8 by 8 pixels, this server's own: asked for by `ogre` var `sprites.left`, `orc` var `sprite`
+!sprite show orc
+?? No picture `orc` on this server: no such file. Closest: `mobs/orc`.
+!sprite show ../../bot
+?? No picture
+?tab "!sprite show mo"
+?? mobs/orc
+!system set default fallback_sprite nothing_there
+!system lint default
+?? no picture `nothing_there`: rule `fallback_sprite`.
+!as view red
+!sprite missing
+?? this channel shows team `red`'s view
+!as view off
+!as player pat
+!sprite list
+?? Only a host can do that
+
+HARNESS-ALLOWS-ERRORS: names no picture has.
+
+Expected: `missing` names each lacking picture once with every place that asks for it.
+
+
+SCENARIO 1814 — Effects on a whole map's picture: !map effect (#696)
+--------------------------------------------------------------------
+A night tint while the match's clock says so, a red alert from a map var.
+Held in a map var the rule map_effects_var names; images only.
+
+!match new k K 10 6
+!match use k
+!ent add ogre Ogre 40 2 2 5 team=blue footprint_w=2 footprint_h=3
+!match var set hour 12
+!map effect add night tint color=#6070c0 strength=80 condition="match.hour >= 20"
+?? Added the effect `night` on **K**'s map: tint color=#6070c0 strength=80 (conditional)
+!map scene
+?! map look
+!match var set hour 21
+!map scene
+?? map look: tint color=#6070c0 strength=80 (conditional) [map main.night]
+!eval "map_var_set('sprite_effects.alarm', {'effect': 'tint', 'color': 'red', 'priority': 5, 'condition': 'data.alert'})"
+!map scene
+?! main.alarm
+!map var set alert true
+!map scene
+?? map look: tint color=red priority=5 (conditional) [map main.alarm], tint color=#6070c0
+!map effect add ring outline color=red
+?? `outline` doesn't apply to a whole map; these do: tint
+!map effect add t tint color=team
+?? a map has no team
+!map var set sprite_effects.x {"effect": "flip"}
+?? `flip` doesn't apply to a whole map
+!map var set sprite_effects.night.strength 40
+!map effect list
+?? `night`: tint color=#6070c0 strength=40 when match.hour >= 20
+!map var set fog.x 1
+?? `fog` is the map's fog setting: it holds one value
+!search data.alert
+?? map `main` var effect `sprite_effects.alarm` condition
+!map new cave 5 5
+!map effect add dark brightness amount=40 map=cave
+!map effect list map=cave
+?? of map `cave`:
+?? `dark`: brightness amount=40
+?! night
+!map effect clear
+?? add `map=<name>`
+!system set default map_effects_var looks
+!as restart
+!map effect list map=cave
+?? `dark`: brightness amount=40
+!map effect remove dark map=cave
+!map effect remove dark map=cave
+?? has no effect `dark`
+!as player pat
+!map effect list map=main
+?? `night`
+!map effect clear map=main
+?? needs host approval
+!as host
+!assert "map_var_get('looks', None, map='cave') == None and 'night' in map_var_get('looks', map='main')"
+
+HARNESS-ALLOWS-ERRORS: effects that move or outline a picture, a setting's var with a path.
+
+Expected: the effects apply in the order of their priority while their conditions hold, each map has its own.

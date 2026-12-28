@@ -272,7 +272,7 @@ _FILE_PREFIX = "?file "
 _FILE_USAGE = ("💥 Usage: ?file corrupt|delete <path> | set <path> <a.b.c> "
                "<json> | replace <path> \"<old>\" \"<new>\" | list [<dir>] | "
                "show <path> | copy|move <path> <path> | write <path> <text> "
-               "(paths in the server folder)")
+               "| picture <path> (paths in the server folder)")
 
 
 def _file_action(line: str, workspaces, ctx) -> List[str]:
@@ -293,6 +293,25 @@ def _file_action(line: str, workspaces, ctx) -> List[str]:
             f.write(_interpret_escapes(text) + "\n")
         st.rescan()
         return [f"(wrote {rel})"]
+    if words[0] == "picture" and len(words) == 2:
+        # A small PNG, as an operator puts one in a sprites folder.
+        import struct
+        import zlib
+
+        def chunk(kind: bytes, data: bytes) -> bytes:
+            return (struct.pack(">I", len(data)) + kind + data
+                    + struct.pack(">I", zlib.crc32(kind + data)))
+        path = os.path.join(st.server_dir(ctx.guild_key), words[1])
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(b"\x89PNG\r\n\x1a\n"
+                    + chunk(b"IHDR", struct.pack(">IIBBBBB", 8, 8, 8, 2,
+                                                 0, 0, 0))
+                    + chunk(b"IDAT", zlib.compress(
+                        (b"\0" + b"\xc0\x40\x20" * 8) * 8))
+                    + chunk(b"IEND", b""))
+        st.rescan()
+        return [f"(drew {words[1]})"]
     if words[0] in ("copy", "move") and len(words) == 3:
         import shutil
         base = st.server_dir(ctx.guild_key)
