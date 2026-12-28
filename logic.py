@@ -36,6 +36,11 @@ FORMULA_LOG_SINK: "contextvars.ContextVar[Optional[List[str]]]" = (
 COMMAND_USER: "contextvars.ContextVar[Optional[str]]" = (
     contextvars.ContextVar("vtt_command_user", default=None))
 
+# The reason typed after ` # ` on the running command (#722), kept with its
+# undo step, its journal entry and the event-log entries it writes (`why`).
+COMMAND_REASON: "contextvars.ContextVar[Optional[str]]" = (
+    contextvars.ContextVar("vtt_command_reason", default=None))
+
 # The host who approved the running command, while a player's approved
 # request runs (L58, user call): the command is credited to the player
 # (COMMAND_USER) and this names the approver beside it (`approved_by` on
@@ -136,7 +141,7 @@ def formula_text(text: Any) -> Any:
 FORMULA_LABEL_ROOTS = frozenset({
     "passive", "gpassive", "defpassive", "func", "status", "tile", "zone",
     "watch", "eval", "assert", "macro", "schedule", "system", "team",
-    "defvar", "batch", "foreach", "dry", "simulate", "run", "mount", "clamp", "gclamp",
+    "defvar", "batch", "foreach", "dry", "at", "simulate", "run", "mount", "clamp", "gclamp",
     "action", "template", "prefab", "match", "remind", "store"})
 _LABEL_FORMULA_SUBS = {"ent": frozenset({"set_var", "set_vars", "status",
                                          "store_entity_into_var",
@@ -45941,6 +45946,9 @@ class Match:
             entry["by"] = by
             if APPROVED_BY.get():
                 entry["approved_by"] = APPROVED_BY.get()
+        why = COMMAND_REASON.get()
+        if why and "why" not in entry:
+            entry["why"] = why
         self.event_log.append(entry)
         self._trim_event_log()
         return True

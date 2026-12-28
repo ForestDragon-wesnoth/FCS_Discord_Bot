@@ -84,6 +84,11 @@ class GuiCtx:
         return ("🖼 Drawn on the canvas — "
                 + (f"`{pov}`'s view." if pov is not None else "everything."))
 
+    def show_past_match(self, m) -> None:
+        """`!at`: the view just drawn is that match state's; the canvas
+        draws it until the next command."""
+        self.app._past = m
+
     def show_preview(self, highlights, mp=None) -> None:
         """`!map preview` hook: draw these highlight squares on the canvas
         (over units, on map `mp`) until the next command runs."""
@@ -254,6 +259,7 @@ class GuiApp:
         self._preview = None  # highlight squares from `!map preview`
         self._preview_map = None  # ... and the map they are on
         self._view = None     # a `!map` / `!map image` view, until the next command
+        self._past = None     # the match state an `!at` map drew, likewise
         self.loop = asyncio.new_event_loop()
         self._photo = None  # keep a ref so Tk doesn't GC the image
         self._zoom = 1.0
@@ -619,7 +625,7 @@ class GuiApp:
         self._zoom_by(self._ZOOM_STEP if up else 1 / self._ZOOM_STEP)
 
     def redraw(self):
-        m = self._active_match()
+        m = self._past or self._active_match()
         if m is None:
             self.canvas.delete("all")
             self.map_box.pack_forget()
@@ -678,6 +684,8 @@ class GuiApp:
             # so further zoom-in stops instead of silently piling up a factor.
             self._zoom = cell / base
         view = f"view: {pov}" if pov is not None else "view: everything"
+        if self._past is not None:
+            view += " · the past (!at)"
         self.zoom_label.config(text=f"{int(round(self._zoom * 100))}% · {view}")
         renderer = SceneRenderer(self.loader, cell)
         img = renderer.render(scene)
@@ -712,6 +720,7 @@ class GuiApp:
         if m is None or not 0 <= i < len(self._map_choices):
             return
         self._view = None       # a `!map` view gives way to the pick
+        self._past = None
         self._browse = (m.id, self._map_choices[i].name, m.turns_elapsed)
         try:
             self.redraw()
@@ -733,6 +742,7 @@ class GuiApp:
         self._preview = None  # a `!map preview` lasts until the next command
         self._preview_map = None
         self._view = None     # so does a `!map` view
+        self._past = None
         # One command per `!` line, with the lines that go on with it (pasted
         # JSON, an open quote, a sentence): as a Discord message is read.
         lines = [ln.lstrip() for ln in message_commands(block)]
@@ -749,6 +759,9 @@ class GuiApp:
 
     def _run_line(self, line: str):
         self.log(f"> {line}")
+        if self._past is not None:      # a line after an `!at` map
+            self._past = self._view = None
+            self._preview = self._preview_map = None
         if not line.startswith("!"):
             self.log("Commands must start with '!'")
             return

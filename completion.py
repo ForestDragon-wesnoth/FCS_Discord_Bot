@@ -25,7 +25,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 import logic
 import formula
 from logic import by_name
-from vtt_commands import (registry, _usage_tokens, _split_top, _usage_tails,
+from vtt_commands import (registry, _reason_cut, _usage_tokens, _split_top, _usage_tails,
                           _is_option_group, _is_variadic, _OPTION_WORD,
                           _alias_words, _FLAG_WORDS, _query_pov,
                           _formula_tail, _FORMULA_END_KEYS,
@@ -798,6 +798,7 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
             "func": m.formula_functions, "status": m.status_definitions,
             "zone": _zones(m, ctx), "watch": m.watchers, "tile": m.tile_templates,
             "history": m.history.manual_saves,
+            "at": m.history.manual_saves,
         }
         if root == "ent" and sub == "group":
             return by_name(m.groups) if _view(m, ctx) is None else []
@@ -994,6 +995,30 @@ def _shape_words(args: List[str], word: str) -> Optional[List[str]]:
     return out
 
 
+def slots_after(root: str, words: List[str]) -> Set[str]:
+    """The placeholders of `root`'s usage forms that the next word after
+    `words` may fill."""
+    gram = _grammar(root)
+    if gram is None:
+        return set()
+    walk = _Walk(_alias_words(root, [w for w in words
+                                     if not _OPTION_WORD.match(w)]))
+    walk.visit(gram, 0, {}, lambda i, b: None)
+    return {node[1] for node, _binds in walk.expect if node[0] == "slot"}
+
+
+def _inner_words(root: str, words: List[str]) -> Optional[List[str]]:
+    """The words of the command a `!dry` or an `!at` runs, once its own
+    words stand; None for another command."""
+    own = {"dry": 1, "at": 3}.get(root)
+    if own is None or len(words) < own:
+        return None
+    rest = list(words[own:])
+    if rest:
+        rest[0] = rest[0].lstrip("!")
+    return rest
+
+
 def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
     """Candidates for `word` after the command words `words` (root first,
     no `!`)."""
@@ -1007,6 +1032,10 @@ def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
         exp = _split_words(logic.entry_body(m.aliases[root])) or []
         if exp:
             return _command_candidates(exp + words[1:], word, mgr, ctx)
+    # The command a `!dry` or an `!at` runs completes as its own line.
+    inner = _inner_words(root, words)
+    if inner is not None:
+        return _command_candidates(inner, word, mgr, ctx)
     if root in ("batch", "foreach"):
         # `ent hp a 5; ent ...`: a `;` ending a word separates too.
         words = [w for t in words for w in (
@@ -1152,6 +1181,10 @@ def _complete(text: str, mgr, ctx) -> Tuple[int, List[str]]:
         logic.VAR_READER.reset(t1)
     if got is not None:
         return got
+    root, _sp, tail = body.partition(" ")
+    if "#" in tail and _reason_cut(root.lower(), tail) \
+            is not None:
+        return len(text), []            # typing the reason (#722)
     words = _split_words(body)
     if words is None:
         return len(text), []
@@ -1247,6 +1280,8 @@ def _formula_slot(before: str, mgr, ctx) -> Optional[Tuple[str, Set[str],
         if exp:
             words = exp + words[1:]
             root = words[0].lower()
+    while (inner := _inner_words(root, words)):
+        words, root = inner, inner[0].lower()
     gram = _grammar(root)
     if gram is None:
         return None

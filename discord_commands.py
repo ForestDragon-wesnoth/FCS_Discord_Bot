@@ -567,7 +567,7 @@ class DiscordCtxWrapper:
         Falls back to a plain text prompt if the discord UI components
         aren't available. Called by the dispatcher when a non-host's
         command is queued (see CommandRegistry.run)."""
-        cmd = _shown_cmd(req["name"], req["args"])
+        cmd = _shown_cmd(req["name"], vtt_commands.kept_words(req["args"], req))
         text = (
             f"🕓 **{req['user_name']}** requests `{cmd}`"
             f"{req.get('note') or ''} "
@@ -674,7 +674,7 @@ class DiscordCtxWrapper:
         """A host's command held on a paused match (pause_affects_hosts):
         ask to unpause, with Resume & run / Cancel buttons. Called by the
         dispatcher (CommandRegistry._hold_command)."""
-        cmd = _shown_cmd(entry["name"], entry["args"])
+        cmd = _shown_cmd(entry["name"], vtt_commands.kept_words(entry["args"], entry))
         n = len(m.held_commands)
         text = (f"⏸ **{m.name}** is paused — `{cmd}` is held"
                 + (f" ({n} commands waiting)" if n > 1 else "")
@@ -903,7 +903,7 @@ class _ApprovalView(discord.ui.View):
             )
             return self._finish()
         ictx = _InteractionCtx(interaction, self._mgr)
-        cmd = _shown_cmd(req["name"], req["args"])
+        cmd = _shown_cmd(req["name"], vtt_commands.kept_words(req["args"], req))
         await ictx.send(
             f"✅ {ictx.user_name} approved `{cmd}` (by {req['user_name']})."
         )
@@ -937,7 +937,7 @@ class _ApprovalView(discord.ui.View):
                 "dropped it.", ephemeral=True
             )
             return self._finish()
-        cmd = _shown_cmd(req["name"], req["args"])
+        cmd = _shown_cmd(req["name"], vtt_commands.kept_words(req["args"], req))
         await _click_reply(interaction,
             f"🚫 {interaction.user.display_name} denied `{cmd}` "
             f"(by {req['user_name']})."

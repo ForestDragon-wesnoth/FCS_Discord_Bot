@@ -481,6 +481,7 @@ Each of these was learned from a shipped bug.
   the access tables read the words, so a table names the canonical
   word); one that makes a thing: its word in `_CREATORS` / `_creating`; a
   last slot that is a formula: `_FORMULA_HEADS`, a sentence: `_SENTENCES`
+  or a placeholder in `_TEXT_SLOTS` (elsewhere a ` # ` begins a reason)
   (§7.7); player-available reads
   in `READ_ONLY_SUBCOMMANDS[root]` (a two-word read form of a gated
   subcommand in `_READ_ONLY_FORMS`); a host-only READ in `_HOST_READS` (or a
@@ -1064,7 +1065,7 @@ from the user: **more gamerules, fewer hardcodes**.
 | §7.4 | `7.4-statuses.md` | definitions and instances, stacking and layers, durations, ticks, resistance and immunity, team statuses, suppression, restrictions, taunt and fear, levels, looks, visibility |
 | §7.5 | `7.5-modifiers.md` | modifier records, the fold, team records, stack groups |
 | §7.6 | `7.6-actions-choices.md` | `run_action`, targets, conditions and refusals, tags, cooldowns, own-turn actions, choices and menus, dice lines, zone / status / rider actions |
-| §7.7 | `7.7-command-scripting.md` | how a typed line is read, `$()`, batches, macros, `!run`, sweeps, `!find` and selectors, aliases, `!dry`, `!simulate`, `!again`, forgiving forms, refusals and suggestions |
+| §7.7 | `7.7-command-scripting.md` | how a typed line is read, `$()`, batches, macros, `!run`, sweeps, `!find` and selectors, aliases, `!dry`, `!at`, `!simulate`, `!again`, reasons, forgiving forms, refusals and suggestions |
 | §7.8 | `7.8-maps-geometry-movement.md` | maps and `map=`, nested and carried maps, voids, movement verbs, blocking, facing, sides and flanking, distance metrics, shapes, lines, cones, coverage |
 | §7.9 | `7.9-multi-tile-bodies.md` | footprints and which cell counts for what |
 | §7.10 | `7.10-parts-segments-mounts.md` | body parts (glued, located, region), turning, damage to parts, snakes, mounts, riders, wrecks |

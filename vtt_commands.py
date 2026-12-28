@@ -36,7 +36,7 @@ from logic import (check_library_folder, folder_label, folder_ancestors, LIBRARY
                    folder_within)
 from logic import VIEW_PIECE_RE, VIEW_PIECE_ONLY, GROUP_PIECE_RE, join_group_pieces, UNIT_CHOICE_RE, resolve_unit_choice
 from logic import var_schema_path_problem, parse_var_schema, checked_var_schema, var_schema_text, schema_check, SchemaSet, schema_problem_text
-from logic import _resolve_clamp_bound, STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, SOFT_BREAK, soft_breaks, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, check_path_hook, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, redact_paths, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, DEFAULT_VAR_RULES, fill_default_vars, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
+from logic import _resolve_clamp_bound, STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, COMMAND_REASON, formula_label, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, SOFT_BREAK, soft_breaks, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, check_path_hook, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, redact_paths, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, DEFAULT_VAR_RULES, fill_default_vars, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
 
 # Clamp system
 from action import INTERACTIVE_ANSWERS as _INTERACTIVE_ANSWERS
@@ -810,7 +810,11 @@ class CommandRegistry:
                 "put a formula or a longer text in a code block "
                 "(three backticks around it): it is one argument, its quotes and line breaks "
                 "as typed. A list or an object is JSON "
-                "(`{\"capacity\": 2}`). A cell is `3 4`, `(3,4)` or `3,4`."]
+                "(`{\"capacity\": 2}`). A cell is `3 4`, `(3,4)` or `3,4`. "
+                "Any command that changes the match takes a reason after ` # ` "
+                "(`!ent hp bob -5 # fell in a pit`); the history, the undo "
+                "preview, `!match journal` and `!log` show it, and `!roll` "
+                "says it with the result."]
             return ("Help", "\n".join(lines))
         root = path[0]
         if root not in self._handlers:
@@ -875,6 +879,21 @@ class CommandRegistry:
             msg += f" — did you mean: {', '.join(f'`{h}`' for h in hits)}?"
         return msg
 
+    def _alias_text(self, name: str, mgr: MatchManager,
+                    ctx: ReplyContext) -> str:
+        """The expansion of the channel match's alias `name`, "" when it is
+        none."""
+        mid = mgr.active_by_channel.get(ctx.channel_key)
+        if mid is None or mid not in mgr.matches:
+            return ""
+        # A command's own name is never an alias (one saved before that was
+        # refused could lock `!alias`, `!match` and `!undo` away).
+        if name.lower() in self._handlers:
+            return ""
+        aliases = mgr.matches[mid].aliases
+        return entry_body(aliases.get(name)
+                          or aliases.get(name.lower())) or ""
+
     def _resolve_alias(self, name: str, args: List[str],
                        mgr: MatchManager, ctx: ReplyContext) -> Tuple[str, List[str]]:
         """One-shot alias expansion. Returns (name, args) — unchanged if
@@ -884,28 +903,37 @@ class CommandRegistry:
         deliberately do NOT re-resolve recursively (that would let
         aliases loop) — the alias's first token must already be a real
         registered command, which is enforced at alias-def time."""
-        mid = mgr.active_by_channel.get(ctx.channel_key)
-        if mid is None or mid not in mgr.matches:
-            return name, args
-        # A command's own name is never an alias (one saved before that was
-        # refused could lock `!alias`, `!match` and `!undo` away).
-        if name.lower() in self._handlers:
-            return name, args
-        aliases = mgr.matches[mid].aliases
-        expansion = entry_body(aliases.get(name)
-                               or aliases.get(name.lower()))
+        expansion = self._alias_text(name, mgr, ctx)
         if not expansion:
             return name, args
         try:
             tokens = split_command_line(expansion)
         except ValueError:
             tokens = expansion.split()
+        # (A reason in the expansion is _take_reason's.)
+        tokens = [t for t in tokens if not isinstance(t, Reason)]
         if not tokens:
             return name, args
         return tokens[0], tokens[1:] + list(args)
 
     async def dispatch_no_snapshot(self, name: str, args: List[str],
                                     ctx: ReplyContext, mgr: MatchManager):
+        """_dispatch_line, with the reason typed after ` # ` on this line
+        (#722) as the one it runs under."""
+        args, why, bad = _take_reason(self, name, args, ctx, mgr)
+        if bad:
+            await refuse(ctx, bad)
+            return
+        if why is None:
+            return await self._dispatch_line(name, args, ctx, mgr)
+        token = COMMAND_REASON.set(why)
+        try:
+            return await self._dispatch_line(name, args, ctx, mgr)
+        finally:
+            COMMAND_REASON.reset(token)
+
+    async def _dispatch_line(self, name: str, args: List[str],
+                             ctx: ReplyContext, mgr: MatchManager):
         """Alias-resolve, look up, and call a handler WITHOUT recording
         an autosave. Used by !batch and !run to fold many subcommands
         into one outer snapshot (the wrapping command's own snapshot).
@@ -945,6 +973,11 @@ class CommandRegistry:
             jstate[0] = True
         if _DRY_ACTIVE.get():
             refusal = _dry_refusal(name, args)
+            if refusal:
+                await ctx.send(refusal)
+                return
+        if _READING_PAST.get():
+            refusal = _past_refusal(name, args)
             if refusal:
                 await ctx.send(refusal)
                 return
@@ -1028,7 +1061,8 @@ class CommandRegistry:
             # (#4): a condition calling a writing `!func` used to change
             # the match from a player's `!action list`.
             read_token = READ_ONLY_EVAL.set(
-                name.lower() if _guarded_read(name, args) else "")
+                ("at" if _READING_PAST.get() else name.lower())
+                if _guarded_read(name, args) else "")
             try:
                 result = await (_run_pairs(h, pairs, ctx, mgr) if pairs
                                 else h(ctx, args, mgr))
@@ -1205,7 +1239,8 @@ class CommandRegistry:
             return "allow"
         ma = MENU_APPROVAL.get()
         if ma is not None and name == ma.get("name") \
-                and list(args) == list(ma.get("args") or ()):
+                and list(args) == [a for a in ma.get("args") or ()
+                                   if not isinstance(a, Reason)]:
             # L130: the pick of a menu an approved action offered; the host
             # approved the action, so its answer isn't asked again.
             return "allow"
@@ -1250,12 +1285,12 @@ class CommandRegistry:
                  "args": list(args), "admin": ctx_is_admin(ctx),
                  "bot_owner": ctx_is_bot_owner(ctx),
                  "caps": sorted(caller_capabilities(ctx)),
-                 "roles": list(ctx_role_ids(ctx))}
+                 "roles": list(ctx_role_ids(ctx)), **_kept_reasons(args)}
         m.held_commands.append(entry)
         offer = getattr(ctx, "offer_resume", None)
         if callable(offer):
             return await offer(m, entry)
-        cmd = "!" + name + (" " + " ".join(args) if args else "")
+        cmd = _request_cmd(entry)
         n = len(m.held_commands)
         await ctx.send(
             f"⏸ **{m.name}** is paused — `{cmd}` is held"
@@ -1289,6 +1324,7 @@ class CommandRegistry:
             user=ctx_user(ctx), user_name=ctx_user_name(ctx),
             name=name, args=list(args), channel_key=ctx.channel_key,
         )
+        req.update(_kept_reasons(args))
         if undone is not None:
             # What it counts back from (run_approved_request).
             req["counts_from"] = _undo_stamp(m, undone[0])
@@ -1296,7 +1332,7 @@ class CommandRegistry:
         sender = getattr(ctx, "send_approval", None)
         if callable(sender):
             return await sender(req)
-        cmd = "!" + name + (" " + " ".join(args) if args else "")
+        cmd = _request_cmd(req)
         limit = m.request_expiry()
         await ctx.send(
             f"🕓 `{cmd}`{takes} needs host approval (request `{req['id']}`, by "
@@ -1336,6 +1372,22 @@ class CommandRegistry:
 
     async def _run_top(self, name: str, args: List[str], ctx: ReplyContext,
                        mgr: MatchManager):
+        """_run_typed, under the reason typed after ` # ` (#722). A run
+        inside another (an approval, `!again`) without one of its own keeps
+        the outer command's."""
+        args, why, bad = _take_reason(self, name, args, ctx, mgr)
+        if bad:
+            return await refuse(ctx, bad)
+        if why is None:
+            return await self._run_typed(name, args, ctx, mgr)
+        token = COMMAND_REASON.set(why)
+        try:
+            return await self._run_typed(name, args, ctx, mgr)
+        finally:
+            COMMAND_REASON.reset(token)
+
+    async def _run_typed(self, name: str, args: List[str], ctx: ReplyContext,
+                         mgr: MatchManager):
         # `!again` remembers the command each user typed last in a channel.
         # Only the OUTERMOST run records: an approval re-dispatch or a held
         # command running inside `!approve` / `!match resume` is not what the
@@ -1554,6 +1606,7 @@ class CommandRegistry:
                 # #562: the typed words in the order a form takes them,
                 # offered as a pick that runs it.
                 await refuse(ctx, stray.split(" Did you mean ")[0])
+                reorder = _reasoned(reorder)
                 shown = f"!{name} {' '.join(reorder)}"
                 await asker(f"💡 Did you mean `{shown}`?", name,
                             [(shown, reorder)])
@@ -2238,6 +2291,7 @@ def _journal_command(mgr: MatchManager, ctx: ReplyContext, jm: Match,
              # The author's server authority: a replay runs the command with
              # no more than this (lines it refused live stay refused).
              "auth": _auth_record(ctx)}
+    entry.update(_kept_reasons(entry["cmd"]))
     if APPROVED_BY.get():
         # A player's request a host approved: credited to the player, run
         # with the approver's authority (L58).
@@ -2651,8 +2705,8 @@ def _snapshot_by_args(name: str, args: List[str]) -> bool:
 
 # Commands that only read the match (no undo snapshot either): the journal
 # doesn't serialize it around them.
-_JOURNAL_READS = frozenset({"assert", "dist", "dry", "find", "pending",
-                            "roll", "simulate", "whoami"})
+_JOURNAL_READS = frozenset({"assert", "at", "dist", "dry", "find",
+                            "pending", "roll", "simulate", "whoami"})
 
 
 def _turn_next_text(ctx: ReplyContext, m: Match) -> str:
@@ -2712,6 +2766,8 @@ async def _settle_end_turn(ctx: ReplyContext, mgr: MatchManager,
     turn order (and once more) per command, then a ⚠️ drops the rest.
     side_auto_end is read only after a command that may change the match
     (`changed`), and passes at most one round of sides per command."""
+    if _READING_PAST.get():
+        return              # `!at`: that moment's match passes no turn
     mid = mgr.active_by_channel.get(ctx.channel_key)
     m = mgr.matches.get(mid) if mid is not None else None
     auto = changed and _side_auto_end_due(m)
@@ -2846,7 +2902,8 @@ async def _close_unanswered_window(ctx: ReplyContext, mgr: MatchManager,
     pending action resolves in this command (reactions.close_unanswered,
     user call). Never from a read, and never from a line an action body
     dispatches (the halves and the body resolving a window run in one)."""
-    if _settles_nothing(name, args) or name.lower() == "as":
+    if _settles_nothing(name, args) or name.lower() == "as" \
+            or _READING_PAST.get():
         return
     mid = mgr.active_by_channel.get(ctx.channel_key)
     m = mgr.matches.get(mid) if mid is not None else None
@@ -2890,8 +2947,11 @@ def _guarded_read(name: str, args: List[str]) -> bool:
     writes refused (READ_ONLY_EVAL): the reads _settles_nothing names
     (`!dry` and `!simulate` aside: they run commands and restore), and the
     player reads `!map`, `!list`, `!state`, `!find`, ... unless an elevated
-    word (`!map resize`, `!log add`) makes the command a change."""
+    word (`!map resize`, `!log add`) makes the command a change. Reading
+    the past (`!at`), `!eval` too: its writes would go nowhere."""
     root = name.lower()
+    if root == "eval" and _READING_PAST.get():
+        return True
     if root in ("dry", "simulate") or (
             args and (root, str(args[0]).lower()) in _UNGUARDED_READS):
         return False
@@ -3163,7 +3223,7 @@ async def _refuse_with_suggestions(ctx: ReplyContext, mgr: MatchManager,
                            else _swapped_word(str(a), token, n))
                 new_args.append(a if swapped is None else swapped)
                 done = done or swapped is not None
-            choices.append((n, new_args))
+            choices.append((n, _reasoned(new_args)))
         await asker(f"💡 Did you mean {quoted}?", name, choices)
         return
     await refuse(ctx, f"❌ {e} Did you mean {quoted}?")
@@ -3262,6 +3322,8 @@ _SECRET_LABEL_RE = re.compile(
 
 
 def _command_label(name: str, args: List[str]) -> str:
+    if args and isinstance(args[-1], Reason):
+        args = args[:-1]        # a batch's own reason, kept beside the label
     label = f"!{name} {' '.join(args)}".strip()
     label = _SECRET_LABEL_RE.sub(
         lambda mo: (mo.group(1) or mo.group(2)) + " …", label)
@@ -3291,7 +3353,8 @@ def _record_server_changes(mgr: MatchManager, ctx: ReplyContext, name: str,
                          json.loads(post_text), pre_matches, name, args)
     if not changed and not notes:
         return
-    label = _command_label(name, args)
+    label = _command_label(name, args) + (
+        f" # {COMMAND_REASON.get()}" if COMMAND_REASON.get() else "")
     who = COMMAND_USER.get() or ""
     uid = ctx_user(ctx)
     by = who if not uid or str(uid) == who else f"{who} ({uid})"
@@ -3355,6 +3418,8 @@ def _journal_systems(mgr: MatchManager, ctx: ReplyContext,
                        "here": mgr.active_by_channel.get(ctx.channel_key)
                        == mid,
                        "cmd": [name] + list(args), **rolled,
+                       **({"why": COMMAND_REASON.get()}
+                          if COMMAND_REASON.get() else {}),
                        "system_name": m.system_name,
                        "systems": now,
                        # The match after the edit (a var-name rule moved
@@ -5572,7 +5637,8 @@ def _remember_command(mgr: MatchManager, ctx: ReplyContext, name: str,
     if store is None:
         store = {}
         mgr._last_commands = store
-    store[(ctx.channel_key, ctx_user(ctx) or "")] = (name, list(args))
+    store[(ctx.channel_key, ctx_user(ctx) or "")] = (name, list(args),
+                                                     COMMAND_REASON.get())
 
 
 # Snapshot fields an undo leaves alone, so a change to them alone is not an
@@ -5688,7 +5754,7 @@ def _pause_control(name: str, args: List[str]) -> bool:
         return True
     if root == "map" and sub == "use":
         return True
-    if root in ("dry", "simulate"):
+    if root in ("dry", "simulate", "at"):
         return True
     if root in ("undo", "history") and any(
             str(a).lower() == "preview" for a in args):
@@ -8158,7 +8224,7 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         m = active_match(mgr, ctx)
         if m.paused:
             return await ctx.send(_paused_msg(m))
-        reason = _typed_text(args[1:])
+        reason = _said_reason(args[1:])
         m.paused = {"by": ctx_user_name(ctx), "reason": reason}
         hosts_too = bool(m.rules.get("pause_affects_hosts", False))
         return await ctx.send(
@@ -8187,7 +8253,7 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # call while the command lock is held).
         authority: Dict[str, Any] = {}
         for h in held:
-            cmd = "!" + h["name"] + (" " + " ".join(h["args"]) if h["args"] else "")
+            cmd = _request_cmd(h)
             # As the holder (G7), with the authority they hold NOW where
             # the surface can tell (user call, G8: a role revoked during
             # the pause no longer acts through a held command): the checks
@@ -8213,7 +8279,11 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                                f"longer a host.")
                 continue
             await ctx.send(f"▶ `{cmd}` ({h['user_name']})")
+            why = h.get("why")
             ran = {"cmd": [h["name"]] + list(h["args"]),
+                   **({"why": why} if why else {}),
+                   **({"why_at": [i + 1 for i in h["why_at"]]}
+                      if h.get("why_at") else {}),
                    "by": h.get("user_name") or "", "uid": h.get("user"),
                    "ch": h["channel_key"], "auth": _auth_record(run_ctx),
                    "rng": [effective_seed(m), m.rng_position()]}
@@ -8226,8 +8296,8 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 # Against THIS match, even if the holder's channel now
                 # shows another one.
                 with _channel_pointed_at(mgr, h["channel_key"], m.id):
-                    await registry.dispatch_no_snapshot(h["name"], h["args"],
-                                                        run_ctx, mgr)
+                    await registry.dispatch_no_snapshot(
+                        h["name"], kept_words(h["args"], h), run_ctx, mgr)
             finally:
                 COMMAND_USER.reset(utoken)
         return
@@ -11302,16 +11372,199 @@ _SIMULATE_HEAD = re.compile(
     re.DOTALL)
 
 
+# `!at`'s own words (the moment), then the command it runs.
+_AT_HEAD = re.compile(
+    r"""^\s*((?:rounds?|turns?|commands?|saves?)\s+"""
+    r"""(?:"[^"]*"|'[^']*'|\S+))\s+(\S.*)$""", re.DOTALL | re.I)
+
+
+# ---- reasons on commands (#722) ---------------------------------------
+class Reason(str):
+    """What follows ` # ` on a command line (`!ent hp bob -5 # fell in a
+    pit`), as the last of the command's words; the dispatcher takes it off
+    them (_take_reason). `text`: the reason; `tail`: everything typed after
+    the command word, when it was split from a line."""
+
+    text: str
+    tail: str
+
+    def __new__(cls, text: str, tail: str = "") -> "Reason":
+        text = " ".join(str(text).split())
+        self = super().__new__(cls, "# " + text)
+        self.text, self.tail = text, tail
+        return self
+
+    def __getnewargs__(self) -> Tuple[str, str]:        # copies
+        return self.text, self.tail
+
+
+def _hash_at(text: str) -> Optional[int]:
+    """Where the first ` # ` outside quotes and code marks stands in
+    `text`, words after it, or None."""
+    text = _straight_quotes(text)
+    i, n, quote = 0, len(text), ""
+    while i < n:
+        ch = text[i]
+        if quote:
+            if ch == "\\" and quote == '"':
+                i += 1
+            elif ch == quote:
+                quote = ""
+        elif ch == "#" and (not i or text[i - 1].isspace()) \
+                and text[i + 1:i + 2].isspace() and text[i + 1:].strip():
+            return i
+        elif ch == "\\":
+            i += 1
+        elif ch == "`":
+            mark = "```" if text.startswith("```", i) else "`"
+            end = text.find(mark, i + len(mark))
+            if end < 0 and mark == "```":
+                return None
+            i = end + len(mark) - 1 if end >= 0 else i
+        elif ch in "'\"" and not (ch == "'" and _apostrophe(text, i)):
+            quote = ch
+        i += 1
+    return None
+
+
+# Commands whose lines each have a reason of their own, split one by one;
+# and `!as` (the test surface's identity switch), which takes any words.
+_REASON_INNER = frozenset({"batch", "foreach", "dry", "at", "simulate", "as"})
+# Placeholders of free text, whose words may hold a ` # ` (a formula typed
+# without quotes keeps it as a comment: _formula_tail).
+_TEXT_SLOTS = frozenset({
+    "text", "value", "reason", "message", "description", "format", "phrase",
+    "mask", "row", "spec", "body", "expansion"})
+
+
+def _reason_cut(low: str, tail: str) -> Optional[int]:
+    """Where the ` # ` that begins a reason stands in the words after the
+    command `low`, or None: there is none, or it belongs to the command's
+    own text (a sentence, a formula typed without quotes, a macro body, a
+    map's mask)."""
+    if "#" not in tail or low in _REASON_INNER:
+        return None
+    at = _hash_at(tail)
+    if at is None or shape_command(f"{low} {tail}"):
+        return None
+    before = _canonical_tail(low, _typed_form(low, tail[:at]))
+    for pat in _RAW_COMMAND_TAILS.get(low, ()):
+        mo = pat.match(before)
+        if mo:
+            body = mo.group("body")
+            return at if _one_quoted(body) or (
+                body.startswith("```") and body.endswith("```")) else None
+    head = _TEXT_HEADS.get(low)
+    if head is not None and head.match(before):
+        return None
+    try:
+        if _formula_tail(low, before) is not None:
+            return None
+        words = _split_words(before)
+    except ValueError:
+        return None
+    from completion import slots_after
+    slots = slots_after(low, words)
+    if slots & _TEXT_SLOTS or (low == "match" and "name" in slots):
+        return None
+    return at
+
+
+def _take_reason(reg: "CommandRegistry", name: str, args: List[str],
+                 ctx: ReplyContext, mgr: MatchManager
+                 ) -> Tuple[List[str], Optional[str], str]:
+    """(the arguments without it, the reason typed on the command or None,
+    why the line is refused or ""). The lines inside a batch or a sweep keep
+    theirs; the last one's is the whole command's too."""
+    args, why = list(args), None
+    at = (len(args) - 1 if args and isinstance(args[-1], Reason) else
+          next((i for i, a in enumerate(args) if isinstance(a, Reason)), None)
+          if ";" not in args else None)
+    if at is not None:
+        why = args[at]
+        if name.lower() not in ("batch", "foreach"):
+            del args[at]
+    exp = reg._alias_text(name, mgr, ctx)
+    if exp and ("#" in exp or (why is not None and why.tail)):
+        # Whether a ` # ` is a reason follows the command the alias runs.
+        root, _sp, rest = exp.lstrip("!").partition(" ")
+        cut = _reason_cut(root.lower(), rest)
+        own = Reason(rest[cut + 1:]) if cut is not None else None
+        rest = rest if cut is None else rest[:cut]
+        if why is not None and why.tail \
+                and root.lower() not in _REASON_INNER and _reason_cut(
+                    root.lower(), f"{rest} {why.tail}") is None:
+            try:
+                args = _split_words(why.tail)
+            except ValueError as ex:
+                return args, None, f"❌ Parse error: {ex}"
+            why = None
+        why = why if why is not None else own
+    if why is not None and len(why.text) > HISTORY_NOTE_MAX:
+        return args, None, (f"❌ The reason after `#` is at most "
+                            f"{HISTORY_NOTE_MAX} characters long.")
+    return args, why.text if why is not None else None, ""
+
+
+def _reasoned(args: List[str]) -> List[str]:
+    """`args` with the running command's reason, for a command run again
+    from them (a menu's pick, a corrected name)."""
+    why = COMMAND_REASON.get()
+    if not why or (args and isinstance(args[-1], Reason)):
+        return list(args)
+    return list(args) + [Reason(why)]
+
+
+def _said_reason(args: List[str]) -> str:
+    """The reason a command takes as its last words (`!deny r1 too far`),
+    typed after a `# ` or without one."""
+    text = _typed_text(args)
+    return text[2:].strip() if text.startswith("# ") else text
+
+
+def _kept_reasons(words: List[str]) -> Dict[str, Any]:
+    """The reasons of the running command as a stored record of `words`
+    keeps them: `why`, and `why_at`, the places of the ones its lines have
+    (JSON tells them from no other word)."""
+    out: Dict[str, Any] = {}
+    if COMMAND_REASON.get():
+        out["why"] = COMMAND_REASON.get()
+    at = [i for i, w in enumerate(words) if isinstance(w, Reason)]
+    if at:
+        out["why_at"] = at
+    return out
+
+
+def kept_words(words: List[str], rec: Dict[str, Any]) -> List[str]:
+    """`words` of a stored record with its reasons put back
+    (_kept_reasons)."""
+    at = rec.get("why_at") or ()
+    out = [Reason(str(w)[2:]) if i in at else w for i, w in enumerate(words)]
+    if rec.get("why") and not (out and isinstance(out[-1], Reason)):
+        out.append(Reason(str(rec["why"])))
+    return out
+
+
 def split_command_args(root: str, tail: str) -> List[str]:
     """A command's arguments from the text after its root word: shlex, except
     that `!template import <name> <json>` keeps the JSON as one argument (a
     surrounding ```json fence or single quotes are dropped) — also as a
     command inside `!batch` / `!foreach`, whose `;`-separated commands are
     each split like a typed line, and as the command of a `!dry` or a
-    `!simulate`."""
+    `!simulate`. A reason after ` # ` comes last, as a Reason."""
     low = root.strip().lower()
+    tail = tail.translate(_PASTED_SPACES)
+    cut = _reason_cut(low, tail)
+    if cut is not None:
+        return (_split_tail(low, tail[:cut])
+                + [Reason(tail[cut + 1:], tail)])
+    return _split_tail(low, tail)
+
+
+def _split_tail(low: str, tail: str) -> List[str]:
+    """split_command_args for the root `low`, its reason cut off."""
     tail = _typed_form(low, tail)
-    canon = tail if low in ("dry", "batch", "foreach") \
+    canon = tail if low in ("dry", "at", "batch", "foreach") \
         else _canonical_tail(low, tail)
     out = _split_args(low, canon)
     if canon != tail:
@@ -11330,6 +11583,11 @@ def _split_args(low: str, tail: str) -> List[str]:
         tail = _unquoted_line(tail)
     if low == "dry":
         return split_command_line(tail.strip().lstrip("!"))
+    if low == "at":
+        mo = _AT_HEAD.match(tail)
+        if mo:
+            return _split_words(mo.group(1)) + split_command_line(
+                mo.group(2).lstrip("!"))
     if low == "simulate":
         mo = _SIMULATE_HEAD.match(tail)
         if mo:
@@ -12051,11 +12309,13 @@ def message_commands(content: str, prefix: str = "!") -> List[str]:
 
 def _root_and_tail(line: str) -> Tuple[str, str]:
     """(root, rest) of a command line without its `!`; the command inside a
-    `!dry`."""
+    `!dry` or an `!at`."""
     root, _sp, tail = line.lstrip().partition(" ")
     root = root.strip().lower()
     if root == "dry":
         return _root_and_tail(tail.lstrip().lstrip("!"))
+    if root == "at" and (mo := _AT_HEAD.match(tail)) is not None:
+        return _root_and_tail(mo.group(2).lstrip("!"))
     return root, _canonical_tail(root, tail)
 
 
@@ -16459,7 +16719,7 @@ async def cancel_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     lines = []
     for rid in picked:
         req = m.pop_pending_request(rid)
-        cmd = "!" + req["name"] + (" " + " ".join(req["args"]) if req["args"] else "")
+        cmd = _request_cmd(req)
         lines.append(f"↩ Withdrew `{rid}` (`{cmd}`).")
     return await ctx.send("\n".join(lines))
 
@@ -16500,9 +16760,16 @@ async def again_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         # The replayed name became an alias of `again` after it was stored.
         raise VTTError("the command `!again` would repeat now runs `!again` "
                        "itself (an alias changed since you typed it).")
-    name, cargs = last
+    name, cargs, why = last
     if swaps:
         cargs = _again_swapped(name, list(cargs), swaps)
+    # `!again # <reason>` gives this run its own; else it keeps the one it
+    # was typed with (a batch's is its last line's).
+    why = COMMAND_REASON.get() or why
+    if why:
+        if cargs and isinstance(cargs[-1], Reason):
+            cargs = cargs[:-1]
+        cargs = list(cargs) + [Reason(why)]
     await ctx.send("🔁 `!" + name + (" " + " ".join(cargs) if cargs else "") + "`")
     # A fresh top-level run: its own gate, pause check, undo entry and
     # watcher poll, exactly as if retyped.
@@ -16561,8 +16828,8 @@ def _span_text(seconds: float) -> str:
 
 
 def _request_cmd(req: dict) -> str:
-    return "!" + req["name"] + (" " + " ".join(req["args"])
-                                if req["args"] else "")
+    """A queued or held command as it was typed, its reason included."""
+    return "!" + " ".join([req["name"]] + kept_words(req["args"], req))
 
 
 def _expired_lines(m: "Match", gone: List[dict]) -> List[str]:
@@ -16757,8 +17024,7 @@ def approval_waits(m: Any, req: dict) -> Optional[str]:
     import reactions
     if reactions.expired(m):
         return None
-    cmd = "!" + req["name"] + (" " + " ".join(req["args"])
-                               if req["args"] else "")
+    cmd = _request_cmd(req)
     return (f"⏳ `{req['id']}` (`{cmd}`, by {req['user_name']}) waits: a "
             f"reaction window is open (`!react` shows it), and this "
             f"command can't run under it. The request stays pending: "
@@ -16770,7 +17036,7 @@ async def _run_approved(req: dict, ctx: ReplyContext, mgr: MatchManager):
     approver is a host, so the gate lets it run directly; it snapshots
     and behaves like any host command. We announce the approval first so
     the command's own output follows it."""
-    cmd = "!" + req["name"] + (" " + " ".join(req["args"]) if req["args"] else "")
+    cmd = _request_cmd(req)
     await ctx.send(f"✅ Approved `{req['id']}` ({cmd}, by {req['user_name']}).")
     await run_approved_request(req, ctx, mgr)
 
@@ -17653,7 +17919,7 @@ async def _rerun_one(ctx: ReplyContext, mgr: MatchManager, mid: str,
         if e.get("approved_by") else None)
     try:
         with _channel_pointed_at(mgr, rctx.channel_key, mid):
-            await registry.run(toks[0], toks[1:], rctx, mgr)
+            await registry.run(toks[0], kept_words(toks, e)[1:], rctx, mgr)
     finally:
         MENU_APPROVAL.reset(ma_token)
         APPROVED_BY.reset(ab_token)
@@ -17932,7 +18198,8 @@ async def _replay_entries(ctx: ReplyContext, mgr: MatchManager, mid: str,
                     if e.get("approved_by") else None)
                 try:
                     with _channel_pointed_at(mgr, rctx.channel_key, mid):
-                        await registry.run(toks[0], toks[1:], rctx, mgr)
+                        await registry.run(
+                            toks[0], kept_words(toks, e)[1:], rctx, mgr)
                 finally:
                     MENU_APPROVAL.reset(ma_token)
                     APPROVED_BY.reset(ab_token)
@@ -18025,6 +18292,7 @@ async def _replay_system_settle(ctx: ReplyContext, mgr: MatchManager,
     cmd = [str(w) for w in (e.get("cmd") or ["system"])]
     rctx = _ReplayCtx(ctx, str(e.get("ch") or ctx.channel_key),
                       e.get("uid"), str(e.get("by") or ""))
+    why_token = COMMAND_REASON.set(str(e["why"]) if e.get("why") else None)
     with _channel_pointed_at(mgr, rctx.channel_key, mid):
         try:
             await _close_unanswered_window(rctx, mgr, cmd[0], cmd[1:])
@@ -18044,6 +18312,8 @@ async def _replay_system_settle(ctx: ReplyContext, mgr: MatchManager,
             _release_holds(mgr.matches.get(mid))
         except VTTError:
             pass
+        finally:
+            COMMAND_REASON.reset(why_token)
 
 
 class _HolderCtx:
@@ -18192,7 +18462,8 @@ async def run_approved_request(req: dict, ctx: ReplyContext,
         # request's match (a button click used to re-point it mid-batch).
         async with holding_command_lock(mgr, run_ctx):
             with _channel_pointed_at(mgr, ch, req.get("match_id")):
-                await registry.run(req["name"], req["args"], run_ctx, mgr)
+                await registry.run(req["name"],
+                                   kept_words(req["args"], req), run_ctx, mgr)
     finally:
         APPROVED_REQUEST.reset(ar_token)
         APPROVED_BY.reset(ab_token)
@@ -18233,7 +18504,7 @@ async def deny_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if await return_help_if_not_enough_args(ctx, args, 1, "deny"):
         return
     target = _request_id(args[0])
-    reason = _typed_text(args[1:])
+    reason = _said_reason(args[1:])
     gone = m.expire_pending_requests()
     if target.lower() == "all":
         n = len(m.pending_requests)
@@ -30907,6 +31178,27 @@ def _roll_word_hint(word: str, terms: List[str]) -> str:
     return ""
 
 
+class _RollCtx:
+    """The caller's context for a roll with a reason: it ends a one-line
+    result and stands above a longer one."""
+
+    def __init__(self, inner: ReplyContext, why: str):
+        object.__setattr__(self, "_inner", inner)
+        object.__setattr__(self, "_why", why)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_inner"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(object.__getattribute__(self, "_inner"), name, value)
+
+    async def send(self, message: Any = None, *a: Any, **k: Any) -> Any:
+        if isinstance(message, str) and not isinstance(message, Refusal):
+            message = (f"💭 {self._why}\n{message}" if "\n" in message
+                       else f"{message} 💭 {self._why}")
+        return await self._inner.send(message, *a, **k)
+
+
 @registry.command(
     "roll", access="all",
     usage="!roll [<n>x] <dice_or_list ...> | !roll odds <dice> [<op> <n>]",
@@ -30979,6 +31271,9 @@ async def roll_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return await _refuse_ex(ctx, ex)
         return await ctx.send(_table_roll_reply(m, args[0], reps, adjust,
                                                 keep))
+    # `!roll 2d6 # attack`: the reply says what the roll is for (#722).
+    if COMMAND_REASON.get() and args[0].lower() != "odds":
+        ctx = _RollCtx(ctx, COMMAND_REASON.get())
     text = " ".join(args)
     if "," in text and args[0].lower() != "odds":
         # A list roll: one item per roll, `item:weight` weighted like a
@@ -31494,7 +31789,8 @@ def _sweep_line(group: List[str], subst: Any) -> List[str]:
     cut = len(group)
     if group and group[0].lower() == "foreach" and ";" in group:
         cut = group.index(";")
-    return [subst(t) for t in group[:cut]] + group[cut:]
+    return [Reason(subst(t.text)) if isinstance(t, Reason) else subst(t)
+            for t in group[:cut]] + group[cut:]
 
 
 def _split_foreach_commands(cmd_tokens: List[str]) -> List[List[str]]:
@@ -32416,7 +32712,8 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             label = (f"a command of round {snap.round_at_snapshot}"
                      if _whole_board_read_blocked(ctx, m)
                      or _host_private_read_refusal(ctx, m, "x")
-                     else f"`{snap.shown_label()}`")
+                     else f"`{snap.shown_label()}`"
+                     + (f" ({snap.why})" if snap.why else ""))
             back = _undo_turns_back(ctx, m, snap)
             _restore_snapshot(mgr, mid, snap, bmode, notes)
             return await ctx.send(
@@ -32586,6 +32883,19 @@ def _authors_line(m: Match, lo: int, hi: Optional[int],
     return [f"{verb}: {', '.join(who)}"]
 
 
+_REASON_LINES_MAX = 10
+
+
+def _reason_lines(m: Match, lo: int) -> List[str]:
+    """A line per command from snapshot sequence `lo` on that was typed
+    with a reason (#722), the newest _REASON_LINES_MAX of them."""
+    said = [s for s in m.history.command_saves if s.sequence >= lo and s.why]
+    more = len(said) - _REASON_LINES_MAX
+    return ([f"(… {more} earlier reason(s))"] if more > 0 else []) + [
+        f"💭 `{formula_label(s.shown_label())}`: {s.why}"
+        for s in said[-_REASON_LINES_MAX:]]
+
+
 def _undo_changes_nothing(ctx, m: Match, snap: Snapshot) -> bool:
     """True when restoring `snap` would leave the board as it is (T13: an
     `!undo turn 1` at the start of a turn restores the state already
@@ -32668,7 +32978,8 @@ async def _undo_preview(ctx, m: Match, snap: Snapshot, what: str):
                 f"(nothing restored yet):")
     if snap.note:
         lines.insert(1, f"📝 {snap.note}")
-    lines[1:1] = _authors_line(m, snap.sequence, None, undone=True)
+    lines[1:1] = (_authors_line(m, snap.sequence, None, undone=True)
+                  + _reason_lines(m, snap.sequence))
     later = sum(1 for x in (m.history.round_saves + m.history.turn_saves
                             + m.history.command_saves)
                 if x.sequence > snap.sequence)
@@ -35559,9 +35870,16 @@ async def log_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
           else f"{len(m.event_log)}")
     lines = [f"**Event log** (showing {len(entries)} of {of}):"]
     show_by = _attribution_shown(m, "log")
+    said = None
     for e in entries:
         by = (f" — by {attribution_text(e['by'], e.get('approved_by'))}"
               if show_by and e.get("by") else "")
+        # A command's reason, once above what it did.
+        why = e.get("why")
+        why = (why, e.get("by"), e.get("round")) if why else None
+        if why and why != said:
+            lines.append(f"💭 {why[0]}")
+        said = why
         lines.append(f"`R{e.get('round')}` " + _render_event(m, e) + by)
     return await ctx.send("\n".join(lines))
 
@@ -43110,6 +43428,273 @@ async def dry_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                                      + ["Rolled back."]))
 
 
+# ---- !at (#721) ------------------------------------------------------
+# A read on the match as it stood at a snapshot of its undo history. The
+# match of that moment stands in for the live one while the command runs,
+# then the live one (never touched) stands there again.
+
+# Whether an `!at` runs a command on a past state of the match.
+_READING_PAST: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "vtt_reading_past", default=False)
+# Commands that read nothing of the match's past: the bot, the server and
+# its libraries, the rules (a match follows its system as it is now), the
+# undo history, the requests waiting.
+_PAST_ELSEWHERE = frozenset({
+    "again", "approve", "as", "cancel", "deny", "dry", "help", "history",
+    "host", "match_toplevel", "mod", "owner", "pending", "prefab", "roll",
+    "run", "say", "search", "selector", "server", "simulate", "store",
+    "system", "template", "undo", "whoami"})
+# Reads that set how the channel shows the live match.
+_PAST_DISPLAY = frozenset({("map", "pan"), ("map", "center"),
+                           ("map", "view"), ("map", "use"),
+                           ("map", "autoupdate"), ("list", "autoupdate"),
+                           ("state", "autoupdate"), ("ent", "focus")})
+
+
+def _past_refusal(name: str, args: List[str]) -> Optional[str]:
+    """Why `!at` can't run `!name args`, or None. The lines of a batch or
+    a sweep it runs are judged one by one."""
+    name = name.lower()
+    args = _canonical_sub(name, list(args))
+    sub = str(args[0]).lower() if args else ""
+    shown = f"`!{name}{' ' + sub if sub and name != 'eval' else ''}`"
+    if name == "at":
+        return Refusal("❌ `!at` can't run inside another `!at`.")
+    if name in ("batch", "foreach", "eval"):
+        return None
+    if name in _PAST_ELSEWHERE or (name, sub) == ("table", "roll") or (
+            name == "match" and sub not in ("outcome", "info")):
+        return Refusal(f"❌ `!at` can't run {shown}: it reads nothing of "
+                       f"this match's past.")
+    if (name, sub) in _PAST_DISPLAY:
+        return Refusal(f"❌ `!at` can't run {shown}: it sets how this "
+                       f"channel shows the match now.")
+    if not _guarded_read(name, args) \
+            and (name, sub) not in _UNGUARDED_READS:
+        return Refusal(f"❌ `!at` only reads, and {shown} changes the match "
+                       f"(`!undo` and `!history restore` go back to a "
+                       f"moment).")
+    return None
+
+
+_AT_KINDS = {"round": "round", "rounds": "round", "turn": "turn",
+             "turns": "turn", "command": "command", "commands": "command",
+             "save": "save", "saves": "save"}
+
+
+def _at_snapshot(m: Match, kind: str, which: str) -> Snapshot:
+    """The snapshot `!at <kind> <which>` names: a round by its number, a
+    turn or a command by the number `!history list` shows, a manual save by
+    its name; `-1` the last one, `-2` the one before it."""
+    h = m.history
+    if kind == "save":
+        if which in h.manual_saves:
+            return h.manual_saves[which]
+        near = near_names(which, h.manual_saves, 2, _SUGGEST_MAX)
+        raise VTTError(
+            f"No save `{which}`"
+            + ("; the closest: " + ", ".join(f"`{x}`" for x in near) + "."
+               if near else " (`!history list manual` shows them)."))
+    saves = {"round": h.round_saves, "turn": h.turn_saves,
+             "command": h.command_saves}[kind]
+    try:
+        n = int(which)
+    except ValueError:
+        raise VTTError(f"`{which}` isn't a number: `!at {kind} <n>` takes "
+                       + ("a round's number" if kind == "round" else
+                          f"the number `!history list {kind}s` shows")
+                       + ", or `-1` for the last one.")
+    if not saves:
+        raise VTTError(f"The undo history holds no {kind} snapshots.")
+    if n < 0:
+        if -n > len(saves):
+            raise VTTError(f"The undo history holds {len(saves)} {kind} "
+                           f"snapshot(s), so `-{len(saves)}` is the oldest.")
+        return saves[n]
+    for s in saves:
+        if (s.round_at_snapshot if kind == "round" else s.sequence) == n:
+            return s
+    if kind == "round":
+        have = ", ".join(str(r) for r in sorted(
+            {s.round_at_snapshot for s in saves})[-20:])
+        raise VTTError(f"The undo history holds no start of round {n} "
+                       f"(it holds: {have}).")
+    raise VTTError(f"The undo history holds no {kind} snapshot {n} "
+                   f"(`!history list {kind}s` shows their numbers, `-1` is "
+                   f"the last one).")
+
+
+def _past_match(mgr: MatchManager, live: Match, snap: Snapshot) -> Match:
+    """The match as it stood at `snap`, to stand in for `live` while a
+    command reads it: that moment's board under the rules, the hosts and
+    the channel settings of now, as an undo to it would have them."""
+    past = Match.from_dict(snap.state)
+    _drop_dead_links(mgr, past)
+    past.paused = None
+    past.channel_views = {
+        ck: {mn: copy.deepcopy(v) for mn, v in views.items()
+             if mn in past.maps}
+        for ck, views in live.channel_views.items()
+        if isinstance(views, dict)}
+    past.channel_maps = {ck: mn for ck, mn in live.channel_maps.items()
+                         if mn in past.maps}
+    past.bound_channels = copy.deepcopy(live.bound_channels)
+    past.unit_focus = dict(live.unit_focus)
+    past.system_name, past.uid = live.system_name, live.uid
+    past.id, past.name, past.owner = live.id, live.name, live.owner
+    past.cohosts = copy.deepcopy(live.cohosts)
+    past.access_overrides = copy.deepcopy(live.access_overrides)
+    past.access_limits = copy.deepcopy(live.access_limits)
+    if past.system_name in mgr.systems:
+        mgr.apply_system_rules(past)
+    return past
+
+
+def _at_moment(ctx: ReplyContext, m: Match, snap: Snapshot) -> str:
+    """The line `!at`'s reply opens with."""
+    r = snap.round_at_snapshot
+    if snap.kind == "round":
+        when = f"the start of round {r}"
+    elif snap.kind == "turn":
+        when = f"the start of {_snap_turn_name(snap, ctx, m)}'s turn, " \
+               f"round {r}"
+    elif snap.kind == "command":
+        label = _last_step_label(ctx, m, snap)
+        when = f"round {r}, before {label}" if label.startswith("`") \
+            else f"before {label}"
+    else:
+        when = f"the save `{snap.label}`, round {r}"
+    return f"🕰 **At {when}:**"
+
+
+class _PastCtx:
+    """The caller's context while `!at` runs a command: its first reply
+    opens with the moment it shows (a refusal keeps to itself), boards and
+    prompts of the live match stay out of it, and a surface that draws the
+    map itself (the GUI's canvas) draws that moment's."""
+
+    def __init__(self, inner: ReplyContext, head: str, past: Match):
+        def put(k: str, v: Any) -> None:
+            object.__setattr__(self, k, v)
+        put("_inner", inner)
+        put("_head", head)
+        put("refused", False)
+        for k in ("prompt_choice", "offer_resume", "offer_confirm",
+                  "offer_choice", "offer_actions", "offer_suggestions",
+                  "set_autoupdate", "set_roster_autoupdate",
+                  "retire_server_boards", "post_to_channel"):
+            put(k, None)
+        mark = getattr(inner, "show_past_match", None)
+        for k in ("show_scene_view", "show_preview", "post_scene_image"):
+            fn = getattr(inner, k, None)
+            put(k, None if fn is None else self._drawing(
+                fn, mark, past, k == "post_scene_image"))
+
+    def _drawing(self, fn: Any, mark: Any, past: Match, posts: bool) -> Any:
+        def shown(*a: Any, **k: Any) -> Any:
+            out = fn(*a, **k)
+            if mark is not None:
+                mark(past)
+            return out
+
+        async def posted(*a: Any, **k: Any) -> Any:
+            await self.open()
+            return await shown(*a, **k)
+        return posted if posts else shown
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_inner"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(object.__getattribute__(self, "_inner"), name, value)
+
+    async def open(self) -> None:
+        """Say the moment by itself, before an image or when the command
+        said nothing."""
+        head = object.__getattribute__(self, "_head")
+        if head:
+            object.__setattr__(self, "_head", "")
+            await self._inner.send(head)
+
+    async def send(self, message: Any = None, *a: Any, **k: Any) -> Any:
+        head = object.__getattribute__(self, "_head")
+        if isinstance(message, Refusal):
+            object.__setattr__(self, "refused", True)
+        elif head and message is not None:
+            object.__setattr__(self, "_head", "")
+            message = Lines(f"{head}\n{message}")
+        return await self._inner.send(message, *a, **k)
+
+
+@registry.command(
+    "at", raw_args=True, snapshot=False, access="host_only",
+    usage=("!at <round <n> | turn <n> | command <n> | save <name>> "
+           "<command ...>"),
+    desc=(
+        "Run a command that reads on this channel's match as it stood at a "
+        "moment of its undo history, and change nothing: `!at round 3 map`, "
+        "`!at turn -1 ent info ogre`, `!at save before_boss list`. The "
+        "moment: the start of round n, a turn or a command by the number "
+        "`!history list turns` / `!history list commands` shows (a command "
+        "snapshot is the match right before that command), or a manual save "
+        "by its name; `-1` is the last snapshot of its kind, `-2` the one "
+        "before it, as `!undo turn 2` counts. The reply opens with the "
+        "moment it shows. Everything of the board is that moment's: units, "
+        "tiles, the fog and what each team had seen, whose turn it was; the "
+        "game system's rules, the hosts and this channel's view are "
+        "today's. Reads only: the listings and maps, `!ent info` / `dump`, "
+        "`!find`, `!dist`, `!log`, `!assert`, `!eval` (its writes are "
+        "refused), and a `!batch` or `!foreach` of them. Hosts only unless "
+        "`!host access` opens it; a player then reads what this channel's "
+        "view shows of that moment."),
+)
+async def at_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
+    if not args:
+        title, body = registry.help_for(["at"])
+        return await ctx.send(f"**{title}**\n{body}")
+    usage = registry._help["at"]["usage"]
+    kind = _AT_KINDS.get(str(args[0]).lower())
+    if kind is None:
+        raise VTTError(f"`{args[0]}` is no moment: `!at` reads at a `round`, "
+                       f"a `turn`, a `command` or a `save` — usage: "
+                       f"`{usage}`")
+    if len(args) < 3:
+        raise VTTError(f"`!at {' '.join(map(str, args))}` needs "
+                       + ("a number and " if len(args) < 2 and kind != "save"
+                          else "a save's name and " if len(args) < 2 else "")
+                       + f"the command to run — usage: `{usage}`")
+    if _READING_PAST.get():
+        return await ctx.send(_past_refusal("at", []))
+    m = active_match(mgr, ctx)
+    mid = m.id
+    name, rest = registry._resolve_alias(str(args[2]).lower().lstrip("!"),
+                                         list(args[3:]), mgr, ctx)
+    refusal = _past_refusal(name, rest) if name in registry._handlers else None
+    if refusal:
+        return await ctx.send(refusal)
+    snap = _at_snapshot(m, kind, str(args[1]))
+    head = _at_moment(ctx, m, snap)
+    past = _past_match(mgr, m, snap)
+    pctx = _PastCtx(ctx, head, past)
+    await _flush_formula_log(ctx)
+    tokens = [(v, v.set(x)) for v, x in (
+        (_READING_PAST, True), (_GATE_LINES, True),
+        (PARTIAL_CACHE, {}), (PRIVATE_SCAN, {}), (_QUERY_COMMAND, [None]))]
+    # Where the match stands among the server's (`!match list`'s order) is
+    # kept: the same key takes the past one and the live one back.
+    mgr.matches[mid] = past
+    try:
+        await registry.dispatch_no_snapshot(name, rest, pctx, mgr)
+        await _flush_formula_log(pctx)
+    finally:
+        mgr.matches[mid] = m
+        for v, tok in reversed(tokens):
+            v.reset(tok)
+        FORMULA_LOG_SINK.get().clear()
+    if not pctx.refused:
+        await pctx.open()
+
+
 # ---- !simulate (#230) ------------------------------------------------
 # A command run many times on throwaway copies of the match, each run with
 # its own RNG sequence, reporting what the runs did: var changes as
@@ -47687,7 +48272,7 @@ def _reaction_hold_refusal(ctx: ReplyContext, mgr: MatchManager,
     """The refusal for a held command while the channel's match has a
     reaction window open (reaction_hold_commands), else None. An expired
     window doesn't hold: the command closes it first."""
-    if not _reaction_held(name, args):
+    if _READING_PAST.get() or not _reaction_held(name, args):
         return None
     mid = mgr.active_by_channel.get(ctx.channel_key)
     m = mgr.matches.get(mid) if mid is not None else None
@@ -49258,7 +49843,7 @@ async def _offer_choice_menu(ctx: "ReplyContext", m: "Match", nc: Any,
     if carried is not None:
         kw["approval"] = {k: carried.get(k) for k in
                           ("by", "user", "user_name", "channel_key")}
-    await offer(m, nc, name, list(args), private, **kw)
+    await offer(m, nc, name, _reasoned(args), private, **kw)
     return True
 
 

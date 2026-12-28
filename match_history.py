@@ -384,6 +384,8 @@ class Snapshot:
     # The label with a private_choice action's answers as `???` (L145),
     # shown to readers who don't see everything; "" = the label as is.
     hidden_label: str = ""
+    # The reason typed on the command after ` # ` (#722).
+    why: str = ""
     # Under team turns (or a group extra turn), whose turn it was: "side
     # red", "the group of a, b"; active_entity_id is None then.
     side: str = ""
@@ -494,6 +496,8 @@ class Snapshot:
             d["note"] = self.note
         if self.hidden_label:
             d["hidden_label"] = self.hidden_label
+        if self.why:
+            d["why"] = self.why
         if self.side:
             d["side"] = self.side
         if self.base is not None:
@@ -517,6 +521,7 @@ class Snapshot:
             by=str(d.get("by") or ""),
             note=str(d.get("note") or ""),
             hidden_label=str(d.get("hidden_label") or ""),
+            why=str(d.get("why") or ""),
             side=str(d.get("side") or ""),
             base=int(base) if isinstance(base, int)
             and not isinstance(base, bool) else None,
@@ -538,6 +543,7 @@ class Snapshot:
             **({"note": self.note} if self.note else {}),
             **({"hidden_label": self.hidden_label}
                if self.hidden_label else {}),
+            **({"why": self.why} if self.why else {}),
             **({"side": self.side} if self.side else {}),
         }
 
@@ -556,6 +562,7 @@ class Snapshot:
             by=str(d.get("by") or ""),
             note=str(d.get("note") or ""),
             hidden_label=str(d.get("hidden_label") or ""),
+            why=str(d.get("why") or ""),
             side=str(d.get("side") or ""),
         )
 
@@ -583,7 +590,8 @@ class Snapshot:
             return f"turn-start of round {self.round_at_snapshot}{who}"
         if self.kind == "command":
             return (f"before {formula_label(self.shown_label())!r} "
-                    f"(round {self.round_at_snapshot}{who})")
+                    f"(round {self.round_at_snapshot}{who})"
+                    + (f" 💭 {self.why}" if self.why else ""))
         return f"manual '{self.label}' (round {self.round_at_snapshot}{who})"
 
 
@@ -735,6 +743,8 @@ class MatchHistory:
             timestamp=_now_iso(),
             label=label,
             _state=state,
+            why=((_logic.COMMAND_REASON.get() or "") if kind == "command"
+                 else ""),
             side="" if active_id else _state_side(state),
         ))
         if kind == "manual":

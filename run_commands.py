@@ -331,6 +331,10 @@ def _difference(a: Any, b: Any) -> str:
     return f"{'.'.join(path)}: {str(a)[:120]} | {str(b)[:120]}"
 
 
+# Reasons after ` # ` (#722), typed on some of the lines.
+REASONS = (" # fell in a pit", " # the ogre's \"turn\" ; $id", " # # `x` {")
+
+
 class Board:
     """One board and the commands typed on it."""
 
@@ -459,6 +463,8 @@ class Board:
             if words and (root, words[0]) in SKIP_SUBS:
                 continue
             line = f"!{root} " + " ".join(words)
+            if self.rnd.random() < 0.05:
+                line += self.rnd.choice(REASONS)
             if "999999999" in line and self.rnd.random() < 0.7:
                 continue
             return line

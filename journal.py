@@ -292,8 +292,11 @@ def bundle(mgr: Any, m: Any) -> Dict[str, Any]:
             "segments": copy.deepcopy(j.segments) if j else []}
 
 
-def _short(tokens: Any) -> str:
-    text = " ".join(map(str, tokens or [])).replace("\n", "\\n")
+def _short(tokens: Any, why: Any = None) -> str:
+    words = list(map(str, tokens or []))
+    if why and words and words[-1] == f"# {why}":
+        words.pop()         # a batch's reason, its last line's: said apart
+    text = " ".join(words).replace("\n", "\\n")
     return text if len(text) <= 100 else text[:97] + "..."
 
 
@@ -304,14 +307,15 @@ def entry_text(e: Dict[str, Any]) -> str:
                                if e.get("approved_by") else "")
           if e.get("by") else "")
     head = f"#{e.get('n')} {e.get('at', '?')}{by}: "
+    why = f" 💭 {e['why']}" if e.get("why") else ""
     if kind == "cmd":
-        return head + "`!" + _short(e.get("cmd")) + "`"
+        return head + "`!" + _short(e.get("cmd"), e.get("why")) + "`" + why
     if kind == "state":
-        cmd = _short(e.get("cmd"))
+        cmd = _short(e.get("cmd"), e.get("why"))
         if cmd.startswith("("):
             # No command: what the load or the storage commit found.
             return head + "stored state " + cmd
-        return head + "stored state after `!" + cmd + "`"
+        return head + "stored state after `!" + cmd + "`" + why
     if kind == "systems":
         return head + "systems " + ", ".join(
             f"`{n}`" for n in (e.get("systems") or {})) + " changed"

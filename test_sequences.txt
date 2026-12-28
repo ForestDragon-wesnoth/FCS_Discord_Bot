@@ -71253,3 +71253,286 @@ SCENARIO 1786 — amounts as a share of the maximum
 Expected: `50%` is half of the unit's maximum (max_hp, a clamp's upper bound or
 a `max_<pool>` var), read for each unit; a pool without a maximum refuses it.
 HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1787 — !at reads the match as it was at a round, a turn or a command
+------------------------------------------------------------------------------
+!match new t1787 T 12 8
+!match use t1787
+!ent add hero Hero 30 2 2 9 team=red
+!ent add ogre Ogre 50 6 4 5 team=blue footprint_w=2 footprint_h=2
+!turn next
+!ent damage ogre 10
+!ent move ogre 3 right
+!turn next
+!ent damage hero 7
+!turn next
+?? Round 2
+!ent damage ogre 10
+!ent move ogre 1 down
+!at round 1 list
+?? At the start of round 1 >> Hero >> 30/30 >> Ogre >> 50/50 >> 6,4
+!at round 2 eval "entity[ogre].hp"
+?? At the start of round 2 >> 40
+!at round 2 ent info hero
+?? 23/30
+!at turn -1 list
+?? 40/50
+!at command -1 list
+?? before `!ent move ogre 1 down` >> 30/50 >> 9,4
+!at round 1 map
+?? round 1
+!at round 1 dist hero ogre
+?? 4
+!at round 1 eval "[cell_entity(7, 5), cell_entity(10, 5)]"
+?? ['ogre', '']
+!at round 1 state
+?? 50/50
+!assert "entity[ogre].hp == 30 and entity[ogre].x == 9 and entity[ogre].y == 5" the match itself stays
+!assert "entity[hero].hp == 23"
+!at round 9 list
+?? ❌ >> round
+!at command 999 list
+?? ❌
+!at round 1
+?? ❌
+
+Expected: each read stands under a line saying which moment it shows, and the
+match goes on as it is. A multi-tile body covers the cells it covered then.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1788 — !at only reads: a change, a file or a board is refused
+----------------------------------------------------------------------
+!match new t1788 T 10 6
+!match use t1788
+!ent add bob Bob 20 2 2 5
+!ent hp bob -5
+!history save before_boss
+!ent hp bob -5
+!at save before_boss list
+?? 15/20
+!at save before_bos list
+?? ❌ >> before_boss
+!at save before_boss ent hp bob 1
+?? ❌
+!at save before_boss eval "entity[bob].hp = 1"
+?? ❌
+!at save before_boss batch list ; ent hp bob 1 ; eval "entity[bob].hp"
+?? 15/20 >> ❌ >> 15
+!at save before_boss foreach hp>0 ; ent info $id
+?? 15/20
+!at save before_boss undo command 1
+?? ❌
+!at save before_boss match use other
+?? ❌
+!at save before_boss at round 1 list
+?? ❌
+!alias def then at save before_boss
+!then ent info bob
+?? 15/20
+!match pause
+!at save before_boss list
+?? 15/20
+!match resume
+!assert "entity[bob].hp == 10"
+!history list commands
+?! before '!at
+?tab "!at save bef"
+?? before_boss
+?tab "!at save before_boss ent info b"
+?? bob
+
+Expected: every line that would change something is refused, also one inside a
+batch; `!at` itself is no undo step.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1789 — a team view of the past hides what that team couldn't see
+-------------------------------------------------------------------------
+!match new t1789 T 14 8
+!match use t1789
+!match fog on
+!ent add scout Scout 10 2 2 9 team=red fog_vision_radius=3
+!ent add orc Orc 20 9 2 5 team=blue
+!history save early
+!ent tp orc 4 2
+!as view red
+!list
+?? Orc
+!at save early list
+?? Scout
+?! Orc
+!at save early ent info orc
+?? ❌
+!at save early find hp>0
+?! orc
+!as view off
+!at save early list
+?? Orc
+!as player ann
+!at save early list
+?? ❌
+!as host
+
+Expected: the past is drawn with the channel's team view and the sight that team
+had then; `!at` is a host's command.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1790 — a reason after ` # ` stays with the undo step, the journal and the log
+---------------------------------------------------------------------------------------
+!match new t1790 T 10 6
+!match use t1790
+!ent add bob Bob 30 2 2 5
+!ent add ogre Ogre 50 5 3 3 footprint_w=2 footprint_h=2
+!ent hp bob -5 # fell in the guards' "pit"
+?? Damaged `bob` by 5
+!assert "entity[bob].hp == 25"
+!log 1
+?? 💭 fell in the guards' "pit" >> 30→25
+!history list commands
+?? '!ent hp bob -5' >> 💭 fell in the guards' "pit"
+!match journal 1
+?? `!ent hp bob -5` 💭 fell in the guards' "pit"
+!ent move ogre 1 right # charges; roars
+!log 1
+?? 💭 charges; roars >> moved
+!undo command 2 preview
+?? 💭 `!ent hp bob -5`: fell in the guards' "pit" >> 💭 `!ent move ogre 1 right`: charges; roars
+!undo command 1
+?? Reverted past `!ent move ogre 1 right` (charges; roars)
+!assert "entity[ogre].x == 5"
+!list # who is left
+?? Ogre
+!roll 1d1 + 4 # attack
+?? **5** >> 💭 attack
+!ent hp bob -1 #
+?? ❌
+!ent hp bob -1#x
+?? ❌
+!assert "entity[bob].hp == 25"
+!as restart
+!history list commands
+?? 💭 fell in the guards' "pit"
+
+Expected: the reason is no part of the command; every place that shows the
+command later shows it.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1791 — reasons in batches, sweeps, macros, aliases and !again
+----------------------------------------------------------------------
+!match new t1791 T 10 6
+!match use t1791
+!ent add bob Bob 30 2 2 5
+!ent add ogre Ogre 50 5 3 3
+!batch ent hp bob -1 # first ; ent hp ogre -1 # second ; ent hp bob -1
+!log 3
+?? 💭 first >> 30→29 >> 💭 second >> 50→49 >> 29→28
+!batch ent hp bob -1 ; ent hp ogre -1 # the storm
+!history list commands
+?? 💭 the storm
+!foreach hp>0 ; ent hp $id -1 # rain on $id
+!log 2
+?? 💭 rain on bob >> 💭 rain on ogre
+!macro set hit "ent hp $1 -2 # hit by $2"
+!macro run hit bob ogre
+!log 1
+?? 💭 hit by ogre
+!macro set plain "ent hp $1 -2"
+!macro run plain bob # a curse
+!log 1
+?? 💭 a curse
+!alias def burn ent damage bob 1 # burning
+!burn
+!log 1
+?? 💭 burning
+!burn # oil
+!log 1
+?? 💭 oil
+!burn # tar
+!again
+?? 🔁 `!burn # tar`
+!again # more oil
+?? 🔁 `!burn # more oil`
+!log 1
+?? 💭 more oil
+!assert "entity[bob].hp == 17 and entity[ogre].hp == 47"
+
+Expected: a line's own reason goes with what that line did; the last line's is
+the whole batch's, so the undo step has it too.
+
+SCENARIO 1792 — a ` # ` inside a sentence, a formula or quotes is no reason
+----------------------------------------------------------------------------
+!match new t1792 T 10 6
+!match use t1792
+!ent add bob Bob 30 2 2 5
+!say room # 5 is open
+?? room # 5 is open
+!log add the bridge # 2 fell
+!log 1
+?? the bridge # 2 fell
+!ent set_var bob note "a # b"
+!assert "entity[bob].note == 'a # b'"
+!ent set_var bob note c # why
+!assert "entity[bob].note == 'c'"
+!func def inc x x + 1 # a comment
+!func info inc
+?? x + 1 # a comment
+!func def dec x "x - 1" # for the count
+!func info dec
+?! # for
+!eval "[inc(1), dec(1)]"
+?? [2, 0]
+!alias def tell say
+!tell door # 3
+?? door # 3
+!deny r1 # no
+?? ❌
+!match pause # lunch
+?? : lunch
+!match resume
+?tab "!ent hp bob -1 # b"
+?? (none)
+
+Expected: text and unquoted formulas keep their ` # `; a quoted formula or value
+takes a reason after its closing quote.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1793 — a reason goes with a held command, an approval, a replay and a rerun
+-------------------------------------------------------------------------------------
+!store save blank1793
+!system new s1793
+!match new t1793 T 10 6 s1793
+!match use t1793
+!ent add bob Bob 30 2 2 5
+!ent add ogre Ogre 50 5 3 3
+!as player alice
+!ent hp bob -3 # tripped
+?? `!ent hp bob -3 # tripped` needs host approval
+!batch ent hp bob -1 # one ; ent hp ogre -1 # two
+!as host
+!pending
+?? # tripped >> # one ; ent hp ogre -1 # two
+!approve all
+!log 3
+?? 💭 tripped >> 💭 one >> 💭 two >> by alice
+!system set s1793 pause_affects_hosts true
+!match pause
+!ent hp ogre -5 # rockfall
+!as restart
+!match resume
+?? `!ent hp ogre -5 # rockfall`
+!system set s1793 pause_affects_hosts false
+!log 1
+?? 💭 rockfall
+!match journal export j1793.json
+!store load blank1793
+!match replay j1793.json
+?? matched the recording
+!match use t1793
+!log 4
+?? 💭 tripped >> 💭 one >> 💭 two >> 💭 rockfall
+!assert "entity[bob].hp == 26 and entity[ogre].hp == 44"
+!match rerun
+!log 4
+?? 💭 tripped >> 💭 one >> 💭 two >> 💭 rockfall
+
+Expected: the reason waits with the command and is kept by whatever runs it
+again.
