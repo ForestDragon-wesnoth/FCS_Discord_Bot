@@ -76,7 +76,7 @@ _FAILURE_MARKERS = ("Syntax error",)
 # lines. Game text may hold 💥 ("💥 Critical hit!"), so the emoji alone
 # isn't one (Y9).
 _CRASH_RE = re.compile(
-    r"💥 (?:Unexpected error|Uncaught|shlex parse error|\?file|\?pick|\?choose|Usage: \?file|Unmarked refusal)"
+    r"💥 (?:Unexpected error|Uncaught|shlex parse error|\?file|\?pick|\?choose|\?save|Usage: \?file|Unmarked refusal)"
     r"|💥[^\n]*CRASHED")
 
 # Substrings that mark a top-level command error (a caught VTTError/FormulaError
@@ -183,6 +183,17 @@ class _Ctx:
                         f"{need.prompt}: {what} (`?choose <option>` / "
                         f"`?choose cancel`)")
 
+    # Discord's form field limit, so scenarios meet it.
+    editor_limit = 4000
+
+    async def offer_editor(self, form) -> None:
+        """#735: the text a form would open with; `?save <text>` on a later
+        line submits it (`\\n` a line break)."""
+        self.editor_offer = form
+        self.out.append(f"✏️ form{' (your text kept)' if form.problem else ''}"
+                        f": {form.title}\n```\n{form.text}\n```\n"
+                        f"(`?save <text>`, or `{form.line()}`)")
+
     async def offer_actions(self, m, eid: str, names) -> None:
         """#633: `!action list`'s buttons for the actions that take no
         target; `?choose <name>` presses one."""
@@ -236,7 +247,7 @@ def parse_scenarios(path: str) -> List[Tuple[int, str, List[str], "frozenset[str
             if ln.strip().lower().startswith("expected:"):
                 break
             if ln.startswith(("!", _TAB_PREFIX, _FILE_PREFIX, _BOARD_PREFIX,
-                              "?pick ", "?choose ", _MESSAGE_PREFIX)) \
+                              "?pick ", "?choose ", "?save ", _MESSAGE_PREFIX)) \
                     or ln.startswith(_EXPECT_PREFIXES):
                 cmds.append(ln)
         out.append((num, title, cmds, allows))
@@ -478,6 +489,23 @@ async def _run_cmds(cmds: List[str], workspaces) -> List[Tuple[str, List[str]]]:
                 out = [f"💥 Uncaught: {type(e).__name__}: {e}"]
             transcript.append((line, out))
             previous = out
+            continue
+        if line.startswith("?save "):
+            # #735: submit the last `!edit` form with this text.
+            form, ctx.editor_offer = getattr(ctx, "editor_offer", None), None
+            ctx.out = []
+            if form is None:
+                ctx.out.append("💥 ?save: no form is open")
+            else:
+                try:
+                    await registry.run(
+                        "edit", form.save_args(_interpret_escapes(
+                            line[len("?save "):])), ctx,
+                        workspaces.get(ctx.guild_key))
+                except Exception as e:  # noqa: BLE001
+                    ctx.out.append(f"💥 Uncaught: {type(e).__name__}: {e}")
+            transcript.append((line, ctx.out))
+            previous = ctx.out
             continue
         if line.startswith("?choose "):
             # #633: answer the last choice menu or press an action button,

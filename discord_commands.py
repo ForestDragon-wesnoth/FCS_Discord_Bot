@@ -420,9 +420,11 @@ class DiscordCtxWrapper:
         # available); otherwise the ASCII board. Falls back to text on failure.
         if m.map_render_mode_now() == "image":
             try:
-                header, data, engaged = await _board_image(m, self.channel_key, self._mgr)
+                header, data, engaged, said = await _board_image(
+                    m, self.channel_key, self._mgr)
                 view = _board_view(m, self.channel_key, self._mgr, engaged)
-                file = discord.File(io.BytesIO(data), filename=f"{m.id}.png")
+                file = discord.File(io.BytesIO(data), filename=f"{m.id}.png",
+                                    description=said)
                 msg = await self._ctx.send(header or "🗺️", file=file, view=view) \
                     if view else await self._ctx.send(header or "🗺️", file=file)
                 kind = "image"
@@ -545,7 +547,7 @@ class DiscordCtxWrapper:
                                         hidden_layers=hidden, coords=coords,
                                         legend=(m.map_legend_enabled
                                                 if legend is None else legend),
-                                        mp=mp)
+                                        mp=mp, describe=True)
             data = await asyncio.to_thread(
                 render_scene_png, scene, _get_sprite_loader(self._mgr), cell)
         except RuntimeError as e:
@@ -555,7 +557,8 @@ class DiscordCtxWrapper:
         import io
         try:
             await self._ctx.send(
-                file=discord.File(io.BytesIO(data), filename=f"{m.id}.png"))
+                file=discord.File(io.BytesIO(data), filename=f"{m.id}.png",
+                                  description=scene.get("description")))
         except Exception as e:
             return f"❌ Could not post the image: {e}"
         # The attachment is the reply, plus a render note (looks past
@@ -669,6 +672,24 @@ class DiscordCtxWrapper:
             view.message = await self._ctx.send("▶", view=view)
         except Exception:
             pass
+
+    # What a form's text field holds (Discord's own limit).
+    editor_limit = 4000
+
+    async def offer_editor(self, form) -> None:
+        """#735: an Edit button that opens the text in a form (Discord opens
+        one only from a click); saving runs `!edit` as the person who
+        asked."""
+        said = (f"✏️ {form.title}: your text is kept." if form.problem
+                else f"✏️ {form.title}")
+        try:
+            view = _EditView(
+                self._mgr.active_by_channel.get(self.channel_key),
+                str(self.user_id), form, self._mgr)
+            view.message = await self._ctx.send(said, view=view)
+        except Exception:
+            await self._post(f"{said}\nThe command that stores it (change "
+                             f"the text):\n```\n{form.line()}\n```")
 
     async def offer_resume(self, m, entry: dict):
         """A host's command held on a paused match (pause_affects_hosts):
@@ -1623,6 +1644,67 @@ class _ActionButtonsView(discord.ui.View):
                 pass
 
 
+class _EditView(discord.ui.View):
+    """#735: the button that opens a stored text in a form, for the person
+    who asked. The form's Submit runs `!edit <place> was=... text=...` as a
+    typed command by them; a refused save offers a new button that holds the
+    text as typed."""
+
+    def __init__(self, mid, asker: str, form, mgr, timeout: float = 1800.0):
+        super().__init__(timeout=timeout)
+        self._mid, self._asker, self._form = mid, asker, form
+        self._mgr = mgr
+        self.message = None
+        btn = discord.ui.Button(
+            label="Edit again" if form.problem else "Edit",
+            style=discord.ButtonStyle.primary)
+        btn.callback = self._open
+        self.add_item(btn)
+
+    async def _open(self, interaction):
+        if str(getattr(interaction.user, "id", "")) != self._asker:
+            await _click_reply(interaction, "❌ This form is for the person "
+                               "who asked for it.", ephemeral=True)
+            return
+        view, form = self, self._form
+
+        class _TextForm(discord.ui.Modal):
+            def __init__(self):
+                # Discord holds 45 characters of a title and a label.
+                super().__init__(title=form.title.replace("`", "")[:45])
+                self.field = discord.ui.TextInput(
+                    label="Text", default=form.text[:4000], required=False,
+                    max_length=4000, style=discord.TextStyle.paragraph)
+                self.add_item(self.field)
+
+            async def on_submit(self, inter):
+                if not await _ack_click(inter, "form"):
+                    return
+                await view._disable()
+                await _run_as_click(inter, view._mgr, view._mid, "edit",
+                                    form.save_args(str(self.field.value
+                                                       or "")))
+
+        try:
+            await interaction.response.send_modal(_TextForm())
+        except Exception:
+            await _click_reply(
+                interaction, "❌ The form couldn't open. `!edit` with "
+                "`text=<text>` stores a text typed in chat.", ephemeral=True)
+
+    async def _disable(self):
+        for child in self.children:
+            child.disabled = True
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                pass
+
+    async def on_timeout(self):
+        await self._disable()
+
+
 class _ConfirmView(discord.ui.View):
     """Yes / No under a question a command asked (`offer_confirm`): Yes
     runs the command the question offers as the clicker (only the person
@@ -1810,7 +1892,8 @@ def _board_render(m, channel_key: str, kind: str = "map") -> Tuple[str, bool]:
 
 
 async def _board_image(m, channel_key: str, mgr=None, kind: str = "map"):
-    """(header text, PNG bytes, viewport_engaged) for an IMAGE board: the same
+    """(header text, PNG bytes, viewport_engaged, the picture in words or
+    None) for an IMAGE board: the same
     POV + viewport as the text board, rendered to a PNG via sprite_render.
     Raises if Pillow is unavailable (caller falls back to a text board)."""
     import asyncio
@@ -1824,10 +1907,12 @@ async def _board_image(m, channel_key: str, mgr=None, kind: str = "map"):
         viewport = None             # a blank board has nothing to pan
     # Scene on the event loop (reads the match), pixels in a worker thread.
     scene, cell = scene_for_png(m, pov_team=pov, viewport=viewport,
-                                legend=bool(m.map_legend_enabled), mp=mp)
+                                legend=bool(m.map_legend_enabled), mp=mp,
+                                describe=True)
     data = await asyncio.to_thread(
         render_scene_png, scene, _get_sprite_loader(mgr), cell)
-    return _board_header(m, mp, viewport, pov), data, bool(viewport)
+    return (_board_header(m, mp, viewport, pov), data, bool(viewport),
+            scene.get("description"))
 
 
 def _board_header(m, mp, viewport, pov=None) -> str:
@@ -1877,13 +1962,14 @@ async def _apply_board_as_reader(message, m, channel_key: str,
                                  kind: str = "map") -> bool:
     if m.map_render_mode_now() == "image":
         try:
-            header, data, engaged = await _board_image(m, channel_key, mgr,
-                                                       kind)
+            header, data, engaged, said = await _board_image(
+                m, channel_key, mgr, kind)
             view = _board_view(m, channel_key, mgr, engaged, kind)
             await message.edit(
                 content=(header or None),
                 attachments=[discord.File(io.BytesIO(data),
-                                          filename=f"{m.id}.png")],
+                                          filename=f"{m.id}.png",
+                                          description=said)],
                 view=view)
             return engaged
         except Exception:

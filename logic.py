@@ -371,6 +371,10 @@ SPRITE_BLEND_MODES = ("multiply", "screen", "overlay", "add", "subtract",
 # to white. A record whose colour word has nothing to resolve to uses its
 # `fallback`, else it is skipped.
 SPRITE_TEAM_COLORS = ("team", "team_light")
+# How an outline's line is drawn (#697), so teams can be told apart without
+# their colours. `auto`: an outline in a team colour word takes the style its
+# team has in `team_colors`; any other is solid.
+SPRITE_LINE_STYLES = ("solid", "dashed", "dotted", "double")
 # Per type: field -> (kind, ...). ("num", lo, hi, default) with default None
 # = required; ("color", required) ; ("word", choices, default).
 SPRITE_EFFECT_FIELDS: Dict[str, Dict[str, Tuple[Any, ...]]] = {
@@ -390,10 +394,13 @@ SPRITE_EFFECT_FIELDS: Dict[str, Dict[str, Tuple[Any, ...]]] = {
     "rotate": {"degrees": ("num", -360, 360, None)},
     "scale": {"percent": ("num", 1, 1000, None)},
     "outline": {"color": ("color", True), "fallback": ("color", False),
-                "width": ("num", 1, 32, 3), "opacity": ("num", 0, 100, 100)},
+                "width": ("num", 1, 32, 3), "opacity": ("num", 0, 100, 100),
+                "style": ("word", ("auto",) + SPRITE_LINE_STYLES, "auto")},
     "glow": {"color": ("color", True), "fallback": ("color", False),
              "width": ("num", 1, 64, 8), "opacity": ("num", 0, 100, 100)},
 }
+# What a picture's description on Discord holds (Discord's own limit).
+IMAGE_DESCRIPTION_MAX = 1024
 SPRITE_EFFECT_ALIASES = {"grayscale": "greyscale", "gray": "greyscale",
                          "grey": "greyscale"}
 SPRITE_EFFECT_COMMON = ("effect", "priority", "group", "condition")
@@ -7480,6 +7487,17 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "Default: an outline 3 pixels wide in the unit's colour. Add a "
             "`tint` record for a tinted sprite; `{}` = nothing. Edit with "
             "`!system effect <system> team ...` or `!system set`."
+        ),
+    },
+    "map_image_descriptions": {
+        "default": True,
+        "schema": {"type": "bool"},
+        "desc": (
+            "Whether a map image posted to Discord carries a description in "
+            "words for screen readers (#697): the map and the window shown, "
+            "then the units (names, teams, cells), corpses, zones and tiles "
+            "the channel's view draws, then the cells under fog, at most "
+            "1,024 characters. `!map scene describe` prints it."
         ),
     },
     "corpse_sprite_effects": {
@@ -15600,6 +15618,11 @@ OWNER_LIMITS: Dict[str, Dict[str, Any]] = {
         "desc": "How many times one `!simulate` may run its command, over "
                 "all its runs together (100 runs of 20 steps = 2000); runs "
                 "past it are left out with a warning.",
+    },
+    "tryout_seconds": {
+        "default": 20, "min": 1, "max": 600,
+        "desc": "How long one `!system tryout` may play, in seconds; past it "
+                "the report covers the uses made so far and says so.",
     },
     "done_condition_checks": {
         "default": 200, "min": 1, "max": 1000000,
@@ -47241,6 +47264,24 @@ class Match:
         return name if name is not None and str(team) in TEXT_COLORS \
             else None
 
+    def team_line_style(self, team: Any) -> Optional[str]:
+        """The style of a team's outlines (`!map teamcolor ... style=`,
+        #697), None for the plain solid line."""
+        tc = self.team_colors.get(str(team)) if team not in (None, "") \
+            else None
+        got = tc.get("style") if isinstance(tc, dict) else None
+        return got if got in SPRITE_LINE_STYLES and got != "solid" else None
+
+    def shown_team(self, e: "Entity", pov_team: Optional[str] = None) -> Any:
+        """The team a view takes `e` for: its own, or under a disguise that
+        fools the view the one the disguise's `vars` give."""
+        dis = self._effective_disguise(e, pov_team)
+        if dis is None:
+            return e.team
+        dvars = dis.get("vars")
+        return dvars.get(e._team_var_name()) if isinstance(dvars, dict) \
+            else None
+
     # ---- team statuses (#344) -----------------------------------------
     def status_team_of(self, sname: str, inst: Any
                        ) -> Tuple[bool, Optional[str]]:
@@ -49493,6 +49534,140 @@ class Match:
         finally:
             self._vision_memo = prev
 
+    def describe_scene(self, scene: Dict[str, Any],
+                       pov_team: Optional[str] = None,
+                       mp: Optional["Map"] = None) -> str:
+        """_scene_description of a scene just built with render_scene, in
+        the reads-once passes of a render."""
+        mp = mp or self.get_map()
+        if scene.get("blank"):
+            return str(scene["blank"])
+        vp = scene.get("viewport")
+        window = (vp["x"], vp["y"], vp["w"], vp["h"]) \
+            if isinstance(vp, dict) else None
+        prev = self._vision_memo
+        if prev is None:
+            self._vision_memo = {}
+        try:
+            with self.looks_pass(window, mp):
+                return self._scene_description(scene, pov_team, mp)
+        finally:
+            self._vision_memo = prev
+
+    def _scene_description(self, scene: Dict[str, Any],
+                           pov_team: Optional[str], mp: "Map",
+                           limit: int = IMAGE_DESCRIPTION_MAX) -> str:
+        """The scene in words, for a reader who can't see the picture
+        (#697): the map and the window shown, then its units (the acting one
+        first), corpses, zones and tiles with their cells, then fog. Built
+        from the placements and the legend's labels, so it names what the
+        image shows and nothing else. At most `limit` characters: whole
+        items, then how many were left out."""
+        vp = scene.get("viewport")
+        x0, y0, x1, y1 = 1, 1, mp.grid_width, mp.grid_height
+        head = f"Map `{mp.name}`" if len(self.maps) > 1 else "Map"
+        head = f"{head} of {self.name}, {x1} by {y1} cells"
+        if isinstance(vp, dict):
+            x0, y0 = vp["x"], vp["y"]
+            x1, y1 = x0 + vp["w"] - 1, y0 + vp["h"] - 1
+            head += f", columns {x0} to {x1} and rows {y0} to {y1} shown"
+        groups: Dict[str, Dict[Any, Dict[str, Any]]] = {
+            k: {} for k in ("entity", "corpse", "zone", "tile")}
+        labels: Dict[Any, Optional[str]] = {}
+        for p in scene.get("placements", []):
+            kind, ref = p.get("kind"), p.get("ref")
+            px1 = min(x1, p["x"] + p.get("w", 1) - 1)
+            py1 = min(y1, p["y"] + p.get("h", 1) - 1)
+            if kind not in groups or p["x"] > x1 or p["y"] > y1 \
+                    or px1 < x0 or py1 < y0 or not (
+                        p.get("sprite") or p.get("glyph") or p.get("tint")):
+                continue
+            if (kind, ref) not in labels:
+                labels[kind, ref] = self._placement_label(p, pov_team, mp)
+            label = labels[kind, ref]
+            if label is None:
+                continue
+            # Cells of one kind of ground are one item, a unit its own.
+            it = groups[kind].setdefault(
+                ref if kind in ("entity", "corpse") else label,
+                {"label": label, "cells": [], "active": False, "ref": ref})
+            it["active"] = it["active"] or bool(p.get("active"))
+            it["cells"].append((p["x"], p["y"], p.get("w", 1), p.get("h", 1)))
+        said = [head]
+
+        def place(cells: List[Tuple[int, int, int, int]], few: int) -> str:
+            if len(cells) == 1:
+                x, y, w, h = cells[0]
+                return f"at {x},{y}" + (f" ({w} by {h})" if (w, h) != (1, 1)
+                                        else "")
+            if len(cells) <= few:
+                return "at " + " ".join(f"{x},{y}" for x, y, _w, _h in cells)
+            xs = [c[0] for c in cells]
+            ys = [c[1] for c in cells]
+            return (f"{len(cells)} cells from {min(xs)},{min(ys)} to "
+                    f"{max(xs)},{max(ys)}")
+        for kind, title in (("entity", "Units"), ("corpse", "Corpses"),
+                            ("zone", "Zones"), ("tile", "Tiles")):
+            its = sorted(groups[kind].values(),
+                         key=lambda i: (not i["active"], len(i["cells"])
+                                        if kind == "tile" else 0))
+            out = []
+            for it in its:
+                label = str(it["label"]).removeprefix(kind + ": ")
+                if kind == "entity":
+                    team = self.shown_team(self.entities[it["ref"]], pov_team)
+                    more = ([str(team)] if team not in (None, "") else []) + (
+                        ["acting"] if it["active"] else [])
+                    label += f" ({', '.join(more)})" if more else ""
+                out.append(f"{label} {place(it['cells'], 4)}")
+            if out:
+                said.append((title, out))
+        fog = sum(1 for f in scene.get("fog", [])
+                  if x0 <= f["x"] <= x1 and y0 <= f["y"] <= y1)
+        text = said[0] + "."
+        tail = f" {fog} cell{'s' if fog != 1 else ''} under fog." if fog \
+            else ""
+        if len(said) == 1:
+            text += " Nothing is drawn on it."
+        for title, out in said[1:]:
+            room = limit - len(text) - len(tail) - len(title) - 3
+            kept: List[str] = []
+            for n, item in enumerate(out):
+                left = len(out) - n - 1
+                more = f"; and {left} more" if left else ""
+                if len("; ".join(kept + [item])) + len(more) > room:
+                    break
+                kept.append(item)
+            left = len(out) - len(kept)
+            if left:
+                kept.append(f"and {left} more" if kept else f"{left}")
+            piece = f" {title}: " + "; ".join(kept) + "."
+            if len(piece) + len(text) + len(tail) > limit:
+                break
+            text += piece
+        return (text + tail)[:limit]
+
+    def _placement_label(self, p: Dict[str, Any], pov_team: Optional[str],
+                         mp: "Map") -> Optional[str]:
+        """What a scene placement is called in the legend and the image's
+        description, None when its `legend` leaves it out."""
+        kind, ref = p.get("kind"), p.get("ref")
+        if kind == "entity":
+            e = self.entities.get(ref)
+            return self.legend_label_entity(e, pov_team) if e else str(ref)
+        if kind == "tile":
+            try:
+                tx, ty = (int(v) for v in str(ref).split(","))
+            except ValueError:
+                return self.legend_label_tile(None, mp, None)
+            data = mp.tiles.get((tx, ty))
+            return self.legend_label_tile(
+                data, mp, self.tile_looks(tx, ty, mp, data,
+                                          self.cell_template(mp, data)))
+        if kind == "zone":
+            return self.legend_label_zone(ref, mp)
+        return self.legend_label_corpse(ref) if kind == "corpse" else None
+
     @staticmethod
     def _coerce_layer(raw: Any, default: int) -> int:
         """A sprite Z-layer value: a number wins, anything else falls back to
@@ -49541,7 +49716,8 @@ class Match:
 
     _LEGEND_LOOK = ("kind", "sprite", "glyph", "tint", "opacity",
                     "glyph_tint", "glyph_opacity", "flip_h", "flip_v",
-                    "label", "label_color", "label_bg", "label_fit")
+                    "label", "label_color", "label_bg", "label_fit",
+                    "line")
 
     def _scene_legend(self, scene: Dict[str, Any], pov_team: Optional[str],
                       mp: "Map") -> List[Dict[str, Any]]:
@@ -49569,27 +49745,7 @@ class Match:
                 continue
             if not (p.get("sprite") or p.get("glyph") or p.get("tint")):
                 continue
-            kind, ref = p.get("kind"), p.get("ref")
-            if kind == "entity":
-                e = self.entities.get(ref)
-                label = (self.legend_label_entity(e, pov_team) if e
-                         else str(ref))
-            elif kind == "tile":
-                try:
-                    tx, ty = (int(v) for v in str(ref).split(","))
-                except ValueError:
-                    tx = ty = None
-                data = mp.tiles.get((tx, ty)) if tx is not None else None
-                label = self.legend_label_tile(
-                    data, mp, self.tile_looks(tx, ty, mp, data,
-                                              self.cell_template(mp, data))
-                    if tx is not None else None)
-            elif kind == "zone":
-                label = self.legend_label_zone(ref, mp)
-            elif kind == "corpse":
-                label = self.legend_label_corpse(ref)
-            else:
-                continue
+            label = self._placement_label(p, pov_team, mp)
             if label is None:
                 continue                # left out of the legend
             # The sprite effects a swatch draws (#624), the acting unit's
@@ -49637,6 +49793,7 @@ class Match:
         tint = scene_color(self.entity_color(e, pov_team))
         overlays = self.entity_overlays(e, pov_team)
         effects = self.entity_sprite_effects(e, pov_team)
+        line = self.team_line_style(self.shown_team(e, pov_team))
         # One placement per rectangle of the cells the unit covers: its body
         # for a plain unit, or a region part's region (a non-rectangular
         # region, from a diagonal facing, is drawn cell by cell).
@@ -49649,6 +49806,7 @@ class Match:
                 "tint": tint, "opacity": 100,
                 "flip_h": fh, "flip_v": fv, "layer": eff_layer,
                 "effects": effects,
+                **({"line": line} if line else {}),
                 **self._name_text_fit(label, w, mode),
             })
             # Overlay sprites (status FX + overlay var), drawn over the entity

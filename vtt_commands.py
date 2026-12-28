@@ -34,7 +34,7 @@ from logic import (
 )
 
 # Passive system
-from logic import (TEMPLATE_MAX_LAYERS_KEY, TEMPLATE_LAYERS, template_max_layers, marker_names, marker_text, file_stack, stack_ref, is_file_ref, is_change, _leaf_paths, rename_in_layers, TEMPLATE_GIVE_PATH_KEY, TEMPLATE_ARGS_KEY, TEMPLATE_ON_GIVE_KEY, TEMPLATE_ON_SPAWN_KEY, SPRITE_EFFECTS_KEY, OVERLAY_EFFECTS_KEY, PASSIVES_KEY, held_passive_spec, SPRITE_EFFECT_FIELDS,
+from logic import (TEMPLATE_MAX_LAYERS_KEY, TEMPLATE_LAYERS, template_max_layers, marker_names, marker_text, file_stack, stack_ref, is_file_ref, is_change, _leaf_paths, rename_in_layers, TEMPLATE_GIVE_PATH_KEY, TEMPLATE_ARGS_KEY, TEMPLATE_ON_GIVE_KEY, TEMPLATE_ON_SPAWN_KEY, SPRITE_EFFECTS_KEY, OVERLAY_EFFECTS_KEY, PASSIVES_KEY, held_passive_spec, SPRITE_EFFECT_FIELDS, SPRITE_LINE_STYLES,
                    check_sprite_effect, check_sprite_effects, sprite_effect_items,
                    sprite_effect_text, EFFECT_PROBLEMS)
 from logic import EVERY_ACTION_WORDS, watched_path_problem, stored_unit_name, SUPPRESSED_COUNTDOWNS, STATUS_SUPPRESSED_KEY, STATUS_DURATION_MODES, STATUS_TICK_WHENS, STATUS_LAYERS_KEY, STATUS_SUM_LAYERS_KEY, STACK_MODES, STACK_OVERRIDE_MODES, stored_status_layers, TRANSFORM_STATUS_FLAGS, STATUS_SOURCE_LOST_MODES, SOURCE_TICK_WHENS, TRANSFORM_MODE_KEY, glyph_problem
@@ -46,6 +46,7 @@ from logic import _resolve_clamp_bound, STATUS_LINES_SKIP, STATUS_HIDE_RE, STATU
 
 # Clamp system
 from action import INTERACTIVE_ANSWERS as _INTERACTIVE_ANSWERS
+import editor
 import formula_index
 from formula_index import (_function_or_none, _status_level_formulas,
                            _system_formula_slots)
@@ -54,7 +55,7 @@ from logic import reserved_var_path_error, file_refs, _check_template_passives_c
 from logic import WATCHERS_KEY, near_rules, checked_new_var, check_template_looks, checked_glyph_write, checked_lifetime_when, cell_of_word, join_cell_words, is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, MAP_SETTING_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD, FORMULAS_KEY, TEMPLATE_DEFINITIONS_KEY, TEMPLATE_DEFINITION_MODES
 
 # Formula engine (expression-only $(...) substitution here; full program eval used by !eval)
-from formula import eval_typed, STORED_FORMULAS, note_stored, UNKNOWN_FUNC_RE, function_ref_text, near_functions, is_dice_text, code_range as formula_code_range, resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL, validate_arg_safe
+from formula import eval_typed, unknown_calls, STORED_FORMULAS, note_stored, UNKNOWN_FUNC_RE, function_ref_text, near_functions, is_dice_text, code_range as formula_code_range, resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL, validate_arg_safe
 
 import ast
 import os
@@ -553,6 +554,11 @@ def _capability_needed(name: str, args: List[str]) -> Optional[str]:
     cap = _systems_capability(name, sub, args)
     if cap:
         return "systems"
+    if name == "edit":
+        # `!edit system=<name> ... text=`: opening it only reads.
+        _place, opts, text = editor.parse(args)
+        return ("systems" if "system" in opts and text is not None
+                else None)
     if name == "history":
         return "files" if sub in ("export", "import") else None
     if name == "match":
@@ -584,6 +590,11 @@ _LIBRARY_EDITS = {
 def _library_edit_ok(ctx: ReplyContext, name: str, args: List[str]) -> bool:
     """Whether the invocation is one the caller's capability lets past the
     match's gate (see _LIBRARY_EDITS)."""
+    if name == "edit":
+        # A system's or a template's text (#735), not the match's.
+        _place, opts, _text = editor.parse(args)
+        return ("system" in opts and _caller_may(ctx, "systems")
+                or "template" in opts and ctx_can(ctx, "templates"))
     entry = _LIBRARY_EDITS.get(name)
     if entry is None or not args or str(args[0]).lower() not in entry[1]:
         return False
@@ -919,7 +930,7 @@ class CommandRegistry:
         registered command, which is enforced at alias-def time."""
         expansion = self._alias_text(name, mgr, ctx)
         if not expansion:
-            return name, args
+            return _edit_form_of(name, args, mgr, ctx)
         try:
             tokens = split_command_line(expansion)
         except ValueError:
@@ -928,7 +939,7 @@ class CommandRegistry:
         tokens = [t for t in tokens if not isinstance(t, Reason)]
         if not tokens:
             return name, args
-        return tokens[0], tokens[1:] + list(args)
+        return _edit_form_of(tokens[0], tokens[1:] + list(args), mgr, ctx)
 
     async def dispatch_no_snapshot(self, name: str, args: List[str],
                                     ctx: ReplyContext, mgr: MatchManager):
@@ -1118,7 +1129,11 @@ class CommandRegistry:
         # Elevated words are looked for among the positional words: a
         # `map=` option before them (`!map map=x full`) must not hide one.
         words = [a for a in args if not _OPTION_WORD.match(a)]
-        if base == "host" and args and (name, args[0].lower()) in _HOST_ONLY_SUBS:
+        if name == "edit" and _host_read_form(name, args):
+            # Opening an editor shows formula text and unit ids; a player's
+            # save is a request like any change.
+            base = "host_only"
+        elif base == "host" and args and (name, args[0].lower()) in _HOST_ONLY_SUBS:
             base = "host_only"
         elif base == "host" and args and args[0].lower() in READ_ONLY_SUBCOMMANDS.get(name, ()):
             base = "all"
@@ -5766,6 +5781,8 @@ def _host_read_form(name: str, args: List[str]) -> bool:
         return root == "system" or words[0] == "def"
     if root == "macro":
         return len(words) == 3 and words[0] == "step" and words[2] == "status"
+    if root == "edit":                       # `!edit` without a new text
+        return not any(w.startswith("text=") for w in words)
     return root == "match" and words == ["templates"]
 
 
@@ -17446,6 +17463,8 @@ def _rerun_refusal(name: str, args: List[str]) -> Optional[Refusal]:
             or name == "prefab" and sub not in ("stamp", "list", "show",
                                                 "trash", "folders"):
         why = f"the {name} library stays as it is now"
+    elif name == "edit" and "template" in editor.parse(args)[1]:
+        why = "the template library stays as it is now"
     if why is None:
         return None
     return Refusal(f"❌ Left out by the rerun: `!{name}"
@@ -17463,6 +17482,12 @@ def _rerun_own_part(name: str, args: List[str]) -> List[str]:
                                 for a in args[1:]):
         return list(args[:1]) + [a for a in args[1:] if str(a).lower()
                                  not in _SEARCH_SCOPE_WORDS]
+    if name == "edit":
+        # Stored over whatever the rebuilt match holds there, as a `def`.
+        n = next((i for i, a in enumerate(args)
+                  if str(a).lower().startswith("text=")), len(args))
+        return [a for i, a in enumerate(args) if i >= n
+                or not str(a).lower().startswith("was=")]
     return list(args)
 
 
@@ -28950,10 +28975,10 @@ for _sub, _usage in (
         ("unseen", "!map unseen [show | blank_named | blank_unnamed | hidden | default] [map=<map>]"),
         ("ground", "!map ground [<template> | none] [map=<map>]"),
         ("mode", "!map mode [text|image|default]"),
-        ("scene", "!map scene [full] [list] [as=<team>] [hide=<layers>] [coords=on|off] [legend=on|off] [map=<map>]"),
+        ("scene", "!map scene [full] [list | describe] [as=<team>] [hide=<layers>] [coords=on|off] [legend=on|off] [map=<map>]"),
         ("image", "!map image [full] [as=<team>] [hide=<layers>] [coords=on|off] [legend=on|off] [map=<map>]"),
         ("color", "!map color <on|off>"),
-        ("teamcolor", "!map teamcolor <list | clear <team> | <team> <color> [ascii=<name>]>"),
+        ("teamcolor", "!map teamcolor <list | clear <team> | <team> <color> [ascii=<name>] [style=solid|dashed|dotted|double]>"),
         ("resize", "!map resize <w> <h> [anchor] [map=<map>]"),
         ("layer", "!map layer <list | <name> <on|off>> [map=<map>]"),
         ("autoupdate", "!map autoupdate [on|off]"),
@@ -29294,7 +29319,7 @@ async def _map_manage(ctx: ReplyContext, m: "Match", mgr: MatchManager,
                    f"del / list.")
 
 
-@registry.command("map", access="all", usage="!map [full] [as=<team>] [hide=<layers>] [legend=on|off] [coords=on|off] [map=<map>] | !map cell <x> <y> [for=<eid>] | !map preview <burst|cone|line|rect> ... | !map ent_sight <eid> | !map pan <dir> [n] | !map center <eid|x y> | !map view <x y|reset> | !map legend on|off | !map resize <w> <h> [anchor] | !map color on|off | !map teamcolor <team> <color> [ascii=<name>]|clear|list | !map colors", desc="Render the ASCII map for the active match, from this channel's POV. On large maps a per-channel VIEWPORT shows a window you pan: `!map pan <up|down|left|right> [n]` (exact n tiles), `!map center <eid>` or `!map center <x> <y>` (camera to an entity/coord), `!map view <x> <y>` / `!map view reset` (set/clear the top-left). The viewport engages when either grid dimension exceeds viewport_width/height (default 28), on Discord by default (viewport_mode rule). `!map legend on|off` toggles a glyph→meaning key under the map. `!map preview burst|cone|line|rect ...` (a point is `x y` or a unit's id, read at its aoe_origin cell; `burst from=<eid> <r>` measures from the unit's whole body, as unit distances do) shows the cells an area shape would cover (marked with the preview_glyph rule's character on cells without a unit; graphics surfaces draw translucent squares above units, colour/opacity from the preview_color / preview_opacity rules or `color=` / `opacity=`) and lists the visible units inside — nothing happens to them. `!map ent_sight <eid>` marks the cells that unit sees right now (range + line of sight from its whole body, like can_see) and lists the units it sees; under a team POV players may ask about their own team's units only. `!map full` (host-gated) forces the omniscient view; `as=<team>` (host-only) previews what that team sees (`as=omniscient` = everything), without binding a channel. `!map cell <x> <y>` describes one cell as players read it (#526: its units, the tile's and each zone's description, its corpses); `!map cell <x> <y> full` (host-gated) reports everything at one cell the channel can see — units, tile data, zones, corpses, and where its movement / sight block settings come from; `for=<eid>` adds whether the cell blocks that unit (hidden layers are left out), and `dir=<dir>` judges it for a step entering the cell that way (the block conditions' move_dir / from_x / from_y: a one-way door). `!map resize <w> <h> [anchor]` (host-gated) changes the grid size. `!map color on|off` / `!map teamcolor <team> <color> [ascii=<name>]` (clear/list) / `!map colors` control colors (a colour is a text or CSS colour name, #rrggbb / #rgb or [r, g, b]; images draw it as it is, the text map as its `ascii=` / `ascii_color` name or the nearest text colour). GRAPHICS: `!map background <key> [stretch|tile|center]` / `clear` (host-gated) sets the map's background sprite (a map var); `!map scene` prints a textual summary of the graphics render model; `!map image [full]` posts a rendered PNG of the scene (Discord-only surface hook; `full` host-gated). `!map border on|off` / `color <name>` / `opacity <0-100>` / `clear` (host-gated) overrides the grid-line border rules for one map, in its map vars (borders draw above the ground, below tiles/entities). MAPS: `!map new|list|delete|rename|copy|use`; `!map attach <map> <eid>` makes a unit carry a map (a map vehicle: a ship's deck, a building's interior), `!map detach <map>` frees it; `!map var set|get|del|list` keeps free-form data per map, host-gated like `!match var` (the setting vars — fog, fog memory, background, borders, hidden layers — take the same values as their commands). `!map mode text|image` (host-gated) sets the per-match default render mode — `image` makes a plain `!map` and the auto-update board render graphically on Discord (text surfaces fall back to ASCII). Sprites are a parallel layer for gui.py / Discord image attachments — ASCII is unaffected.")
+@registry.command("map", access="all", usage="!map [full] [as=<team>] [hide=<layers>] [legend=on|off] [coords=on|off] [map=<map>] | !map cell <x> <y> [for=<eid>] | !map preview <burst|cone|line|rect> ... | !map ent_sight <eid> | !map pan <dir> [n] | !map center <eid|x y> | !map view <x y|reset> | !map legend on|off | !map resize <w> <h> [anchor] | !map color on|off | !map teamcolor <team> <color> [ascii=<name>] [style=<style>]|clear|list | !map colors", desc="Render the ASCII map for the active match, from this channel's POV. On large maps a per-channel VIEWPORT shows a window you pan: `!map pan <up|down|left|right> [n]` (exact n tiles), `!map center <eid>` or `!map center <x> <y>` (camera to an entity/coord), `!map view <x> <y>` / `!map view reset` (set/clear the top-left). The viewport engages when either grid dimension exceeds viewport_width/height (default 28), on Discord by default (viewport_mode rule). `!map legend on|off` toggles a glyph→meaning key under the map. `!map preview burst|cone|line|rect ...` (a point is `x y` or a unit's id, read at its aoe_origin cell; `burst from=<eid> <r>` measures from the unit's whole body, as unit distances do) shows the cells an area shape would cover (marked with the preview_glyph rule's character on cells without a unit; graphics surfaces draw translucent squares above units, colour/opacity from the preview_color / preview_opacity rules or `color=` / `opacity=`) and lists the visible units inside — nothing happens to them. `!map ent_sight <eid>` marks the cells that unit sees right now (range + line of sight from its whole body, like can_see) and lists the units it sees; under a team POV players may ask about their own team's units only. `!map full` (host-gated) forces the omniscient view; `as=<team>` (host-only) previews what that team sees (`as=omniscient` = everything), without binding a channel. `!map cell <x> <y>` describes one cell as players read it (#526: its units, the tile's and each zone's description, its corpses); `!map cell <x> <y> full` (host-gated) reports everything at one cell the channel can see — units, tile data, zones, corpses, and where its movement / sight block settings come from; `for=<eid>` adds whether the cell blocks that unit (hidden layers are left out), and `dir=<dir>` judges it for a step entering the cell that way (the block conditions' move_dir / from_x / from_y: a one-way door). `!map resize <w> <h> [anchor]` (host-gated) changes the grid size. `!map color on|off` / `!map teamcolor <team> <color> [ascii=<name>] [style=solid|dashed|dotted|double]` (clear/list; `style=`: how images draw the team's outlines, so teams tell apart without colour) / `!map colors` control colors (a colour is a text or CSS colour name, #rrggbb / #rgb or [r, g, b]; images draw it as it is, the text map as its `ascii=` / `ascii_color` name or the nearest text colour). GRAPHICS: `!map background <key> [stretch|tile|center]` / `clear` (host-gated) sets the map's background sprite (a map var); `!map scene` prints a textual summary of the graphics render model; `!map image [full]` posts a rendered PNG of the scene (Discord-only surface hook; `full` host-gated). `!map border on|off` / `color <name>` / `opacity <0-100>` / `clear` (host-gated) overrides the grid-line border rules for one map, in its map vars (borders draw above the ground, below tiles/entities). MAPS: `!map new|list|delete|rename|copy|use`; `!map attach <map> <eid>` makes a unit carry a map (a map vehicle: a ship's deck, a building's interior), `!map detach <map>` frees it; `!map var set|get|del|list` keeps free-form data per map, host-gated like `!match var` (the setting vars — fog, fog memory, background, borders, hidden layers — take the same values as their commands). `!map mode text|image` (host-gated) sets the per-match default render mode — `image` makes a plain `!map` and the auto-update board render graphically on Discord (text surfaces fall back to ASCII). Sprites are a parallel layer for gui.py / Discord image attachments — ASCII is unaffected.")
 async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     m = active_match(mgr, ctx)
     args, mapspec = _pop_map_opt(args)
@@ -29514,12 +29539,13 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         sub = args[1:]
         _check_options(sub, {"as", "hide", "coords", "legend"}, "!map scene")
         words = [a.lower() for a in sub if not _OPTION_WORD.match(a)]
-        usage = ("`!map scene [full] [list] [as=<team>] [hide=<layers>] "
+        usage = ("`!map scene [full] [list | describe] [as=<team>] "
+                 "[hide=<layers>] "
                  "[coords=on|off] [legend=on|off]`")
         want_full = bool(sub) and sub[0].lower() == "full"
         rest = words[1:] if want_full else words
-        if rest not in ([], ["list"]):
-            bad = rest[1] if rest[:1] == ["list"] else rest[0]
+        if rest not in ([], ["list"], ["describe"]):
+            bad = rest[1] if rest[0] in ("list", "describe") else rest[0]
             return await refuse(ctx, f"❌ Unexpected `{bad}` — usage: {usage}.")
         if want_full and not _acts_as_host(ctx, m):
             return await refuse(ctx, "❌ `!map scene full` (omniscient) is host-only.")
@@ -29541,6 +29567,9 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if scene.get("blank"):
             # A map the view hasn't seen: a blank board in both renderers.
             return await ctx.send(f"Scene: blank board — {scene['blank']}")
+        if rest == ["describe"]:
+            # The words a posted image carries for screen readers (#697).
+            return await ctx.send(m.describe_scene(scene, pov, mp))
         coords = _coords_flag(sub)
         if coords is not None:
             scene["coords"] = coords
@@ -29594,6 +29623,8 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                              + (", a size per line"
                                 if p.get("label_fit") == "per_line" else "")
                              + ")")
+                if p.get("line"):
+                    what += f", {p['line']} outline"
                 act = ", acting" if p.get("active") else ""
                 # The team look (team_sprite_effects) is named once, in the
                 # header, not on every unit.
@@ -29671,7 +29702,8 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if args and args[0].lower() == "teamcolor":
         if len(args) < 2:
             return await refuse(ctx,
-                "❌ Usage: `!map teamcolor <team> <color> [ascii=<name>]` | "
+                "❌ Usage: `!map teamcolor <team> <color> [ascii=<name>] "
+                "[style=<style>]` | "
                 "`clear <team>` | `list`.")
         op = args[1].lower()
         if op == "list":
@@ -29679,8 +29711,11 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 return await ctx.send("No team colors set.")
             def _tc(c: Any) -> str:
                 if isinstance(c, dict):
-                    return (f"{_tc(c.get('color'))} (text map: "
-                            f"{c.get('ascii')})")
+                    more = [f"{w} {c[k]}" for k, w in (
+                        ("ascii", "text map:"), ("style", "outlines:"))
+                        if c.get(k)]
+                    return _tc(c.get("color")) + (
+                        f" ({', '.join(more)})" if more else "")
                 return json.dumps(c) if isinstance(c, list) else str(c)
             lines = ["Team colors:"] + [
                 f"  `{t}` → {_tc(c)}" for t, c in by_name(m.team_colors.items())]
@@ -29691,25 +29726,37 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if m.team_colors.pop(args[2], None) is None:
                 return await ctx.send(f"Team `{args[2]}` has no colour set.")
             return await ctx.send(f"Cleared team color for `{args[2]}`.")
-        # set: !map teamcolor <team> <color> [ascii=<name>]
+        # set: !map teamcolor <team> <color> [ascii=<name>] [style=<s>]
         targs, ascii_c = _ascii_option(args, 3)
+        usage = ("!map teamcolor <team> <color> [ascii=<name>] "
+                 "[style=solid|dashed|dotted|double]")
         if len(targs) < 3:
-            return await refuse(ctx, "❌ Usage: `!map teamcolor <team> <color> "
-                                  "[ascii=<name>]`.")
-        _check_tail(targs, 3, (), "!map teamcolor <team> <color> "
-                    "[ascii=<name>]")
+            return await refuse(ctx, f"❌ Usage: `{usage}`.")
+        _check_tail(targs, 3, ("style",), usage)
+        style = next((a.split("=", 1)[1].strip().lower() for a in targs[3:]
+                      if a.lower().startswith("style=")), None)
+        if style in ("-", "none", "clear"):
+            style = "solid"
+        if style is not None and style not in SPRITE_LINE_STYLES:
+            return await refuse(ctx, f"❌ `style=` is one of "
+                                  f"{', '.join(SPRITE_LINE_STYLES)}, got "
+                                  f"`{style}`.")
         from logic import color_ok as _cok
         team, color = targs[1], _colour_word(targs[2])
         if not _cok(color):
             return await refuse(ctx, f"❌ unknown color `{targs[2]}`. "
                                   f"{_color_guide()}")
         old = m.team_colors.get(team)
-        if ascii_c is None and isinstance(old, dict):
-            ascii_c = old.get("ascii")
-        m.team_colors[team] = ({"color": color, "ascii": ascii_c}
-                               if ascii_c not in (None, "-") else color)
+        if isinstance(old, dict):
+            ascii_c = old.get("ascii") if ascii_c is None else ascii_c
+            style = old.get("style") if style is None else style
+        more = {**({"ascii": ascii_c} if ascii_c not in (None, "-") else {}),
+                **({"style": style} if style not in (None, "solid") else {})}
+        m.team_colors[team] = {"color": color, **more} if more else color
         shown = json.dumps(color) if isinstance(color, list) else color
-        return await ctx.send(f"Team `{team}` renders in {shown}."
+        return await ctx.send(f"Team `{team}` renders in {shown}"
+                              + (f", its outlines {style}"
+                                 if "style" in more else "") + "."
                               + _colour_note(color, ascii_c
                                              if ascii_c != "-" else None))
     if args and args[0].lower() == "resize":
@@ -43072,6 +43119,60 @@ async def mod_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     return await _help_fallback(ctx, ["mod"], args[0] if args else None)
 
 
+async def _define_func(ctx: ReplyContext, m: Match, name: str,
+                       params: List[str], defaults: Dict[str, Any],
+                       body: str) -> Any:
+    """Check and store formula function `name` (`!func def`, `!edit`)."""
+    # Validate the body BEFORE storing: the known functions are the
+    # match's and the name being defined (a recursive function), the
+    # known names its parameters. A call to a function not defined yet is
+    # stored with a warning, as on a system (user call: two functions
+    # may call each other, and a setup is typed in any order).
+    known = {name, *m.formula_functions}
+    missing: List[str] = []
+    while True:
+        try:
+            FormulaEngine._prepare(
+                body, "exec", known_funcs=frozenset(known | set(missing)),
+                known_params=frozenset(params))
+            break
+        except FormulaError as ex:
+            unknown = UNKNOWN_FUNC_RE.match(str(ex))
+            if unknown is None or unknown.group(1) in missing:
+                return await refuse(ctx,
+                                    f"❌ invalid function body: {ex}")
+            missing.append(unknown.group(1))
+    note = "".join(
+        f"\n⚠️ It calls `{x}`, which isn't built in or defined yet: "
+        f"`{name}` fails until `!func def {x} ...`."
+        + (" Did you mean " + " or ".join(f"`{c}`" for c in near) + "?"
+           if near else "")
+        for x in missing
+        for near in [near_functions(x, known | set(function_reference()))])
+    # Capture the prior definition (if any) so an overwrite can show
+    # the GM what changed — silently replacing a function is exactly
+    # the kind of edit that's easy to do by accident, so we surface
+    # the before/after.
+    prior = m.formula_functions.get(name)
+    _check_owner(m, "func", name, ctx)
+    try:
+        fn = m.define_formula_function(name, params, body,
+                                       defaults=defaults)
+    except (VTTError, DuplicateId) as ex:
+        return await _refuse_ex(ctx, ex)
+    _set_author(m, "func", name, ctx)
+    note_stored(body, "exec", False, params)
+    if prior is not None:
+        return await ctx.send(
+            f"Redefined formula function `{name}` (overwrote an "
+            f"existing definition).\n"
+            f"  was: `{prior.signature()}` → {prior.body}\n"
+            f"  now: `{fn.signature()}` → {fn.body}" + note
+        )
+    return await ctx.send(f"Defined formula function "
+                          f"`{fn.signature()}`." + note)
+
+
 @registry.command(
     "func",
     usage=("!func <def|remove|list|info|describe|rename> ..."),
@@ -43115,54 +43216,7 @@ async def func_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             params, defaults = _func_params(params_token)
         except VTTError as ex:
             return await _refuse_ex(ctx, ex)
-        # Validate the body BEFORE storing: the known functions are the
-        # match's and the name being defined (a recursive function), the
-        # known names its parameters. A call to a function not defined yet is
-        # stored with a warning, as on a system (user call: two functions
-        # may call each other, and a setup is typed in any order).
-        known = {name, *m.formula_functions}
-        missing: List[str] = []
-        while True:
-            try:
-                FormulaEngine._prepare(
-                    body, "exec", known_funcs=frozenset(known | set(missing)),
-                    known_params=frozenset(params))
-                break
-            except FormulaError as ex:
-                unknown = UNKNOWN_FUNC_RE.match(str(ex))
-                if unknown is None or unknown.group(1) in missing:
-                    return await refuse(ctx,
-                                        f"❌ invalid function body: {ex}")
-                missing.append(unknown.group(1))
-        note = "".join(
-            f"\n⚠️ It calls `{x}`, which isn't built in or defined yet: "
-            f"`{name}` fails until `!func def {x} ...`."
-            + (" Did you mean " + " or ".join(f"`{c}`" for c in near) + "?"
-               if near else "")
-            for x in missing
-            for near in [near_functions(x, known | set(function_reference()))])
-        # Capture the prior definition (if any) so an overwrite can show
-        # the GM what changed — silently replacing a function is exactly
-        # the kind of edit that's easy to do by accident, so we surface
-        # the before/after.
-        prior = m.formula_functions.get(name)
-        _check_owner(m, "func", name, ctx)
-        try:
-            fn = m.define_formula_function(name, params, body,
-                                           defaults=defaults)
-        except (VTTError, DuplicateId) as ex:
-            return await _refuse_ex(ctx, ex)
-        _set_author(m, "func", name, ctx)
-        note_stored(body, "exec", False, params)
-        if prior is not None:
-            return await ctx.send(
-                f"Redefined formula function `{name}` (overwrote an "
-                f"existing definition).\n"
-                f"  was: `{prior.signature()}` → {prior.body}\n"
-                f"  now: `{fn.signature()}` → {fn.body}" + note
-            )
-        return await ctx.send(f"Defined formula function "
-                              f"`{fn.signature()}`." + note)
+        return await _define_func(ctx, m, name, params, defaults, body)
 
     # ---- rename <name> <new_name> ----
     if sub == "rename":
@@ -44360,6 +44414,12 @@ def _dry_reaches_out(name: str, args: List[str]) -> Optional[str]:
     rollback can't undo: a rename or a replace told to rewrite the game
     system or the server's libraries too, a board. Previews are fine."""
     low = [str(a).lower() for a in args]
+    if name == "edit":
+        _place, opts, new = editor.parse(args)
+        if new is not None and ("template" in opts or "system" in opts):
+            return ("it stores a text outside the match, which a rollback "
+                    "can't undo")
+        return None
     if name == "search":
         reach = [w for w in low[1:] if w in _SEARCH_SCOPE_WORDS]
         if reach and "confirm" in low[1:] \
@@ -44673,6 +44733,7 @@ class _PastCtx:
         put("refused", False)
         for k in ("prompt_choice", "offer_resume", "offer_confirm",
                   "offer_choice", "offer_actions", "offer_suggestions",
+                  "offer_editor",
                   "set_autoupdate", "set_roster_autoupdate",
                   "retire_server_boards", "post_to_channel"):
             put(k, None)
@@ -44924,6 +44985,7 @@ class _SimCtx:
         object.__setattr__(self, "replies", [])
         for k in ("prompt_choice", "offer_resume", "offer_confirm",
                   "offer_choice", "offer_actions", "offer_suggestions",
+                  "offer_editor",
                   "post_scene_image",
                   "show_scene_view", "set_autoupdate", "set_roster_autoupdate",
                   "retire_server_boards", "post_to_channel"):
@@ -53171,6 +53233,266 @@ def _library_vars_holding(ctx: ReplyContext, mgr: MatchManager, m: Match,
         if any(_path_in(u.get("vars"), path) for u in _saved_bodies(pf)):
             out.append(f"prefab `{name}`")
     return out
+
+
+# `!func edit dmg` and its twins: the word for `!edit`'s first piece (""
+# where the unit's id begins it).
+_EDIT_ROOTS = {"func": "function", "macro": "macro", "table": "table",
+               "selector": "selector", "alias": "alias", "watch": "watcher",
+               "status": "status", "zone": "zone", "tile": "tile",
+               "passive": "passive", "gpassive": "global",
+               "action": "action"}
+
+
+def _edit_form_of(name: str, args: List[str], mgr: MatchManager,
+                  ctx: ReplyContext) -> Tuple[str, List[str]]:
+    """`!func edit <name>`, `!zone def edit <name>`, `!system func edit
+    <system> <name>`, `!template edit <name> ...` as `!edit` takes them;
+    any other command unchanged."""
+    root = name.lower()
+    low = [str(a).lower() for a in args[:2]]
+    if low[1:2] == ["edit"] and len(args) > 2:
+        if root == "system" and low[0] in _EDIT_ROOTS and len(args) > 3:
+            return "edit", [_EDIT_ROOTS[low[0]], *args[3:],
+                            f"system={args[2]}"]
+        if root in ("zone", "tile") and low[0] == "def":
+            return "edit", ([root, "definition"] if root == "zone" else
+                            [root, "template"]) + list(args[2:])
+    if low[:1] == ["edit"] and len(args) > 1:
+        if root == "template":
+            return "edit", list(args[2:]) + [f"template={args[1]}"]
+        if root in _EDIT_ROOTS:
+            m = mgr.matches.get(mgr.active_by_channel.get(
+                ctx.channel_key) or "")
+            if root == "action" and m is not None and "edit" in m.entities:
+                return name, args       # a unit of that name acts
+            return "edit", [_EDIT_ROOTS[root], *args[1:]]
+    return name, args
+
+
+@registry.command(
+    "edit", raw_args=True,
+    usage=("!edit <place ...> [system=<name>] [template=<name>] "
+           "[was=<mark>] [text=<text>]"),
+    desc=(
+        "Open one stored text to change it: a function's body, a macro, a "
+        "table, an action's body or condition, a passive, a status, zone or "
+        "tile hook, a watcher's formula. `<place ...>` names it with the "
+        "words `!search` lists it under: `!edit func:dmg`, `!edit "
+        "action:hero.slash`, `!edit hero slash target_condition`, `!edit "
+        "status burn tick`; several places fitting are listed. `!func edit "
+        "dmg` and `edit` on the other commands (`!zone def edit <name>`, "
+        "`!system func edit <system> <name>`, `!template edit <name> ...`) "
+        "do the same. Discord shows "
+        "an Edit button that opens a form (4,000 characters at most), the "
+        "GUI an editor window, the console the command that stores the "
+        "text. `text=` stores a new text there (everything after it), an "
+        "undo step like any edit; a text that doesn't compile is refused "
+        "and kept for another try. `was=` is the mark of the text it was "
+        "opened on: when that changed meanwhile the save is refused and "
+        "both versions are shown. `system=<name>` edits a game system's own "
+        "text, `template=<name>` a server template's (its on_spawn code, "
+        "its actions)."))
+async def edit_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
+    place, opts, new = editor.parse(args)
+    if not place:
+        title, body = registry.help_for(["edit"])
+        return await ctx.send(f"**{title}**\n{body}")
+    if "system" in opts and "template" in opts:
+        raise VTTError("`system=` and `template=` name two places: give one.")
+    m = None if "system" in opts or "template" in opts \
+        else active_match(mgr, ctx)
+    shown = mgr.matches.get(mgr.active_by_channel.get(ctx.channel_key) or "")
+    pov = _view_pov(ctx, shown, []) if shown is not None else None
+    if pov is not None and new is None:
+        raise VTTError(f"`!edit` shows formula text and unit ids, and this "
+                       f"channel shows team `{pov}`'s view, which players "
+                       f"read: run it in a channel without a team view.")
+    if FORMULA_TEXT_HIDDEN.get():
+        raise VTTError("Formula text is hidden from you here "
+                       "(formula_text_visibility).")
+    s = tpl = None
+    if "system" in opts:
+        s = mgr.get_system(opts["system"])
+        slots = formula_index.system_slots(mgr, s)
+    elif "template" in opts:
+        tpl = mgr.templates.get(opts["template"])
+        if tpl is None or _template_hidden(ctx, mgr, tpl):
+            raise NotFound(f"No template `{opts['template']}`.")
+        if new is not None:
+            _require_saver(ctx, opts["template"], tpl, "edit")
+        slots = formula_index.template_slots(opts["template"], tpl)
+    else:
+        slots = formula_index.match_slots(m)
+    found = editor.find(list(slots), place)
+    where = f" on system `{s.name}`" if s is not None else ""
+    scope = [f"{k}={opts[k]}" for k in ("system", "template") if k in opts]
+    if len(found) != 1:
+        raise VTTError(_edit_choices(found, place, scope, where))
+    sl = found[0]
+    text = editor.shown_text(sl)
+    form = editor.EditForm(sl.where + where, place + scope, text,
+                           editor.stamp(text))
+    offer = getattr(ctx, "offer_editor", None) if _may_offer() \
+        and not _READING_PAST.get() else None
+    if new is None:
+        most = getattr(ctx, "editor_limit", None)
+        if callable(offer) and most and len(text) > most:
+            raise VTTError(
+                f"{form.title} holds {len(text):,} characters and a form "
+                f"here takes {most:,}. `!search \"<text>\" "
+                f"replace=\"<new>\"` changes a part of it.")
+        if callable(offer):
+            return await offer(form)
+        return await ctx.send(f"✏️ {form.title}, as the command that stores "
+                              f"it (change the text):\n"
+                              + _fenced(form.line()))
+    # A typed `\\n` is a line break in a formula and a macro, a form's text
+    # has its own.
+    if sl.where.startswith("macro "):
+        new = _macro_body_lines(normalize_body_source(new.strip()))
+    elif sl.mode in ("eval", "exec") and "\n" not in new:
+        new = normalize_body_source(new)
+    was = opts.get("was")
+    why, lines = "", []
+    if was is not None and was != form.was:
+        why = (f"{form.title} changed since you opened it.\nNow:\n"
+               f"{_fenced(text)}\nYours:\n{_fenced(new)}\nNothing was "
+               f"stored; saving again puts yours in its place"
+               + ("." if callable(offer) else
+                  f" (`was={form.was}`)."))
+    elif new.strip() == text.strip():
+        return await ctx.send(f"{form.title} is as it was: nothing to "
+                              f"store.")
+    elif not new.strip():
+        why = (f"An empty text would leave {form.title} without one: its "
+               f"own command removes it.")
+    else:
+        why, lines = await _edit_store(ctx, mgr, m, s, opts.get("template"),
+                                       sl, new)
+    if not why:
+        return await ctx.send("\n".join(
+            [f"✏️ Saved {form.title}:"] + _fi_replace_rows(
+                [formula_index.Rewrite(sl, new, formula_index._changed_lines(
+                    text, new), False)]) + lines))
+    await refuse(ctx, why if why.startswith("❌") else f"❌ {why}")
+    if was is not None and callable(offer):
+        # The text typed stays, to try again.
+        await offer(editor.EditForm(form.title, form.args, new, form.was,
+                                    why.removeprefix("❌").strip()))
+
+
+for _root, _word in _EDIT_ROOTS.items():
+    if _root not in ("zone", "tile"):
+        registry.annotate_sub(
+            _root, "edit", usage=f"!{_root} edit <place ...>",
+            desc=f"Open a stored text in an editor: `!edit {_word} <place "
+                 f"...>` (`!help edit`).")
+
+
+def _edit_choices(found: List[Any], place: List[str], scope: List[str],
+                  where: str) -> str:
+    """Why the words don't name one text."""
+    said = " ".join(place)
+    if not found:
+        return (f"No stored text goes by `{said}`{where}. `!search "
+                f"\"<text>\"` lists texts with their places; `!edit` changes "
+                f"one that exists (`!func def`, `!ent set_vars`, ... make "
+                f"one).")
+    rows = [f"- {sl.where}: `!edit "
+            + " ".join(editor.words_of(sl.where) + scope) + "`"
+            for sl in found[:15]]
+    return (f"`{said}` names {len(found)} texts{where}, name one:\n"
+            + "\n".join(rows)
+            + (f"\n… and {len(found) - 15} more" if len(found) > 15 else ""))
+
+
+_EDIT_BY_COMMAND = {"macro": "set", "table": "def", "selector": "def",
+                    "alias": "def"}
+
+
+async def _edit_store(ctx: ReplyContext, mgr: MatchManager,
+                      m: Optional[Match], s: Any, tpl: Optional[str],
+                      sl: Any, new: str) -> Tuple[str, List[str]]:
+    """Store `new` at slot `sl`: (why it was refused, "" when stored; the
+    lines to add to the reply). A match's function, macro, table or selector
+    goes through its own command (its checks, its author); another text
+    through the slot's writer, once it compiles."""
+    kind, _, name = sl.where.partition(" ")
+    name = name.strip("`")
+    if m is not None and (sl.func_name or kind in _EDIT_BY_COMMAND):
+        sctx = _SimCtx(ctx)
+        try:
+            if sl.func_name:
+                fn = m.formula_functions[sl.func_name]
+                await _define_func(sctx, m, fn.name, list(fn.params),
+                                   dict(fn.defaults or {}), new)
+            else:
+                # A selector is the words it was given.
+                words = split_command_line(f"x {new}")[1:] \
+                    if kind == "selector" else [new]
+                await registry._handlers[kind](
+                    sctx, [_EDIT_BY_COMMAND[kind], name, *words], mgr)
+        except ValueError as ex:
+            return f"invalid text: {ex}", []
+        except VTTError as ex:
+            return str(ex), []
+        bad = next((r for r in sctx.replies if is_refusal(r)), None)
+        if bad is not None:
+            return str(bad), []
+        return "", [ln for r in sctx.replies for ln in str(r).split("\n")
+                    if ln.startswith("⚠️")]
+    why = formula_index.compile_problem(new, sl)
+    if why is not None:
+        return f"The new text {why}. Nothing was stored.", []
+    log: List[str] = []
+    if sl.mode in ("eval", "exec") and tpl is None:
+        # An action's fields are warned about where vars are written.
+        in_action = m is not None and " action `" in sl.where
+        lacks = [] if in_action else unknown_calls(
+            new, m.formula_functions if m is not None else
+            mgr.system_library(s, "formula_functions"))
+        if lacks and m is not None:
+            return (f"No function `{lacks[0]}` (neither built in nor a "
+                    f"`!func`). Nothing was stored."), []
+        log += [f"⚠️ It calls `{x}`, which is neither built in nor a "
+                f"`!func` of the system." for x in lacks]
+    try:
+        if tpl is not None:
+            def plan(slots: List[Any]) -> Any:
+                return formula_index.RenamePlan(
+                    [formula_index.Rewrite(x, new, [], False) for x in slots
+                     if x.where == sl.where and x.text == sl.text], [], [],
+                    [])
+            done, listed = _fi_rewrite_library(
+                ctx, mgr, "", "", "", True, plan_fn=plan, libs=("templates",))
+            if not done:
+                return ("; ".join(x.removeprefix("- ") for x in listed)
+                        or f"Template `{tpl}` can't be written here."), []
+            log.append("The version before is in the trash (`!template "
+                       f"restore {tpl}`).")
+        else:
+            if sl.write is None:
+                return f"{sl.where} can't be rewritten here.", []
+            got = sl.write(new)
+            log += [str(x) for x in got] if isinstance(got, list) else []
+            if s is not None:
+                mgr.refresh_match_rules(s.name)
+                log.append(f"New matches of `{s.name}` get a library entry; "
+                           f"live ones with `!match sync`.")
+    except VTTError as ex:
+        return str(ex), []
+    funcs = {} if m is None else {
+        n: (tuple(f.params), dict(f.defaults or {}))
+        for n, f in m.formula_functions.items()}
+    # Wrong arguments are what the command's own ending names.
+    item = (new, sl.mode, sl.action_mode, frozenset(sl.params))
+    if sl.mode in ("eval", "exec"):
+        note_stored(*item)
+    named = " ".join(formula_index.stored_notes([item], funcs))
+    return "", log + [f"⚠️ Line {ln}: {t}." for ln, t in
+                      formula_index.lint_slot(sl._replace(text=new), funcs)
+                      if t not in named]
 
 
 @registry.command(

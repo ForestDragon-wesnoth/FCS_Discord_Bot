@@ -500,6 +500,10 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
     if (root, sub, slot) in _NEW_NAME or not re.fullmatch(
             r"[A-Za-z_][\w.,: -]*", slot):
         return []                      # a new name, or `=n` / `+n`
+    if slot == "place":
+        # `func:dmg`: the kind stays, the name after it completes.
+        kind, colon, _rest = word.rpartition(":")
+        return [kind + colon + w for w in _edit_words(ctx, m)]
     if root == "remind" and slot == "id":
         # The secret ones are listed to a host in a channel without a view.
         host = m is not None and _view(m, ctx) is None and _acts_host(ctx, m)
@@ -826,6 +830,21 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
     return _general_pool(mgr, ctx)
 
 
+def _edit_words(ctx, m) -> List[str]:
+    """The words `!edit` names places with (#735): those of the places'
+    labels. None in a team's view, where it is refused."""
+    if m is None or _view(m, ctx) is not None:
+        return []
+    import editor
+    import formula_index
+    out: Set[str] = set()
+    for sl in formula_index.match_slots(m):
+        if sl.mode in editor.MODES:
+            for w in editor.words_of(sl.where):
+                out |= {w, w.rsplit(".", 1)[-1]}
+    return by_name(out)
+
+
 def _history_names(root: str, sub: Optional[str], binds: Dict[str, str],
                    mgr, m) -> Optional[List[str]]:
     """`!func history <name>` and its twins (#734): the definitions with
@@ -948,7 +967,7 @@ _KIND_SLOTS = {"name", "template", "template_ref", "partial", "system", "map",
 # four (L151): a new one completed from the general name pool (unit and
 # system names where a number or a status goes) until someone noticed.
 _CASE_SLOTS = {"action", "capability", "dest_eid", "holder", "other",
-               "reaction", "request id", "shape", "status", "var_path",
+               "place", "reaction", "request id", "shape", "status", "var_path",
                "zone_def"}
 
 
@@ -1140,6 +1159,12 @@ def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
                 tpl = (getattr(mgr, "templates", {}) or {}).get(name)
                 decl = tpl.get("args") if isinstance(tpl, dict) else None
                 out |= {f"{k}=" for k in (decl or {})}
+    elif root == "edit" and word.lower().startswith(("system=",
+                                                     "template=")):
+        key = word.partition("=")[0].lower()
+        out |= {f"{key}={n}" for n in (
+            mgr.systems if key == "system" else
+            _readable_template_names(mgr, ctx))}
     elif (word.lower().startswith("map=") and "map" in walk.keys
           and m is not None):
         out |= {f"map={n}" for n in _map_names(m, ctx)}

@@ -30,7 +30,7 @@ from sprite_render import (
     _PIL_OK, SpriteLoader, SceneRenderer, SPRITES_DIR_DEFAULT, fit_cell_size,
 )
 
-from logic import LOCAL_WORKSPACE
+from logic import LOCAL_WORKSPACE, is_refusal
 from storage import open_workspaces, load_local_settings, local_persistence_note
 from vtt_commands import (registry, _view_pov, split_command_line,
                           message_commands)
@@ -57,7 +57,13 @@ class GuiCtx:
         self.user_name = "gui"
 
     async def send(self, message: str):
+        if is_refusal(message):
+            self.refused = str(message)     # what an editor window shows
         self.app.log(message)
+
+    async def offer_editor(self, form) -> None:
+        """#735: the text in an editor window; its Save runs `!edit`."""
+        self.app.open_editor(form)
 
     async def post_to_channel(self, channel_key: str, text: str):
         """A post to another channel (a reaction window shown to a team's
@@ -219,6 +225,56 @@ def ask_choice_form(root, need) -> Optional[str]:
     return _Form(root, "Choose").result
 
 
+class EditorWindow:
+    """#735: one stored text in a window of its own (`!edit`), beside the
+    map while the game goes on. Save runs `!edit <place> was=... text=...`
+    as a typed command; a refused save leaves the window open with the
+    reason under the text."""
+
+    def __init__(self, app: "GuiApp", form):
+        tk = app.tk
+        self.app, self.form = app, form
+        self.top = top = tk.Toplevel(app.root)
+        top.title(form.title.replace("`", ""))
+        self.said = tk.Label(top, wraplength=620, justify="left", fg="#b00")
+        line = tk.Frame(top)
+        tk.Button(line, text="Save", width=10, command=self.save
+                  ).pack(side="left", padx=5, pady=5)
+        tk.Button(line, text="Cancel", width=10, command=self.close
+                  ).pack(side="left", padx=5)
+        line.pack(side="bottom")
+        self.said.pack(side="bottom", anchor="w", padx=6)
+        bar = tk.Scrollbar(top)
+        bar.pack(side="right", fill="y")
+        self.text = tk.Text(top, width=80, height=20, undo=True,
+                            font="TkFixedFont", yscrollcommand=bar.set)
+        self.text.pack(side="left", fill="both", expand=True)
+        bar.configure(command=self.text.yview)
+        self.text.insert("1.0", form.text)
+        self.text.edit_reset()
+        self.text.bind("<Control-s>", lambda _e: self.save() or "break")
+        top.bind("<Escape>", lambda _e: self.close())
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        self.text.focus_set()
+
+    def save(self) -> None:
+        text = self.text.get("1.0", "end-1c")
+        why = self.app.save_editor(self, text)
+        if not why:
+            return self.close()
+        # (The log holds both versions of a text changed meanwhile in full.)
+        why = "\n".join(ln for ln in why.split("\n") if ln != "```")
+        self.said.configure(text=why if len(why) <= 600 else
+                            why[:600] + " ... (in full in the log)")
+
+    def close(self) -> None:
+        self.app.editors.pop(self.key(), None)
+        self.top.destroy()
+
+    def key(self) -> tuple:
+        return tuple(self.form.args)
+
+
 class GuiApp:
     """The window: a command Entry + an output log + a render Canvas that
     redraws the active match's render_scene after every command. The canvas
@@ -254,6 +310,7 @@ class GuiApp:
         self.workspaces.unload_guards.append(
             lambda mgr: "the GUI shows it" if mgr is self.mgr else None)
         self.ctx = GuiCtx(self)
+        self.editors = {}     # `!edit` windows open, by the text's place
         self.loader = SpriteLoader(
             sprites_dir, first=self.workspaces.storage.sprites_dir(LOCAL_WORKSPACE))
         self._preview = None  # highlight squares from `!map preview`
@@ -756,6 +813,32 @@ class GuiApp:
             self.redraw()
         except Exception as e:
             self.log(f"⚠️ render error: {e}")
+
+    def open_editor(self, form) -> None:
+        """An editor window for `form`; the one already open for that text
+        comes to the front, and takes a refused save's new mark."""
+        win = self.editors.get(tuple(form.args))
+        if win is None:
+            win = EditorWindow(self, form)
+            self.editors[win.key()] = win
+        elif form.problem:
+            win.form = form
+        else:
+            win.top.lift()
+            win.text.focus_set()
+
+    def save_editor(self, win: "EditorWindow", text: str) -> str:
+        """Run a window's save as a typed command: "" when it was stored,
+        else why it wasn't."""
+        self.ctx.refused = ""
+        try:
+            self.loop.run_until_complete(registry.run(
+                "edit", win.form.save_args(text), self.ctx, self.mgr))
+            self.redraw()
+        except Exception as e:
+            self.log(f"❌ {e}")
+            return str(e)
+        return self.ctx.refused
 
     def _run_line(self, line: str):
         self.log(f"> {line}")

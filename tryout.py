@@ -12,11 +12,12 @@ from __future__ import annotations
 import asyncio
 import random
 import re
+import time
 from collections import Counter, defaultdict
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from formula import FORMULA_TRACE, FormulaTrace, normalize_body_source
-from logic import Match, by_name, crash_ref, is_refusal
+from logic import Match, by_name, crash_ref, is_refusal, owner_limit
 
 PER_TURN = 2            # actions a turn's units try before it passes
 GAME_USES = 60          # uses before the board starts over
@@ -153,6 +154,8 @@ def _alike(text: str) -> str:
 class _Tryout:
     def __init__(self, mgr: Any, m: Match, ctx: Any, n: int, seed: str):
         self.mgr, self.mid, self.ctx, self.n = mgr, m.id, ctx, n
+        self.asked, self.seconds = n, owner_limit("tryout_seconds")
+        self.ends = time.monotonic() + self.seconds
         self.seed = seed
         self.rnd = random.Random(f"{seed}/play")
         self.trace = FormulaTrace()
@@ -251,7 +254,8 @@ class _Tryout:
         token = FORMULA_TRACE.set(self.trace)
         try:
             with _Sandbox(self.mgr, self.mid) as box:
-                while self.uses < self.n and self.passed <= 2 * self.n:
+                while self.uses < self.n and self.passed <= 2 * self.n \
+                        and not self._late():
                     if self.games:
                         box.restore()
                     box.start(f"{self.seed}/{self.games}")
@@ -262,6 +266,13 @@ class _Tryout:
                         break       # nobody alive, or no turn to pass
         finally:
             FORMULA_TRACE.reset(token)
+
+    def _late(self) -> bool:
+        """Whether tryout_seconds is up: no use after this one."""
+        if time.monotonic() < self.ends:
+            return False
+        self.n = self.uses
+        return True
 
     def _over(self, m: Optional[Match], before: Any) -> bool:
         """Whether this play of the board has nothing more to show."""
@@ -283,7 +294,7 @@ class _Tryout:
                     and m.entities[a.eid].is_alive:
                 await self._use(m, a)
         while self.uses < self.n and self.uses - uses < GAME_USES \
-                and self.passed - passed <= GAME_USES:
+                and self.passed - passed <= GAME_USES and not self._late():
             m = self.mgr.matches.get(self.mid)
             if self._over(m, before):
                 return await self._last_rites(m)
@@ -298,7 +309,8 @@ class _Tryout:
                     return
             for _ in range(PER_TURN):
                 m = self.mgr.matches.get(self.mid)
-                if self._over(m, before) or self.uses >= self.n:
+                if self._over(m, before) or self.uses >= self.n \
+                        or self._late():
                     break
                 now = [a for a in _acts(m, self.start)
                        if self.turns_stop or m.acts_on_turn(a.eid)]
@@ -363,12 +375,16 @@ class _Tryout:
                 return []
             most = len(rows) if full else SHOWN
             return [head] + [f"- {r}" for r in rows[:most]] + (
-                [f"… and {len(rows) - most} more (`!system tryout {self.n} "
+                [f"… and {len(rows) - most} more (`!system tryout {self.asked} "
                  f"seed={self.seed} full` lists them)."]
                 if len(rows) > most else [])
         lines = [f"🧪 Tried `{m.name}` out (seed `{self.seed}`): {self.uses} "
                  f"action use(s) and {self.passed} turn(s) passed in "
                  f"{self.games} play(s) of the board. Nothing was kept."]
+        if self.n < self.asked:
+            lines.append(f"⏱️ Stopped after {self.seconds} s, at "
+                         f"{self.uses} of {self.asked} uses (the owner limit "
+                         f"tryout_seconds).")
         if not self.teams:
             lines.append("ℹ️ No unit on the board is alive.")
         elif not self.first:
@@ -397,7 +413,7 @@ class _Tryout:
              if not self.good[k]])
         if never:
             lines.append(f"⏭️ {len(never)} action(s) weren't reached in "
-                         f"{self.n} uses: a larger number tries them.")
+                         f"{self.uses} uses: a larger number tries them.")
         idle = [t for t in where if t not in self.trace.ran
                 and not re.fullmatch(r"-?[\d.]+|True|False|None", t.strip())]
         ran = len(where) - len(idle)

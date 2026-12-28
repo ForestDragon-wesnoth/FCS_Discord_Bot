@@ -57,6 +57,7 @@ import completion
 import journal
 import logic
 import run_scenarios
+import logic
 import vtt_commands
 from logic import Match, Refusal, Workspaces
 
@@ -558,6 +559,8 @@ class Board:
 
 def _play(num: int, seed: int, commands: int, only: Optional[str],
           verbose: bool) -> Tuple[List[Finding], int, int, List[str]]:
+    # A try-out plays as long as it may.
+    logic.RULE_CEILINGS["tryout_seconds"] = SECONDS // 2
     board = Board(num, seed, commands, only, verbose)
     asyncio.run(board.play())
     return board.found, board.typed, board.refused, board.lines

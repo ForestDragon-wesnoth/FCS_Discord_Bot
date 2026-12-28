@@ -274,6 +274,8 @@ code. How the harness works (`run_scenarios.py`, scenarios in
   the last menu a choose() refusal offered (the command runs again with
   `answer=<option>` added), or presses an `!action list` button;
   `?choose cancel` drops it (1470).
+- **Edit forms** (#735): `?save <text>` submits the form the last `!edit`
+  offered (`\n` a line break, 1808).
 - **Roster boards** (Discord-only in play): `?board list|state
   [reserve=<n>]` prints the messages a `!list` / `!state` autoupdate board
   in the scenario's channel would show now, `[message i/n, <chars>]`
@@ -628,6 +630,8 @@ back, load the schema with `ToolSearch` before calling
   parameters), the queries (`find`, `data_matches`), the rewrites
   (`plan_rename`, `plan_var_rename`, `plan_replace`, `apply_plan`) and
   the lints (`lint_slot`, `arity_specs`, `var_typo_findings`).
+- **`editor.py`**: `!edit` (#735, §7.25): which stored text the typed words
+  name, and the form a surface shows for it.
 - **`tryout.py`**: `!system tryout` (§7.16): plays the channel's match in
   `!simulate`'s sandbox and reports the formulas that failed or never ran.
 - **`working.py`**: `!eval show`: notes the values a formula computes and
@@ -652,7 +656,7 @@ back, load the schema with `ToolSearch` before calling
   the fallback: `supports_color`, `viewport_capable`, `message_limit`,
   `auto_approve`, `post_scene_image`, `show_scene_view`, `set_autoupdate`,
   `set_roster_autoupdate`, `offer_resume`, `offer_confirm`, `prompt_choice`,
-  `offer_choice` / `offer_actions` (#633),
+  `offer_choice` / `offer_actions` (#633), `offer_editor` (`!edit`, #735),
   `retire_server_boards`, `post_to_channel` (a post to another channel of
   the server: a reaction window, §7.23). The Discord adapter also routes `!<alias>`
   through `on_command_error`, never pings (`AllowedMentions.none()`),

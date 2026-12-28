@@ -502,6 +502,9 @@ class Table:
                             guild_key=str(self.guild.id)))
                 elif line.startswith(("?pick ", "?choose ")):
                     await self._answer(line.split(" ", 1)[1].strip())
+                elif line.startswith("?save "):
+                    await self._save(line[len("?save "):].replace("\\n",
+                                                                  "\n"))
                 elif re.match(r"!as\b", line):
                     await self._play_as(line.split()[1:])
                 elif line.startswith(("!", "?message ")):
@@ -666,6 +669,15 @@ class Table:
                     return await self._click(self.user, message, item,
                                              value=pick)
 
+    async def _save(self, text: str) -> None:
+        """A `?save <text>` line: open the newest `!edit` form and submit
+        it with that text."""
+        for message in reversed(self._clickable(self.channel)):
+            if isinstance(message.view, adapter._EditView):
+                return await self._click(self.user, message,
+                                         message.view.children[0],
+                                         value=text)
+
     async def _answer_several(self, message: FakeMessage, view,
                               pick: str) -> None:
         """A `?choose a,b` / `?choose a:3,b:2` line on the menu or the form
@@ -758,9 +770,13 @@ class Table:
         if problem:
             self.report(f"a form Discord refuses: {problem}")
         for i, field in enumerate(form.children):
+            texts = ["1", "x", "3", "99999"]
+            if field.style is discord.TextStyle.paragraph:
+                # A stored text (`!edit`): as it is, changed, broken, gone.
+                texts = [field.default or "", (field.default or "") + "\n1",
+                         "x = (", ""]
             field._value = (value[i] if isinstance(value, list) else
-                            value or self.rnd.choice(["1", "x", "3",
-                                                      "99999"]))
+                            value or self.rnd.choice(texts))
         sent = FakeClick(user, message)
         await form.on_submit(sent)
         if not sent.response.is_done():
