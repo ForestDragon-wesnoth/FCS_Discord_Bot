@@ -6101,7 +6101,8 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     # corpse's cell and the corpses near a cell (#396).
     "teams", "group_names", "entities_in_cells", "own_turns", "fits_at",
     "split_units", "format_duration", "parse_duration",
-    "free_cells_near", "corpse_cell", "corpses_within",
+    "free_cells_near", "cells_connected", "cells_spread",
+    "corpse_cell", "corpses_within",
     "segment_cells", "cell_corners", "body_corners", "corner_lines",
     "corner_blocked", "has_los_corners",
 )
@@ -6188,7 +6189,8 @@ ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "reactions_used", "reactions_picked", "reactions_picked_list",
     "teams", "group_names", "entities_in_cells", "own_turns", "fits_at",
     "split_units", "format_duration", "parse_duration",
-    "free_cells_near", "corpse_cell", "corpses_within",
+    "free_cells_near", "cells_connected", "cells_spread",
+    "corpse_cell", "corpses_within",
     "segment_cells", "cell_corners", "body_corners", "corner_lines",
     "corner_blocked", "has_los_corners",
     "exists", "is_alive", "cell_behind",
@@ -6392,6 +6394,7 @@ _MAP_CELL_RESULT_FUNCS: "frozenset[str]" = frozenset({
     "first_opaque", "raycast", "free_cell_near", "clip_cells",
     "cells_in_burst", "cells_in_line", "cells_in_cone", "cells_in_rect",
     "tiles_with_tag", "void_cells", "free_cells_near", "segment_cells",
+    "cells_connected", "cells_spread",
     "shape_cells",
 })
 # Unit searches taking `tag=` (a tag filter the units' tags must match).
@@ -6594,6 +6597,7 @@ _LOOPABLE_FUNCS: "frozenset[str]" = frozenset({
     "prefab_names", "size_categories", "next_turns", "extra_turn_queue",
     "void_cells", "status_layers",
     "teams", "group_names", "entities_in_cells", "free_cells_near",
+    "cells_connected", "cells_spread",
     "corpses_within", "reactions_picked_list", "actions_used_list",
     "range",
     "each",
@@ -17670,6 +17674,86 @@ class FormulaEngine:
 
         ns["fits_at"] = _fits_at
         ns["free_cells_near"] = _free_cells_near
+
+        def _flood_start(x: Any, y: Any, caster: Any, fname: str
+                         ) -> Tuple[Any, Any, Any, Any]:
+            """(map, the cell, the start cells, the caster) of a flood from
+            a cell, or from a unit's whole body when x is its id."""
+            cid = None
+            if caster is not None:
+                cid, _ = _resolve_entity(caster, fname)
+            if isinstance(x, str) and y is None:
+                eid, e = _resolve_entity(x, fname)
+                cells = match.body_cells(e)
+                return (match.map_of(e), cells[0], cells,
+                        cid if cid is not None else eid)
+            cx, cy = _cell_arg(x, fname, "x"), _cell_arg(y, fname, "y")
+            mp = _cur_map()
+            if not mp.in_bounds(cx, cy):
+                raise FormulaError(f"{fname}: ({cx},{cy}) "
+                                   f"{mp.off_text(cx, cy)}.")
+            return mp, (cx, cy), [(cx, cy)], cid
+
+        def _flooded(fname: str, start: Tuple[Any, Any, Any, Any],
+                     **kw: Any) -> list:
+            mp, at, starts, cid = start
+            try:
+                got = match.connected_cells(mp, at, starts, caster=cid,
+                                            limit=cell_limit, what=fname,
+                                            **kw)
+            except VTTError as ex:
+                raise FormulaError(f"{fname}(...): {ex}")
+            _cell_budget(len(got), fname, cell_limit)
+            return [[a, b] for a, b in got]
+
+        def _cells_connected(x: Any, y: Any = None, same: Any = None,
+                             los: Any = None, caster: Any = None,
+                             edge: Any = False) -> list:
+            """cells_connected(x, y, same=None, los=None, caster=None,
+            edge=False, map=None): every cell that can be reached from
+            (x, y) going from a cell to the four beside it (#690), nearest
+            first: a lake, a room, a patch. same='template' (the default
+            without los=) goes on through cells of the same tile template,
+            same='tag:<filter>' through cells whose tile has the tags,
+            same='data:<path>' through cells whose tile data is the same
+            there. los= (as in cells_in_burst: 'sight', 'move', 'tag:...',
+            'when:...', a line_kinds name) goes through what a line of that
+            kind crosses, for caster=; edge=True adds the cells around it
+            that stopped it (a room's walls). x may be a unit's id (y left
+            out): from its whole body. Loopable."""
+            start = _flood_start(x, y, caster, "cells_connected")
+            if same is None and los is None:
+                same = "template"
+            return _flooded("cells_connected", start, same=same, los=los,
+                            edge=bool(edge))
+        ns["cells_connected"] = _cells_connected
+
+        def _cells_spread(x: Any, y: Any = None, n: Any = None,
+                          los: Any = "move", steps: Any = None,
+                          caster: Any = None, same: Any = None) -> list:
+            """cells_spread(x, y, n, los='move', steps=None, caster=None,
+            same=None, map=None): the n cells nearest to (x, y) that can be
+            reached through open cells (#660), nearest first: gas filling a
+            corridor, a blob in the open. It goes from a cell to the four
+            beside it, round corners, through what a line of kind los=
+            crosses (as in cells_in_burst) and, with same=, through like
+            cells (as cells_connected); a last ring too large for n is cut
+            in row order. steps= caps how far it goes; n=None takes every
+            cell within steps. x may be a unit's id: from its whole body,
+            then n goes by name. Loopable."""
+            start = _flood_start(x, y, caster, "cells_spread")
+            for v, name in ((n, "n"), (steps, "steps")):
+                if v is not None and (isinstance(v, bool)
+                                      or not isinstance(v, int) or v < 0):
+                    raise FormulaError(f"cells_spread(...): {name} must be a "
+                                       f"whole number >= 0, got {v!r}.")
+            if n is None and steps is None:
+                raise FormulaError("cells_spread(x, y, n): n is how many "
+                                   "cells it fills (or steps=, how far it "
+                                   "goes).")
+            return _flooded("cells_spread", start, same=same, los=los,
+                            count=n, steps=steps)
+        ns["cells_spread"] = _cells_spread
         ns["teams"] = _teams
         ns["group_names"] = _group_names
 

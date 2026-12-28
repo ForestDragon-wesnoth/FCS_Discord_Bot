@@ -31,7 +31,7 @@ from vtt_commands import (registry, _usage_tokens, _split_top, _usage_tails,
                           _formula_tail, _FORMULA_END_KEYS,
                           _TEMPLATE_EDIT_FIELDS, _pov_hides, _MAP_LAYERS,
                           _ENT_CORPSE_SUBS, _apostrophe, escaped_apostrophes,
-                          _view_pov)
+                          _view_pov, SHAPE_JOINS)
 
 # Placeholder names whose words are free values (numbers, formulas, text,
 # new names): nothing to offer.
@@ -831,7 +831,8 @@ def _named_slot(slot: str, root: str, sub: Optional[str],
         return by_name(m.zone_definitions) if m is not None else []
     if slot == "shape":
         # #594: the shape words; a shape's own numbers are free
-        return ["burst", "cells:", "cone", "line", "rect"]
+        return ["burst", "cells:", "cone", "connected", "line", "rect",
+                "spread"]
     if slot in ("holder", "dest_eid"):
         return _entity_ids(mgr, ctx)
     if slot == "action" and root == "status" and m is not None:
@@ -961,6 +962,38 @@ def _split_words(text: str) -> Optional[List[str]]:
         return None
 
 
+# The options each shape takes (#594), and the words between two (#720).
+_SHAPE_OPTIONS_OF = {
+    "burst": ("from=", "metric=", "los", "los=", "min_cover="),
+    "cone": ("from=", "end=", "origin=", "metric=", "los", "los=",
+             "min_cover="),
+    "line": ("width=", "los", "los=", "min_cover="),
+    "rect": ("min_cover=",),
+    "connected": ("same=", "edge=", "los", "los="),
+    "spread": ("same=", "steps=", "los", "los="),
+}
+
+
+def _shape_words(args: List[str], word: str) -> Optional[List[str]]:
+    """What goes on a shape typed so far in `args`: its own options and the
+    words that put another one to it; None where a shape is to start."""
+    at = next((i for i in range(len(args) - 1, 0, -1)
+               if args[i].lower() in _SHAPE_OPTIONS_OF
+               or args[i].lower().startswith("cells:")
+               or args[i].lower() in SHAPE_JOINS), None)
+    if at is None or args[at].lower() in SHAPE_JOINS:
+        return None
+    if at == len(args) - 1 and args[at].lower() in _SHAPE_OPTIONS_OF:
+        return []                      # its numbers come first
+    out = list(SHAPE_JOINS) + list(
+        _SHAPE_OPTIONS_OF.get(args[at].lower(), ("cells:",)))
+    if word.lower().startswith("same="):
+        out += ["same=template", "same=tag:", "same=data:"]
+    elif word.lower().startswith("edge="):
+        out += ["edge=yes"]
+    return out
+
+
 def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
     """Candidates for `word` after the command words `words` (root first,
     no `!`)."""
@@ -997,6 +1030,8 @@ def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
             if node[1] == "group:" and word.lower().startswith("group:") \
                     and m is not None and _view(m, ctx) is None:
                 out |= {f"group:{g}" for g in m.groups}
+        elif node[1] == "shape" and _shape_words(args, word) is not None:
+            out.update(_shape_words(args, word))
         else:
             try:
                 out.update(_slot_names(node[1], root, sub, binds, word,

@@ -36,7 +36,7 @@ from logic import (check_library_folder, folder_label, folder_ancestors, LIBRARY
                    folder_within)
 from logic import VIEW_PIECE_RE, VIEW_PIECE_ONLY, GROUP_PIECE_RE, join_group_pieces, UNIT_CHOICE_RE, resolve_unit_choice
 from logic import var_schema_path_problem, parse_var_schema, checked_var_schema, var_schema_text, schema_check, SchemaSet, schema_problem_text
-from logic import STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, SOFT_BREAK, soft_breaks, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, check_path_hook, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, redact_paths, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, DEFAULT_VAR_RULES, fill_default_vars, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
+from logic import _resolve_clamp_bound, STATUS_LINES_SKIP, STATUS_HIDE_RE, STATUS_HIDE_SEP, STATUS_LINE_KINDS, APPROVED_BY, attribution_text, DICE_ROLL_RE, join_dice_rolls, COMMAND_CTX, SAY_HOST_VIEW, SAY_NAME_RE, SAY_TEAM_RE, SAY_OPEN_MARK, say_plain_text, COMMAND_USER, COMMAND_VIEW, COMMAND_POV, check_status_name, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, MAP_LAYERS, map_setting_value, UNIT_LINE_TAG, UNIT_LINE_RE, SOFT_BREAK, soft_breaks, VAR_NAME_RULES, Passive, checked_priority, STATUS_DEF_HOOKS, HOOK_NAMES, is_event_hook, passive_hooks, VAR_HOOKS, PATH_HOOKS, check_path_hook, TEMPLATE_ROUTE, template_route, RESERVED_VAR_PATHS, FORMULA_LOG_SINK, CURRENT_WORKSPACE, TEMPLATE_ROOT, check_template, check_template_name, template_part, template_remove_part, TEMPLATE_MARKER, TEMPLATE_REMOVED, template_refs_of, check_template_refs, strip_markers, invalidate_partial_cache, PARTIAL_CACHE, check_store_path, check_no_value_ancestor, _coerce_vital_value, checked_status_value, write_json_file, write_text_file, json_text, LOCAL_WORKSPACE, rule_max, RULE_CEILINGS, WINDOWS_DEVICE_NAMES, MERGE_RULES, SYSTEM_LIBRARIES, OWNER_LIMITS, owner_limit, CountingRandom, SECRET_RULES, CRASH_CONTEXT, crash_ref, redact_paths, MATCHES_TOUCHED, touch_match, VAR_TRACE, PREFAB_READS, PREFAB_REPLAY, prefab_read, FORMULA_TEXT_HIDDEN, formula_text, FORMULA_RULES, DEFAULT_VAR_RULES, fill_default_vars, HIDDEN_FORMULA_TEXT, parse_size_scale, size_number_ok, derived_clamp_error, var_label_problem, var_label_for, VarReader, VAR_READER, PRIVATE_WITHHELD, redact_vars, privacy_spec, path_privacy, reader_sees, PRIVATE_SCAN, privacy_applies, TEMPLATE_PRIVATE_KEY, TEMPLATE_CREATOR_ONLY, TEMPLATE_NOTES_KEY, checked_template_notes, TemplateViewer, TEMPLATE_VIEWER, template_hidden, template_private_level, reader_template, CAPABILITIES, MATCH_CAPABILITIES, caller_capabilities, private_templates_hidden, private_template_names, mask_private_refs
 
 # Clamp system
 from action import INTERACTIVE_ANSWERS as _INTERACTIVE_ANSWERS
@@ -5328,8 +5328,8 @@ def _pair_writes(registry: "CommandRegistry", name: str, args: List[str]
                 lead = _typed_cells(registry, name, lead + ["a", "1"])[:-2]
             if len(lead) <= len(head) - (lead[-1][:6].lower() == "cells:") \
                     or lead[0].lower() != head[0].lower() or not re.match(
-                        r"(?:rect|burst|cone|line|-?\d+)$|cells:", lead[1],
-                        re.I):
+                        rf"(?:{'|'.join(SHAPE_KINDS)}|-?\d+)$|cells:",
+                        lead[1], re.I):
                 continue
             if at == len(args) - 1 and _past_shape(lead[1:], args[:at]):
                 return None, None       # `rect 1 1 2 2 note "a=b"`
@@ -5420,6 +5420,9 @@ def _new_with_fields(name: str, args: List[str]) -> Any:
 def _past_shape(words: List[str], args: List[str]) -> List[str]:
     """The words after a shape that belong to none (`note` of `rect 1 1 2 2
     note`): no number, metric or shape option."""
+    last = max((i for i, w in enumerate(words) if w.lower() in SHAPE_JOINS),
+               default=-1)
+    words = words[last + 1:] or words
     kind, i = words[0].lower(), 1
     if kind.startswith("cells:"):
         i = next((n for n, w in enumerate(words) if ":" not in w), len(words))
@@ -5428,7 +5431,7 @@ def _past_shape(words: List[str], args: List[str]) -> List[str]:
             a.lower().startswith("from=") for a in args))
         for _ in range(points):
             i += 2 if i < len(words) and _is_number_word(words[i]) else 1
-        i += {"burst": 1, "cone": 2}.get(kind, 0)
+        i += {"burst": 1, "cone": 2, "spread": 1}.get(kind, 0)
     return [w for w in words[i:] if not _is_number_word(w)
             and w.lower() not in (*_DIST_METRICS, "los", "cover")]
 
@@ -21720,7 +21723,36 @@ _ENT_GROUP_ITERABLE_SUBS = {
 _ENT_GROUP_REJECTING_SUBS = {"add", "rename", "clone", "diff"}
 
 
-_ENT_HP_USAGE = "!ent hp <id> <n | =n | +n | -n | max> [bypass_clamp=yes]"
+_ENT_HP_USAGE = ("!ent hp <id> <n | =n | +n | -n | n% | max> "
+                 "[bypass_clamp=yes]")
+
+
+_PERCENT_WORD = re.compile(r"([+-]?\d+(?:\.\d*)?|[+-]?\.\d+)\s*%")
+
+
+def _percent_of_max(m: Match, e: Any, word: Any,
+                    pool: Optional[str] = None) -> Optional[Fraction]:
+    """What a typed `10%` comes to for unit `e`, exact: that share of the
+    maximum of `pool` (a var; hp when None): max_hp, else its clamp's upper
+    bound, else a `max_<name>` var beside it (#723). None for a word that
+    is no percent."""
+    mo = _PERCENT_WORD.fullmatch(str(word).strip())
+    if mo is None:
+        return None
+    if pool is None or pool == e._vital_var_names()[0]:
+        top: Any = e.max_hp
+        pool = pool or e._vital_var_names()[0]
+    else:
+        spec = m._effective_clamp(e, pool)
+        top = _resolve_clamp_bound(spec.max, e.vars) if spec else None
+        if top is None:
+            head, dot, last = pool.rpartition(".")
+            top = _resolve_clamp_bound(f"{head}{dot}max_{last}", e.vars)
+    if top is None:
+        raise VTTError(f"`{word}` is a share of the maximum, and `{e.id}` "
+                       f"has none for `{pool}` (a clamp's upper bound or a "
+                       f"`max_{pool.rpartition('.')[2]}` var gives one).")
+    return Fraction(mo.group(1)) * Fraction(repr(top)) / 100
 
 
 def _parse_hp_amount(raw: str, resolved: str, e, m,
@@ -21728,7 +21760,8 @@ def _parse_hp_amount(raw: str, resolved: str, e, m,
     """Read `!ent hp`'s amount token. A leading sign makes it a CHANGE (`+5`
     heals, `-5` damages, `-$(expr)` / `+$(expr)` a computed change);
     anything else SETS hp: a bare number, `=n` (the way to set a negative
-    value), a bare `$(expr)`, or `max` (the unit's max_hp). `raw` is the
+    value), a bare `$(expr)`, or `max` (the unit's max_hp). `n%` in any of
+    them is that share of max_hp, rounded by rounding_mode. `raw` is the
     token before $() substitution — `$(expr)` resolving to -5 still sets."""
     tok = raw.strip()
     sign = 0
@@ -21752,6 +21785,10 @@ def _parse_hp_amount(raw: str, resolved: str, e, m,
             tok = tok[1:]
             if tok.startswith("$("):
                 tok = resolve_arg_token(tok, m, self_id)
+    share = _percent_of_max(m, e, tok)
+    if share is not None:
+        n = m.round_by_rule(share)
+        return ("change", sign * n) if sign else ("set", n)
     try:
         try:
             value = int(str(tok).strip())  # exact for any size
@@ -21762,8 +21799,9 @@ def _parse_hp_amount(raw: str, resolved: str, e, m,
             value = int(value)
     except (TypeError, ValueError, OverflowError):
         dice = re.fullmatch(r"([+-]?)(\d*d\d+.*)", str(raw).strip())
-        raise VTTError(f"hp amount must be a whole number, `max`, `=n` or a "
-                       f"signed change like `-5` — got `{raw}`."
+        raise VTTError(f"hp amount must be a whole number, `max`, `=n`, a "
+                       f"share like `50%` or a signed change like `-5` — "
+                       f"got `{raw}`."
                        + (f" `{dice.group(1)}$(roll('{dice.group(2)}'))` "
                           f"rolls it." if dice else ""))
     if sign:
@@ -24416,7 +24454,9 @@ registry.annotate_sub(
     usage=_ENT_HP_USAGE,
     desc=("Set or change HP. A plain number SETS it (`!ent hp hero 20`), as "
           "do `max` (the unit's max_hp) and `=n` (the way to set a negative "
-          "value). A leading sign CHANGES it: `+5` heals, `-5` damages; a "
+          "value). `50%` is that share of max_hp (rounding_mode), set or, "
+          "signed (`-25%`), changed by. "
+          "A leading sign CHANGES it: `+5` heals, `-5` damages; a "
           "computed change is `-$(expr)` / `+$(expr)`, while a bare "
           "`$(expr)` sets. Clamps, var hooks and death apply as for any hp "
           "write; the reply names the final hp when a clamp or a death "
@@ -24433,6 +24473,7 @@ registry.annotate_sub(
     desc=("Deal damage through the damage pipeline (#25): the match's "
           "damage steps run (attacker steps, then defender steps), then "
           "each pool is lowered once and the unit's death is checked. "
+          "The amount may be a share of the pool's maximum: `10%`. "
           "`pool=` picks the var (default: damage_default_pool, the hp "
           "var), `tags=` the component's types, `packet_tags=` the hit's, "
           "`from=` the attacker. `!ent hp` stays a plain write that fires "
@@ -26386,7 +26427,10 @@ _PREVIEW_USAGE = (
     "`cone <x> <y>|<eid> <dir> <length> [half_angle] [end=round|flat] "
     "[origin=cell|edge] [metric=<m>] [from=<eid>]` | "
     "`line <x1> <y1>|<eid> <x2> <y2>|<eid> [width=<n>]` | "
-    "`rect <x1> <y1> <x2> <y2>` | `cells:<...>` words [cover] [los | "
+    "`rect <x1> <y1> <x2> <y2>` | `connected <x> <y>|<eid> [same=<template"
+    "|tag:<filter>|data:<path>>] [edge=yes]` | `spread <x> <y>|<eid> <n> "
+    "[steps=<n>]` | `cells:<...>` words, or several with `minus` / `plus` / "
+    "`and` between them, [cover] [los | "
     "los=<kind>] [min_cover=<n|any>] "
     "[color=<r,g,b|#rrggbb>] [opacity=<0-100>] (`cover`, #647: each "
     "cell's covered share, as tenths digits in text and opacity in "
@@ -26648,14 +26692,29 @@ def _preview_cells(ctx, m, toks: List[str],
     return desc, sorted({(cx, cy) for (cx, cy) in cells if mp.in_bounds(cx, cy)})
 
 
-SHAPE_KINDS = ("burst", "cone", "line", "rect")
+# The two that flood from cell to cell (#690, #660), and their own options:
+# an option word of the other shapes' commands keeps its meaning there
+# (`!tile fill water rect 1 1 3 3 steps=4` writes the tile's `steps`).
+FLOOD_KINDS = ("connected", "spread")
+FLOOD_OPTIONS = {"connected": ("same", "edge"), "spread": ("same", "steps")}
+SHAPE_KINDS = ("burst", "cone", "line", "rect") + FLOOD_KINDS
 SHAPE_OPTIONS = ("from", "end", "origin", "metric", "width", "los",
                  "min_cover")
+# #720: the words between two shapes, read from left to right.
+SHAPE_JOINS = ("minus", "plus", "and")
 SHAPE_HELP = (
     "A shape (#594) is `rect <x1> <y1> <x2> <y2>`, `burst <x> <y>|<eid> "
     "<r> [metric]` (or `burst from=<eid> <r>`: from the whole body), "
     "`cone <x> <y>|<eid> <dir> <length> [half_angle]`, `line <x1> <y1> "
-    "<x2> <y2> [width=<n>]` or `cells:` words; options `los` / "
+    "<x2> <y2> [width=<n>]`, `connected <x> <y>|<eid>` (every cell "
+    "reached from there through cells of the same tile template, or by "
+    "`same=tag:<filter>` / `same=data:<path>`, or through what `los=<kind>` "
+    "lets pass; `edge=yes` adds the cells around that stopped it), "
+    "`spread <x> <y>|<eid> <n> [steps=<n>]` (the n nearest cells reached "
+    "through open ground, `los=move` unless given) or `cells:` words, "
+    "alone or put together from left to right: `burst 5 5 3 minus burst 5 "
+    "5 1` (a ring), `<shape> plus <shape>`, `<shape> and <shape>` (what "
+    "both cover); options `los` / "
     "`los=<kind>` (keep the cells a line of that kind reaches: sight, "
     "move, tag:<filter>, when:<expression> or a line_kinds name), "
     "`min_cover=<n|any>` (the cells the shape covers at least that much, "
@@ -26664,26 +26723,58 @@ SHAPE_HELP = (
 
 def _shape_stray(word: str) -> str:
     """The start of the refusal of an option a shape command doesn't take."""
-    near = difflib.get_close_matches(
-        word.split("=", 1)[0].lower(), [*SHAPE_OPTIONS, "map"], n=1,
-        cutoff=0.6)
+    key = word.split("=", 1)[0].lower()
+    kinds = [k for k, opts in FLOOD_OPTIONS.items() if key in opts]
+    if kinds:
+        return (f"Unexpected `{word}` (`{key}=` goes with "
+                + " and ".join(f"`{k}`" for k in kinds) + ")")
+    near = difflib.get_close_matches(key, [*SHAPE_OPTIONS, "map"], n=1,
+                                     cutoff=0.6)
     return f"Unexpected `{word}`" + (
         f" (did you mean `{near[0]}=`?)" if near else "")
+
+
+class ShapeWords(list):
+    """The words of a combined shape (#720): the first shape's, then `more`,
+    a (join word, words, options) for each that follows."""
+    more: List[Tuple[str, List[str], Dict[str, Any]]] = []
 
 
 def _shape_split(args: List[str]) -> Tuple[List[str], Dict[str, Any],
                                            List[str]]:
     """(the shape's words, its options, the other key=value words) of a
     command's arguments: the option words SHAPE_OPTIONS names, and a bare
-    `los` (sight)."""
+    `los` (sight). Of shapes put together (SHAPE_JOINS) the words are a
+    ShapeWords, each shape with its own options."""
+    cuts = [i for i, a in enumerate(args)
+            if i and a.lower() in SHAPE_JOINS]
+    if not cuts:
+        return _one_shape_split(args)
+    toks, kv, other = _one_shape_split(args[:cuts[0]])
+    out = ShapeWords(toks)
+    out.more = []
+    for i, j in zip(cuts, cuts[1:] + [len(args)]):
+        t, k, o = _one_shape_split(args[i + 1:j])
+        if not t:
+            raise VTTError(f"`{args[i]}` stands between two shapes; the one "
+                           f"after it is missing.")
+        out.more.append((args[i].lower(), t, k))
+        other += o
+    return out, kv, other
+
+
+def _one_shape_split(args: List[str]) -> Tuple[List[str], Dict[str, Any],
+                                               List[str]]:
     toks: List[str] = []
+    own = FLOOD_OPTIONS.get(next(
+        (a.lower() for a in args if "=" not in a), ""), ())
     kv: Dict[str, Any] = {}
     other: List[str] = []
     for a in args:
         if "=" in a and not _is_cells_word(a):
             k, v = a.split("=", 1)
             kl = k.lower()
-            if kl in SHAPE_OPTIONS:
+            if kl in SHAPE_OPTIONS or kl in own:
                 if kl in kv:
                     raise VTTError(f"`{kl}=` is given twice.")
                 kv[kl] = v
@@ -26715,6 +26806,24 @@ def _shape_cells(ctx, m, toks: List[str], kv: Dict[str, Any], mp: "Map", *,
     tail = f" {usage}" if usage else ""
     if not toks:
         raise VTTError(f"Missing the shape. {SHAPE_HELP}{tail}")
+    more = getattr(toks, "more", None)
+    if more:
+        # #720: each shape by itself, then put together from left to right.
+        if shares is not None:
+            raise VTTError("`cover` shows the share of one shape, and this "
+                           "puts several together.")
+        desc, got = "", set()
+        for join, words, opts in [("", list(toks), kv), *more]:
+            d, part = _shape_cells(ctx, m, words, opts, mp,
+                                   keep_voids=keep_voids, pov=pov,
+                                   usage=usage, fog_view=fog_view)
+            if not join:
+                desc, got = d, set(part)
+                continue
+            desc += f" {join} {d}"
+            got = (got - set(part) if join == "minus" else
+                   got | set(part) if join == "plus" else got & set(part))
+        return desc, sorted(got)
     los = kv.get("los")
     if isinstance(los, str):
         if los.strip().lower() in LOS_OFF_WORDS_CMD:
@@ -26774,6 +26883,18 @@ def _shape_cells(ctx, m, toks: List[str], kv: Dict[str, Any], mp: "Map", *,
         return " ".join(toks), sorted(cells, key=lambda c: (c[1], c[0]))
     if head not in SHAPE_KINDS:
         raise VTTError(f"Unknown shape `{toks[0]}`. {SHAPE_HELP}{tail}")
+    if head in FLOOD_KINDS:
+        bad = next((k for k in ("from", "end", "origin", "metric", "width",
+                                "min_cover") if kv.get(k) is not None), None)
+        if bad is not None:
+            raise VTTError(f"A {head} shape takes no `{bad}=` (its options: "
+                           f"los=, " + ", ".join(
+                               f"{k}=" for k in FLOOD_OPTIONS[head]) + ").")
+        if shares is not None:
+            raise VTTError("`cover` shows the share of a burst, cone, line "
+                           "or rect; this shape takes whole cells.")
+        return _flood_shape(ctx, m, toks, kv, los, mp, keep_voids, fog_view,
+                            usage or f"Usage: {_PREVIEW_USAGE}")
     if los is not None and head == "rect":
         raise VTTError("A rect has no centre for `los` to start from: use a "
                        "burst, a cone or a line.")
@@ -26828,6 +26949,81 @@ def _shape_cells(ctx, m, toks: List[str], kv: Dict[str, Any], mp: "Map", *,
 
 
 LOS_OFF_WORDS_CMD = ("false", "off", "no", "none")
+
+
+def _flood_shape(ctx, m, toks: List[str], kv: Dict[str, Any], los: Any,
+                 mp: "Map", keep_voids: bool, fog_view: bool, usage: str
+                 ) -> Tuple[str, List[Tuple[int, int]]]:
+    """The `connected` (#690) and `spread` (#660) shapes: cells_connected()
+    and cells_spread() in the area commands. From a unit's id, its whole
+    body. A preview (`fog_view`) floods what the channel's view sees."""
+    head = toks[0].lower()
+    caster = None
+    if len(toks) > 1 and not _is_number_word(toks[1]):
+        caster = _query_eid(ctx, m, toks[1])
+        e = m.entities[caster]
+        if e.map != mp.name:
+            raise VTTError(f"`{toks[1]}` is on map `{e.map}`, not "
+                           f"`{mp.name}`.")
+        starts, i = m.body_cells(e), 2
+        at = starts[0]
+        where = f"`{m.entity_display_name(e, _query_pov(ctx, m))}`"
+    else:
+        x, y, i = _preview_point(ctx, m, toks, 1, "the point", mp,
+                                 cmd=head, usage=usage)
+        if not (mp.in_rect(x, y) if keep_voids else mp.in_bounds(x, y)):
+            raise OutOfBounds(f"({x},{y}) {mp.off_text(x, y)}")
+        at, starts, where = (x, y), [(x, y)], f"({x},{y})"
+        caster = m.cell_occupant(x, y, mp=mp)
+    counts: Dict[str, Optional[int]] = {"count": None, "steps": None}
+    if head == "spread":
+        if i < len(toks):
+            counts["count"], i = toks[i], i + 1
+        counts["steps"] = kv.get("steps")
+        for k, v in counts.items():
+            if v is None:
+                continue
+            try:
+                counts[k] = int(v)
+            except ValueError:
+                counts[k] = -1
+            if counts[k] < 0:
+                raise VTTError(
+                    ("The number of cells of a `spread`" if k == "count"
+                     else "`steps=`") + f" is a whole number, 0 or more; "
+                    f"got `{v}`.")
+        if counts["count"] is None and counts["steps"] is None:
+            raise VTTError("A `spread` needs how many cells it fills: "
+                           "`spread <x> <y> <n>` (or steps=<n>, how far).")
+    if len(toks) > i:
+        raise VTTError(f"Unexpected `{' '.join(toks[i:])}` in a {head} "
+                       f"shape. {usage}")
+    same = kv.get("same")
+    if head == "connected" and same is None and los is None:
+        same = "template"
+    if head == "spread" and "los" not in kv:
+        los = "move"
+    edge = str(kv.get("edge", "no")).strip().lower()
+    if edge not in ("yes", "on", "true", *LOS_OFF_WORDS_CMD):
+        raise VTTError(f"`edge=` is yes or no, got `{kv['edge']}`.")
+    pov = _view_pov(ctx, m, []) if fog_view else None
+    cells = m.connected_cells(
+        mp, at, starts, same=same, los=los, caster=caster,
+        limit=int(m.rules.get("formula_cell_limit", 100000)),
+        voids=keep_voids, edge=edge not in LOS_OFF_WORDS_CMD,
+        seen=None if pov is None else (
+            lambda x, y: m._fog_terrain_visible(pov, x, y, mp)),
+        what=f"`{head}`", **counts)
+    how = [f"same={same}"] * (same is not None) + (
+        [] if los is None else ["los"] if los is True else [f"los={los}"])
+    desc = (f"area connected to {where}" if head == "connected" else
+            "spread" + (f" of {counts['count']} cell(s)"
+                        if counts["count"] is not None else "")
+            + f" from {where}" + (f" within {counts['steps']} step(s)"
+                                  if counts["steps"] is not None else ""))
+    if head == "spread" and how == ["los=move"]:
+        how = []
+    return desc + (f" ({', '.join(how)})" if how else ""), sorted(cells)
 
 
 def _shape_los(m, mp: "Map", cells: List[Tuple[int, int]],
@@ -26899,14 +27095,19 @@ async def _map_preview(ctx, m, args: List[str], mp: "Map"):
     kv = {a.split("=", 1)[0].lower(): a.split("=", 1)[1] for a in opts}
     # #647: `cover` shows each cell's share of the shape
     covering = any(t.lower() == "cover" for t in toks[1:])
-    toks = [t for i, t in enumerate(toks) if i == 0 or t.lower() != "cover"]
+    if covering:
+        kept = ShapeWords(t for i, t in enumerate(toks)
+                          if i == 0 or t.lower() != "cover")
+        kept.more = getattr(toks, "more", [])
+        toks = kept
     rgb, opacity = _mark_style(m, kv)
     shares: Optional[Dict[Tuple[int, int], float]] = {} if covering else None
     if toks and toks[0].lower() not in SHAPE_KINDS \
             and not _is_cells_word(toks[0]) and not _is_number_word(toks[0]):
         raise VTTError(f"Unknown preview shape `{toks[0]}`. Usage: "
                        f"{_PREVIEW_USAGE}")
-    if covering and toks and _is_cells_word(toks[0]):
+    if covering and toks and not getattr(toks, "more", None) \
+            and _is_cells_word(toks[0]):
         raise VTTError("`cover` shows the share of a burst, cone, line or "
                        "rect; `cells:` words name whole cells.")
     pov = _view_pov(ctx, m, [])
@@ -46879,6 +47080,21 @@ def _amount_arg(raw: str, what: str) -> float:
     return int(v) if v == int(v) else v
 
 
+def _packet_amount(m: Match, kind: str, eid: str, word: str,
+                   tail: List[str]) -> float:
+    """The amount a typed packet deals or heals: a number, or `10%` of the
+    maximum of the pool it goes to, unrounded (the pool's total is, when
+    it is written)."""
+    import damage as _damage
+    if _PERCENT_WORD.fullmatch(word):
+        pool = next((t.split("=", 1)[1] for t in tail
+                     if t.lower().startswith("pool=")), None)
+        share = _percent_of_max(m, m.entities[eid], word,
+                                _damage.resolve_pool(m, pool, kind))
+        return int(share) if share.denominator == 1 else float(share)
+    return _amount_arg(word, "the amount")
+
+
 def _packet_line(m: Match, kind: str, eid: str,
                  res: Dict[str, Any]) -> str:
     """`hero` takes 18 damage and 5 stamina damage (hp 40 → 22)."""
@@ -46911,14 +47127,17 @@ async def _ent_packet(ctx: ReplyContext, m: Match, sub: str,
     eid = _resolve_eid(m, args[1])
     if eid not in m.entities:
         raise NotFound(f"Entity '{eid}' not found.")
-    amount = _amount_arg(args[2], "the amount")
     tail = list(args[3:])
+    amount = _packet_amount(m, kind, eid, args[2], tail)
     spread = next((t for t in tail if t.lower() == "spread"
                    or t.lower().startswith("spread=")), None)
     if spread is not None:
         if kind != "damage":
             raise VTTError("`spread` divides damage across body parts: "
                            "`!ent damage <id> <n> spread[=<mode>]`.")
+        if _PERCENT_WORD.fullmatch(args[2]):
+            amount = _damage._rounded(amount, str(
+                m.rules.get("damage_rounding", "floor")))
         return await _ent_spread(ctx, m, mgr, eid, amount, spread,
                                  [t for t in tail if t is not spread])
     opts, quiet = _packet_kwargs(ctx, m, tail,
@@ -47278,7 +47497,7 @@ async def _packet_root(ctx: ReplyContext, args: List[str],
         dealer = None if args[1] in ("-", "none") else _query_eid(ctx, m,
                                                                   args[1])
         target = _query_eid(ctx, m, args[2])
-        amount = _amount_arg(args[3], "the amount")
+        amount = _packet_amount(m, kind, target, args[3], list(args[4:]))
         opts, _q = _packet_kwargs(ctx, m, list(args[4:]),
                                   ("pool", "tags", "packet_tags"))
         trace: List[Dict[str, Any]] = []

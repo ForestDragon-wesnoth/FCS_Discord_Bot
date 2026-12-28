@@ -29721,6 +29721,132 @@ class Match:
             return v
         return blocks
 
+    def same_cell_test(self, spec: Any, mp: "Map", at: Tuple[int, int],
+                       voids: bool = False) -> Callable[[int, int], bool]:
+        """#690: whether a cell of map `mp` is like the cell `at`, by
+        `spec`: `template` (the same placed template, the map's ground for
+        a bare cell), `tag:<filter>` (its tile's tags match) or
+        `data:<path>` (the same tile data there, both lacking it included;
+        data the view's reader may not read counts as lacking). `voids`
+        takes void cells for a template of their own (the void editors)."""
+        word = str(spec).strip()
+        kind, _sep, val = word.partition(":")
+        kind = kind.strip().lower()
+        if kind == "tag" and val.strip():
+            check_tag_filter(val)
+
+            def tagged(x: int, y: int) -> bool:
+                return mp.in_bounds(x, y) and tag_filter_matches(
+                    self.tile_tags(x, y, mp), val)
+            return tagged
+        missing = object()
+        reader = getattr(self, "_view_reader", None) or VAR_READER.get()
+
+        def template(x: int, y: int) -> Any:
+            if not mp.in_bounds(x, y):
+                return missing
+            cell = mp.tiles.get((x, y))
+            name = cell.get("_template") if isinstance(cell, dict) else None
+            return name if isinstance(name, str) else self.ground_name(mp)
+
+        def data(x: int, y: int) -> Any:
+            cell = mp.tiles.get((x, y))
+            tpl = self.ground_template(mp) if self.from_ground(mp, cell) \
+                else None
+            cur: Any = {**(tpl.data if tpl is not None else {}),
+                        **(cell if isinstance(cell, dict) else {})}
+            if self.data_path_hidden("tile", cur, val, reader):
+                return missing
+            for key in val.split("."):
+                if not isinstance(cur, dict) or key not in cur:
+                    return missing
+                cur = cur[key]
+            return cur
+        if kind == "data" and val.strip():
+            read = data
+        elif word.lower() == "template":
+            read = template
+        else:
+            raise VTTError(f"same= takes `template` (cells of the same tile "
+                           f"template), `tag:<filter>` or `data:<path>`; got "
+                           f"`{word}`.")
+        if not mp.in_bounds(*at):
+            return (lambda x, y: (x, y) in mp.voids) if voids else (
+                lambda x, y: False)
+        want = read(*at)
+
+        def same(x: int, y: int) -> bool:
+            if not mp.in_bounds(x, y):
+                return False
+            got = read(x, y)
+            return got is want or (got is not missing and want is not missing
+                                   and same_value(got, want))
+        return same
+
+    def flood_cells(self, mp: "Map", starts: Iterable[Tuple[int, int]],
+                    passes: Callable[[int, int], bool], limit: int,
+                    count: Optional[int] = None, steps: Optional[int] = None,
+                    edge: bool = False, what: str = "The area"
+                    ) -> List[Tuple[int, int]]:
+        """#690 / #660: the cells reached from `starts` going from a cell to
+        the four beside it through cells `passes` lets through, nearest
+        first (each ring by row); the starts always count. `count` stops at
+        that many cells, a last ring too large for it cut in row order;
+        `steps` at that many steps. `edge` adds the cells around the area
+        that stopped it, corners included (a room's walls)."""
+        def by_row(c: Tuple[int, int]) -> Tuple[int, int]:
+            return (c[1], c[0])
+        ring = sorted(set(starts), key=by_row)
+        seen, out, step = set(ring), [], 0
+        while ring:
+            if count is not None:
+                ring = ring[:max(0, count - len(out))]
+            out += ring
+            if len(out) > limit:
+                raise VTTError(f"{what} would cover more cells than the "
+                               f"formula_cell_limit of {limit}.")
+            if (count is not None and len(out) >= count) or (
+                    steps is not None and step >= steps):
+                break
+            step += 1
+            grown = set()
+            for x, y in ring:
+                for c in ((x, y - 1), (x - 1, y), (x + 1, y), (x, y + 1)):
+                    if c not in seen and mp.in_rect(*c) and passes(*c):
+                        seen.add(c)
+                        grown.add(c)
+            ring = sorted(grown, key=by_row)
+        if edge:
+            around = {(x + dx, y + dy) for x, y in out
+                      for dx in (-1, 0, 1) for dy in (-1, 0, 1)} - set(out)
+            out += sorted((c for c in around if mp.in_bounds(*c)
+                           and not passes(*c)), key=by_row)
+        return out
+
+    def connected_cells(self, mp: "Map", at: Tuple[int, int],
+                        starts: Iterable[Tuple[int, int]], *,
+                        same: Any = None, los: Any = None,
+                        caster: Optional[str] = None, limit: int,
+                        voids: bool = False,
+                        seen: Optional[Callable[[int, int], bool]] = None,
+                        **kw: Any) -> List[Tuple[int, int]]:
+        """The flood behind `cells_connected` / `cells_spread` and the
+        `connected` / `spread` shapes: through the cells like `at`
+        (same_cell_test) and the ones a line of kind `los` crosses
+        (line_blocker), whichever are given; `seen` keeps it to what a view
+        sees."""
+        alike = self.same_cell_test(same, mp, at, voids) \
+            if same is not None else None
+        blocks = self.line_blocker(los, caster, mp) if los is not None \
+            else None
+
+        def passes(x: int, y: int) -> bool:
+            return (mp.in_bounds(x, y) or (voids and alike is not None)) \
+                and (seen is None or seen(x, y)) \
+                and (alike is None or alike(x, y)) \
+                and (blocks is None or not blocks(x, y))
+        return self.flood_cells(mp, starts, passes, limit, **kw)
+
     def los_keep(self, items: List[Any], origin: Tuple[float, float],
                  blocks: Callable[[int, int], bool], mp: "Map",
                  body: Optional[Iterable[Tuple[int, int]]] = None,
