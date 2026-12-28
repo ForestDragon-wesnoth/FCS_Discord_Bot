@@ -6170,7 +6170,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "FAILED`, `CRASHED`) shows under every value; under `none` it is a "
             "private line, shown only to a host reading a channel without "
             "a team view (else held for that host's next command there, as "
-            "say(private=True) is)."
+            "say(private=True) is). A match with a GM channel (`!match bind "
+            "gm`) sends errors there, whatever this says."
         ),
     },
     "formula_function_recursion_limit": {
@@ -7876,6 +7877,20 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "count until it is turned on again. A `!state` board's map "
             "takes one message of its own. Each refresh edits every "
             "message of the board."
+        ),
+    },
+    "board_repost_after": {
+        "default": 0,
+        "schema": {"type": "int", "min": 0},
+        "desc": (
+            "Discord: how many messages may pile up under an auto-updating "
+            "board (`!map`, `!list` and `!state autoupdate`) before its next "
+            "refresh posts it again under them and deletes the old one. "
+            "Every message in the channel counts, the bot's replies too; "
+            "the channel's boards themselves don't. 0 (default) = a board "
+            "stays where it was posted and is edited there. The refresh "
+            "comes with a command that is run on the board's match, so chat "
+            "alone moves nothing; a click on its buttons edits it in place."
         ),
     },
     "autoupdate_reserved_text": {
@@ -13400,15 +13415,15 @@ def _path_resolve(root: Any, path: str) -> Any:
 def hook_output(m: Optional["Match"], kind: str, line: str) -> List[str]:
     """The lines a hook's run prints under the hook_output_lines rule
     (#215): kind `fired` (no result) shows under `all`, `result` under `all`
-    and `with_result`, `error` always (under `none` as a private line,
-    Match.private_lines)."""
+    and `with_result`, `error` always (under `none`, and on a match with a
+    GM channel, as a private line, Match.private_lines)."""
     if kind == "skip":
         # A passive whose condition was false (#461) prints nothing.
         return []
     mode = str((m.rules if m is not None else {}).get(
         "hook_output_lines", "all"))
     if kind == "error":
-        if mode == "none" and m is not None:
+        if m is not None and (mode == "none" or m.gm_channels()):
             return m.private_lines([line])
         return [line]
     if kind == "result":
@@ -29769,7 +29784,8 @@ class Match:
     # ---- channel binding ---------------------------------------------
     def bind_channel(self, channel_key: str,
                      label: Optional[str] = None,
-                     pov: Optional[str] = None) -> bool:
+                     pov: Optional[str] = None,
+                     gm: Optional[bool] = None) -> bool:
         """Bind a channel to this match. Returns True if newly bound,
         False if it was already bound (label/pov still updated). The
         caller (command layer) keeps MatchManager's active_by_channel
@@ -29779,7 +29795,9 @@ class Match:
         filtering: a team string restricts the channel to that team's
         view; the literal "omniscient" (or "") CLEARS the POV back to
         the omniscient default (sees everything). None leaves any
-        existing POV untouched (so a plain re-bind doesn't reset it)."""
+        existing POV untouched (so a plain re-bind doesn't reset it).
+        `gm` makes it the hosts' own channel (#708), which has no team
+        view, or an ordinary one again."""
         if not isinstance(channel_key, str) or not channel_key:
             raise VTTError("channel key must be a non-empty string.")
         newly = channel_key not in self.bound_channels
@@ -29791,8 +29809,19 @@ class Match:
                 meta.pop("pov", None)
             else:
                 meta["pov"] = pov
+        if gm:
+            meta["gm"] = True
+            meta.pop("pov", None)
+            meta.pop("follow", None)
+        elif gm is not None:
+            meta.pop("gm", None)
         self.bound_channels[channel_key] = meta
         return newly
+
+    def gm_channels(self) -> List[str]:
+        """The channels bound as the hosts' own (`!match bind gm`, #708)."""
+        return [ck for ck, meta in self.bound_channels.items()
+                if isinstance(meta, dict) and meta.get("gm")]
 
     def channel_pov(self, channel_key: str) -> Optional[str]:
         """The point-of-view team for a channel, or None for an

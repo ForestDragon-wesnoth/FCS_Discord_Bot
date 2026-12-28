@@ -72586,3 +72586,78 @@ window stays; at (14,5) it is centred on the hero, and an undo of the move
 leaves the window (the hero stands well inside it). The 4x2 wagon is centred
 by its body (columns 40-43). On another map the channel shows that map. The
 wagon that drove off in the fog leaves the window where it was.
+
+SCENARIO 1816 — a GM channel (#708)
+-----------------------------------
+`!match bind gm` makes a channel the hosts' own: requests, private lines,
+hook and watcher errors and secret reminders are posted there when the
+command ends, its boards show private vars, and only hosts' commands run in
+it. An approved request answers in the channel it was asked in.
+HARNESS-ALLOWS-ERRORS.
+
+!match new k K 10 6
+!match use k
+!ent add hero Hero 10 2 2 9 team=red
+!ent add wagon Wagon 10 5 3 4 team=blue footprint_w=2 footprint_h=2
+!ent set_var hero oath "serves the lich"
+!system set default private_vars oath
+!system set default entity_line_format "{name}: {hp}{?oath?} ({oath}){/?}"
+!passive add hero trap on_entity_moved "say('A click.', private=True)"
+!passive add hero broken on_entity_moved "deal_damage(self, entity[self].no_such)"
+!ent move hero 1 right
+?? A click. >> FAILED
+!as channel hosts
+!match bind k gm label=GMs
+?? the GM channel: requests, private lines, errors
+!match channels
+?? [GM channel]
+!match bind pov=red
+?? A GM channel has no team view
+!as channel CLI
+!ent move hero 1 right
+?? Moved >> 📨 to `hosts`: >> 🎲 `!ent move hero 1 right` (cli): >> A click. >> `hero.broken`
+!undo
+?! 📨
+!dry ent move hero 1 right
+?? lines for the hosts
+?! 📨
+!remind secret 1 the bridge falls
+!turn next
+?? 📨 to `hosts` >> 🔒 (hosts) ⏰ Reminder: the bridge falls
+!watch add w "entity[wagon].hp < 5" "deal_damage('wagon', entity[wagon].no_such)"
+!ent hp wagon 3
+?? 📨 to `hosts` >> watcher `w` effect error
+!as player ana
+!ent move hero 1 down
+?? 📨 to `hosts`: >> `!ent move hero 1 down` needs host approval (request `r1`, by ana) >> was sent to the hosts (request `r1`, by ana)
+!as channel hosts
+!list
+?? only its hosts' commands run here
+!as host
+!approve r1
+?? Approved `r1` >> 📨 to `CLI`: >> cli approved `!ent move hero 1 down` (by ana). >> 📨 to `CLI`: >> Moved
+!as channel CLI
+!as player ana
+!ent remove wagon
+!as channel hosts
+!as host
+!deny r2 not yet
+?? 📨 to `CLI`: >> ana: your `!ent remove wagon` (request `r2`) was denied by cli: not yet.
+!ent move hero 1 up
+?? Moved >> A click. >> `hero.broken`
+?! 📨
+?board list
+?? serves the lich
+!match bind gm=off
+?! GM channel
+!as channel CLI
+!ent move hero 1 right
+?? A click. >> FAILED
+!match new gm G 5 5
+!match bind gm
+?? Bound this channel to **G** (`gm`)
+
+Expected: without a GM channel the host's own reply holds the private
+line and the error; with one they go there, under the command that caused
+them. A `!dry` and an undo post nothing. The approved move answers in the
+channel it was asked in, and the hosts read the reply too.

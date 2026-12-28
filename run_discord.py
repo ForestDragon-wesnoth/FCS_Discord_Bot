@@ -250,6 +250,7 @@ class FakeChannel:
         self.messages.append(msg)
         if "💥 Unexpected" in (content or ""):
             self.guild.report(f"crash: {content[:200]}")
+        await self.guild.heard(msg)
         return msg
 
 
@@ -264,6 +265,14 @@ class FakeGuild:
                        for i, r in enumerate(roles)]
         self.channels: Dict[int, FakeChannel] = {}
         self.members: Dict[int, Any] = {}
+        self.listeners: List[Any] = []      # on_message
+
+    async def heard(self, msg: FakeMessage) -> None:
+        """Discord tells the bot of every message, its own ones too."""
+        event = types.SimpleNamespace(id=msg.id, guild=self,
+                                      channel=msg.channel)
+        for func in self.listeners:
+            await func(event)
 
     def channel(self, cid: int) -> FakeChannel:
         if cid not in self.channels:
@@ -295,6 +304,7 @@ class FakeBot:
         self.guilds = guilds
         self.typed: Dict[str, Any] = {}
         self.ready: List[Any] = []
+        self.heard: List[Any] = []
         self.on_error = None
 
     async def application_info(self):
@@ -310,6 +320,8 @@ class FakeBot:
     def add_listener(self, func, name: str) -> None:
         if name == "on_ready":
             self.ready.append(func)
+        elif name == "on_message":
+            self.heard.append(func)
 
     def command(self, name: str, **_kw):
         def register(func):
@@ -416,6 +428,9 @@ class Table:
                              for m in re.findall(r"\broles=(\S+)", ln)
                              for r in m.split(",") if r})
         self.guilds: Dict[str, FakeGuild] = {}
+        self.heard: List[Any] = []          # the adapter's on_message
+        # board_repost_after on the default system (#688), 0 = off.
+        self.repost = self.rnd.choice([0, 0, 1, 4])
         self.guild = self._guild(LOCAL_WORKSPACE)
         self.channel_name = "CLI"
         # A name `!as player` uses reads as a mention of that member in the
@@ -434,6 +449,7 @@ class Table:
         self.workspaces = open_workspaces(self.root)
         self.bot = FakeBot(list(self.guilds.values()))
         adapter.wire_commands(self.bot, self.workspaces)
+        self.heard += self.bot.heard
 
     def report(self, what: str) -> None:
         self.found.append((self.num, _short(self.at), what))
@@ -443,6 +459,7 @@ class Table:
         if key not in self.guilds:
             self.guilds[key] = FakeGuild(
                 len(self.guilds) + 1, f"Server {key}", self.report, self.roles)
+            self.guilds[key].listeners = self.heard
         return self.guilds[key]
 
     @property
@@ -470,6 +487,9 @@ class Table:
 
     async def say(self, channel: FakeChannel, user, text: str) -> None:
         """A message typed in a channel, routed as discord.py routes it."""
+        FakeMessage.count += 1
+        await channel.guild.heard(types.SimpleNamespace(
+            id=FakeMessage.count, channel=channel))
         ctx = FakeContext(channel, user, text)
         func = self.bot.typed.get(ctx.invoked_with.lower())
         if func is not None:
@@ -533,6 +553,9 @@ class Table:
         if self.images:
             await self.say(self.channel, self.host,
                            "!system set default map_render_mode image")
+        if self.repost:
+            await self.say(self.channel, self.host, "!system set default "
+                           f"board_repost_after {self.repost}")
 
     async def _type(self, line: str) -> None:
         text = (run_scenarios.message_text(line)
@@ -558,9 +581,29 @@ class Table:
                     with self.reported("the command"):
                         raise result
         finally:
-            channel.refuses = False
+            refused, channel.refuses = channel.refuses, False
         await self._check_boards()
+        if len(typed) == 1 and not refused:
+            self._check_moved(channel)
         await self._post_boards()
+
+    def _check_moved(self, channel: FakeChannel) -> None:
+        """After a command, no board of its match in the channel has
+        board_repost_after messages under it (#688)."""
+        m = self.mgr.matches.get(self.mgr.active_by_channel.get(channel.key))
+        limit = int(m.rules.get("board_repost_after", 0)) if m else 0
+        entries = [e for e in [adapter._boards.get(channel.key)] + [
+            adapter._roster_boards.get((channel.key, k))
+            for k in ("list", "state")] if e and e["match_id"] == m.id] \
+            if limit else []
+        ids = {x.id for e in entries for x in adapter._entry_messages(e)}
+        for entry in entries:
+            last = max(x.id for x in adapter._entry_messages(entry))
+            under = [x for x in channel.messages
+                     if x.id > last and x.id not in ids]
+            if len(under) >= limit:
+                self.report(f"{len(under)} messages under a board "
+                            f"(board_repost_after {limit})")
 
     async def _post_boards(self) -> None:
         """A channel with boards for each match that has none yet."""
@@ -842,6 +885,10 @@ class Table:
             if now.shows() != message.shows():
                 self.report(f"the {kind} board of `{mid}` is out of date "
                             f"(message {i + 1})")
+        for message in messages:
+            if message not in message.channel.messages:
+                self.report(f"the {kind} board of `{mid}` names a deleted "
+                            f"message")
 
 
 # --- The run ----------------------------------------------------------------

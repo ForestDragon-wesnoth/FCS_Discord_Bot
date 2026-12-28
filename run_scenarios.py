@@ -157,6 +157,10 @@ class _Ctx:
         team's channel), printed in the transcript with its channel."""
         self.out.append(f"📨 to `{channel_key}`:\n{text}")
 
+    def in_channel(self, channel_key: str):
+        """This identity answering in another channel (#708)."""
+        return _OtherChannel(self, channel_key)
+
     async def offer_suggestions(self, question: str, name: str,
                                 choices) -> None:
         """W20: a near-miss name's corrected commands; `?pick <name>` on a
@@ -200,6 +204,19 @@ class _Ctx:
         self.choice_offer = ("actions", eid, list(names),
                              getattr(m, "id", None))
         self.out.append("▶ buttons: " + " / ".join(f"`{n}`" for n in names))
+
+
+class _OtherChannel:
+    """`ctx` whose replies go to another channel, printed as posts there."""
+
+    def __init__(self, ctx: "_Ctx", channel_key: str) -> None:
+        self._ctx, self.channel_key = ctx, channel_key
+
+    async def send(self, message: str) -> None:
+        await self._ctx.post_to_channel(self.channel_key, message)
+
+    def __getattr__(self, name):
+        return getattr(self._ctx, name)
 
 
 def _interpret_escapes(raw: str) -> str:

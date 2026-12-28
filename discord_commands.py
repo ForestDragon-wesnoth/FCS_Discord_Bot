@@ -2,6 +2,8 @@
 
 # discord_commands.py
 from typing import Any, List, Dict, Optional, Tuple
+import asyncio
+import contextlib
 import discord
 from discord.ext import commands
 from logic import MatchManager, Workspaces
@@ -413,32 +415,8 @@ class DiscordCtxWrapper:
         if not on:
             _boards.pop(self.channel_key, None)
             return "🗺️ Auto-update board OFF for this channel."
-        import io
-        msg = None
-        engaged = False
-        kind = "map"
-        # Image board when the match's render mode is `image` (and Pillow is
-        # available); otherwise the ASCII board. Falls back to text on failure.
-        if m.map_render_mode_now() == "image":
-            try:
-                header, data, engaged, said = await _board_image(
-                    m, self.channel_key, self._mgr)
-                view = _board_view(m, self.channel_key, self._mgr, engaged)
-                file = discord.File(io.BytesIO(data), filename=f"{m.id}.png",
-                                    description=said)
-                msg = await self._ctx.send(header or "🗺️", file=file, view=view) \
-                    if view else await self._ctx.send(header or "🗺️", file=file)
-                kind = "image"
-            except Exception:
-                msg = None
-        if msg is None:
-            text, engaged = _board_render(m, self.channel_key)
-            view = _board_view(m, self.channel_key, self._mgr, engaged)
-            try:
-                msg = await self._ctx.send(text, view=view) if view \
-                    else await self._ctx.send(text)
-            except Exception:
-                msg = await self._post(text)
+        msg, engaged, kind = await _post_board(
+            self._ctx.send, m, self.channel_key, self._mgr)
         if msg is None:
             return "❌ The map board couldn't be posted here."
         old = _boards.get(self.channel_key)
@@ -482,18 +460,9 @@ class DiscordCtxWrapper:
                 old, f"📋 This {kind} board was replaced by the one below.")
         contents = _roster_contents(self._mgr, m, self.channel_key, kind,
                                     slots)
-        msgs = []
-        for content in contents:
-            msg = await self._post(content if content is not None else "🗺️")
-            if msg is None:
-                for posted in msgs:
-                    try:
-                        await posted.delete()
-                    except Exception:
-                        pass
-                return (f"❌ The {kind} board couldn't post its messages "
-                        f"here.")
-            msgs.append(msg)
+        msgs = await _post_roster(self._post, contents)
+        if msgs is None:
+            return f"❌ The {kind} board couldn't post its messages here."
         entry = {"messages": msgs, "kind": kind, "match_id": m.id,
                  "workspace": getattr(self._mgr, "guild_key", None),
                  "shown": [c if c is not None else _MAP_SLOT
@@ -541,7 +510,6 @@ class DiscordCtxWrapper:
         viewport = m.resolve_viewport(self.channel_key, enabled=enabled,
                                       mp=mp, pov=pov)
         try:
-            import asyncio
             # Build the scene HERE (it reads the match) and only draw pixels
             # in the worker thread — see sprite_render.scene_for_png.
             scene, cell = scene_for_png(m, pov_team=pov, viewport=viewport,
@@ -577,11 +545,29 @@ class DiscordCtxWrapper:
         await self._post(text, file=discord.File(
             buf, filename=f"{name}.png", description=f"Picture {name}"))
 
-    async def send_approval(self, req: dict):
-        """Post an approval request with clickable Approve/Deny buttons.
-        Falls back to a plain text prompt if the discord UI components
-        aren't available. Called by the dispatcher when a non-host's
-        command is queued (see CommandRegistry.run)."""
+    def in_channel(self, channel_key: str):
+        """This caller's adapter on another channel of the server (#708: an
+        approved command's replies go where it was asked), None when the
+        bot can't find it."""
+        channel = self._channel_of(channel_key)
+        if channel is None:
+            return None
+        there = DiscordCtxWrapper.__new__(type(self))
+        there.__dict__.update(self.__dict__)
+        there._ctx, there.channel_key = channel, channel_key
+        there._sent, there._dropped, there._output = 0, 0, []
+        return there
+
+    async def send_approval(self, req: dict,
+                            channel_key: Optional[str] = None) -> bool:
+        """Post an approval request with clickable Approve/Deny buttons,
+        here or in the GM channel `channel_key` (#708); whether it was
+        posted. Falls back to a plain text prompt if the discord UI
+        components aren't available. Called by the dispatcher when a
+        non-host's command is queued (see CommandRegistry.run)."""
+        if channel_key is not None and channel_key != self.channel_key:
+            there = self.in_channel(channel_key)
+            return there is not None and await there.send_approval(req)
         cmd = _shown_cmd(req["name"], vtt_commands.kept_words(req["args"], req))
         text = (
             f"🕓 **{req['user_name']}** requests `{cmd}`"
@@ -597,12 +583,12 @@ class DiscordCtxWrapper:
             view = _ApprovalView(req, self._mgr, self.channel_key,
                                  timeout=float(limit) if limit else 600.0)
             view.message = await self._ctx.send(text, view=view)
+            return True
         except Exception:
             # No UI support (older discord.py) — text prompt + commands.
-            await self._post(
+            return await self._post(
                 text + f"\nUse `!approve {req['id']}` or `!deny {req['id']}`."
-            )
-
+            ) is not None
 
     async def offer_confirm(self, m, question: str, name: str,
                             args: list, stamp=None) -> None:
@@ -975,6 +961,12 @@ class _ApprovalView(discord.ui.View):
             f"🚫 {interaction.user.display_name} denied `{cmd}` "
             f"(by {req['user_name']})."
         )
+        ictx = _InteractionCtx(interaction, self._mgr)
+        asked_in = req.get("channel_key")
+        if asked_in and asked_in != ictx.channel_key:
+            # Denied in the GM channel (#708): the requester's reads it.
+            await ictx.post_to_channel(asked_in, vtt_commands._deny_line(
+                req, ictx.user_name, ""))
         await self._disable(interaction)
 
     async def _disable(self, interaction):
@@ -1898,7 +1890,6 @@ async def _board_image(m, channel_key: str, mgr=None, kind: str = "map"):
     None) for an IMAGE board: the same
     POV + viewport as the text board, rendered to a PNG via sprite_render.
     Raises if Pillow is unavailable (caller falls back to a text board)."""
-    import asyncio
     from sprite_render import scene_for_png, render_scene_png
     pov = m.channel_pov(channel_key)
     vmode = str(m.rules.get("viewport_mode", "auto"))
@@ -1933,6 +1924,162 @@ def _board_header(m, mp, viewport, pov=None) -> str:
     return ("🗺️ " + " · ".join(bits)) if bits else ""
 
 
+# Channels a board is being posted in: its own message isn't chat (#688).
+_POSTING: Dict[str, int] = {}
+
+
+@contextlib.contextmanager
+def _posting_board(channel_key: str):
+    _POSTING[channel_key] = _POSTING.get(channel_key, 0) + 1
+    try:
+        yield
+    finally:
+        _POSTING[channel_key] -= 1
+        if not _POSTING[channel_key]:
+            del _POSTING[channel_key]
+
+
+def _entry_messages(entry: Dict[str, Any]) -> list:
+    return entry["messages"] if "messages" in entry else [entry["message"]]
+
+
+async def count_message(message) -> None:
+    """A message was posted (discord.py's on_message, the bot's own ones
+    included): the boards above it count it, for board_repost_after."""
+    if not _boards and not _roster_boards:
+        return
+    guild, channel = message.guild, message.channel
+    ck = f"{getattr(guild, 'id', 'DM')}:{channel.id}"
+    entries = [e for e in (_boards.get(ck), _roster_boards.get((ck, "list")),
+                           _roster_boards.get((ck, "state"))) if e]
+    if not entries or ck in _POSTING:
+        return
+    boards = {x.id for e in entries for x in _entry_messages(e)}
+    if message.id in boards:
+        return
+    for e in entries:
+        if message.id > max(x.id for x in _entry_messages(e)):
+            e["under"] = e.get("under", 0) + 1
+
+
+async def _post_board(send, m, channel_key: str, mgr: MatchManager):
+    """Post a map board through `send`: (the message or None, whether its
+    viewport is engaged, `image` or `map`). An image when the match's render
+    mode is `image` (and Pillow is there), else the text board."""
+    import io
+    with _posting_board(channel_key), _board_reader(m, channel_key):
+        if m.map_render_mode_now() == "image":
+            try:
+                header, data, engaged, said = await _board_image(
+                    m, channel_key, mgr)
+                view = _board_view(m, channel_key, mgr, engaged)
+                file = discord.File(io.BytesIO(data), filename=f"{m.id}.png",
+                                    description=said)
+                return (await send(header or "🗺️", file=file,
+                                   **({"view": view} if view else {})),
+                        engaged, "image")
+            except Exception:
+                pass        # a text board
+        text, engaged = _board_render(m, channel_key)
+        view = _board_view(m, channel_key, mgr, engaged)
+        try:
+            return (await send(text, **({"view": view} if view else {})),
+                    engaged, "map")
+        except Exception:
+            return None, engaged, "map"
+
+
+async def _post_roster(send, contents) -> Optional[list]:
+    """Post a roster board's messages through `send` (None for one it can't
+    post): all of them, or none and None."""
+    msgs = []
+    for content in contents:
+        msg = await send(content if content is not None else "🗺️")
+        if msg is None:
+            await _delete_messages(msgs)
+            return None
+        msgs.append(msg)
+    return msgs
+
+
+async def _delete_messages(messages, note: str = "") -> None:
+    """Delete a board's messages; one Discord won't delete says `note`."""
+    for msg in messages:
+        try:
+            await msg.delete()
+        except Exception:
+            if note:
+                try:
+                    await msg.edit(content=note, attachments=[], view=None)
+                except Exception:
+                    pass
+
+
+async def _board_moved(entry: Dict[str, Any], m, channel_key: str,
+                       mgr: MatchManager) -> bool:
+    """#688: post a board that board_repost_after messages have piled up on
+    again under them, and delete the old one. Whether it moved (it is then
+    up to date but for a state board's map). A channel that takes no post
+    leaves it where it is."""
+    limit = int(m.rules.get("board_repost_after", 0) or 0)
+    if limit <= 0 or entry.get("under", 0) < limit:
+        return False
+    old = _entry_messages(entry)
+    channel = old[0].channel
+    kind = entry.get("kind", "map")
+
+    async def send(*args, **kwargs):
+        try:
+            return await channel.send(*args, **kwargs)
+        except discord.HTTPException:
+            return None
+    if "message" in entry:
+        msg, _engaged, _kind = await _post_board(send, m, channel_key, mgr)
+        msgs = [msg]
+    else:
+        contents = _roster_contents(mgr, m, channel_key, kind, len(old))
+        with _posting_board(channel_key):
+            msgs = await _post_roster(send, contents)
+    if not msgs or msgs[0] is None:
+        return False
+    if _board_entry(channel_key, kind) is not entry:
+        # Turned off or on again meanwhile: the live board has its own.
+        await _delete_messages(msgs, "⬇️ This board was replaced.")
+        return True
+    if "message" in entry:
+        entry["message"] = msgs[0]
+    else:
+        entry["messages"] = msgs
+        entry["shown"] = [c if c is not None else _MAP_SLOT
+                          for c in contents]
+    entry["under"] = 0
+    await _delete_messages(old, "⬇️ This board moved below.")
+    return True
+
+
+@contextlib.contextmanager
+def _board_reader(m, channel_key: str):
+    """Draw a board as its channel's players read it, whoever turned it on
+    or refreshed it: a board refreshes outside any command and everyone in
+    the channel reads it, so a private var (a unit's `legend` label) stays
+    off it (L50; L51: a channel without a team view read as a host). The GM
+    channel's (#708) reads as a host does. A drawing is a read: the formulas
+    it reads (look conditions, visibility rules, colour formulas) may not
+    write (L70: a look condition's write landed after the command's commit
+    and journal)."""
+    from logic import VAR_READER, VarReader
+    from formula import READ_ONLY_EVAL
+    token = VAR_READER.set(
+        None if channel_key in m.gm_channels()
+        else VarReader(team=m.channel_pov(channel_key), host=False))
+    rtoken = READ_ONLY_EVAL.set("map")
+    try:
+        yield
+    finally:
+        READ_ONLY_EVAL.reset(rtoken)
+        VAR_READER.reset(token)
+
+
 async def _apply_board(message, m, channel_key: str, mgr: MatchManager,
                        kind: str = "map") -> bool:
     """Edit an existing board `message` to the current view, honoring the
@@ -1940,47 +2087,25 @@ async def _apply_board(message, m, channel_key: str, mgr: MatchManager,
     Returns whether the viewport is engaged. Image mode falls back to text if
     rendering fails (e.g. Pillow missing). Raises only on the edit itself."""
     import io
-    # A board refreshes outside any command and everyone in its channel
-    # reads it: it reads as that channel's players do (the channel's team,
-    # or none), so a private var (a unit's `legend` label) stays off it
-    # (L50; L51: a channel without a team view read as a host).
-    import logic as _logic
-    pov = m.channel_pov(channel_key)
-    token = _logic.VAR_READER.set(_logic.VarReader(team=pov, host=False))
-    # A refresh is a read: the formulas it reads (look conditions,
-    # visibility rules, colour formulas) may not write (L70: a look
-    # condition's write landed after the command's commit and journal).
-    from formula import READ_ONLY_EVAL
-    rtoken = READ_ONLY_EVAL.set("map")
-    try:
-        return await _apply_board_as_reader(message, m, channel_key, mgr, io,
-                                            kind)
-    finally:
-        READ_ONLY_EVAL.reset(rtoken)
-        _logic.VAR_READER.reset(token)
-
-
-async def _apply_board_as_reader(message, m, channel_key: str,
-                                 mgr: MatchManager, io,
-                                 kind: str = "map") -> bool:
-    if m.map_render_mode_now() == "image":
-        try:
-            header, data, engaged, said = await _board_image(
-                m, channel_key, mgr, kind)
-            view = _board_view(m, channel_key, mgr, engaged, kind)
-            await message.edit(
-                content=(header or None),
-                attachments=[discord.File(io.BytesIO(data),
-                                          filename=f"{m.id}.png",
-                                          description=said)],
-                view=view)
-            return engaged
-        except Exception:
-            pass  # fall through to a text board
-    text, engaged = _board_render(m, channel_key, kind)
-    view = _board_view(m, channel_key, mgr, engaged, kind)
-    await message.edit(content=text, attachments=[], view=view)
-    return engaged
+    with _board_reader(m, channel_key):
+        if m.map_render_mode_now() == "image":
+            try:
+                header, data, engaged, said = await _board_image(
+                    m, channel_key, mgr, kind)
+                view = _board_view(m, channel_key, mgr, engaged, kind)
+                await message.edit(
+                    content=(header or None),
+                    attachments=[discord.File(io.BytesIO(data),
+                                              filename=f"{m.id}.png",
+                                              description=said)],
+                    view=view)
+                return engaged
+            except Exception:
+                pass  # fall through to a text board
+        text, engaged = _board_render(m, channel_key, kind)
+        view = _board_view(m, channel_key, mgr, engaged, kind)
+        await message.edit(content=text, attachments=[], view=view)
+        return engaged
 
 
 def _pan_step(m, axis_dim: int) -> int:
@@ -2276,9 +2401,15 @@ async def _refresh_boards(mgr: MatchManager, match_id: Optional[str]) -> None:
             await _retire_board(ck, entry, match_id)
             continue
         try:
-            await _apply_board(entry["message"], m, ck, mgr)
+            # One at a time: a second command's refresh waits for the board
+            # to have moved (#688).
+            async with entry.setdefault("lock", asyncio.Lock()):
+                if _boards.get(ck) is entry \
+                        and not await _board_moved(entry, m, ck, mgr):
+                    await _apply_board(entry["message"], m, ck, mgr)
         except Exception:
-            _boards.pop(ck, None)
+            if _boards.get(ck) is entry:
+                _boards.pop(ck, None)
     for rk, entry in rosters:
         if not due(entry):
             continue
@@ -2291,9 +2422,13 @@ async def _refresh_boards(mgr: MatchManager, match_id: Optional[str]) -> None:
             await _retire_roster_board(rk, entry, match_id)
             continue
         try:
-            await _apply_roster_board(entry, m, rk[0], mgr)
+            async with entry.setdefault("lock", asyncio.Lock()):
+                if _roster_boards.get(rk) is entry:
+                    await _board_moved(entry, m, rk[0], mgr)
+                    await _apply_roster_board(entry, m, rk[0], mgr)
         except Exception:
-            _roster_boards.pop(rk, None)
+            if _roster_boards.get(rk) is entry:
+                _roster_boards.pop(rk, None)
 
 
 def _roster_contents(mgr: MatchManager, m, channel_key: str, kind: str,
@@ -2406,6 +2541,7 @@ def wire_commands(bot: commands.Bot, workspaces: Workspaces):
         workspaces.owner_ids = ids
 
     bot.add_listener(_load_owners, "on_ready")
+    bot.add_listener(count_message, "on_message")
 
     async def _label_servers():
         # Each server folder gets a file naming its server (the folder is

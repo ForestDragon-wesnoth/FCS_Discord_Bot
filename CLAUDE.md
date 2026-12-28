@@ -662,7 +662,9 @@ back, load the schema with `ToolSearch` before calling
   `offer_choice` / `offer_actions` (#633), `offer_editor` (`!edit`, #735),
   `post_picture` (`!sprite show`, #698),
   `retire_server_boards`, `post_to_channel` (a post to another channel of
-  the server: a reaction window, §7.23). The Discord adapter also routes `!<alias>`
+  the server: a reaction window, §7.23), `send_approval` (a request with
+  its buttons, `channel_key=` in the GM channel, §7.14), `in_channel` (this
+  ctx posting elsewhere). The Discord adapter also routes `!<alias>`
   through `on_command_error`, never pings (`AllowedMentions.none()`),
   splits long replies fence-aware (`vtt_commands.split_message`, at
   `MESSAGE_LIMIT`), and retires a board whose channel was unbound. A button click is answered first

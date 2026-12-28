@@ -1254,7 +1254,8 @@ class CommandRegistry:
 
     def _gate_decision(self, name: str, args: List[str],
                        ctx: ReplyContext, mgr: MatchManager) -> str:
-        """Return one of: 'allow', 'queue', 'reject_owner', 'reject_host'.
+        """Return one of: 'allow', 'queue', 'reject_owner', 'reject_host',
+        'reject_gm' (a player typing in the hosts' own channel, #708).
         The gate only engages when there's an active match AND the surface
         carries a user identity."""
         mid = mgr.active_by_channel.get(ctx.channel_key)
@@ -1288,6 +1289,9 @@ class CommandRegistry:
             # Identity-less surface (shouldn't happen for our contexts) —
             # don't gate, preserving pre-host-system behavior.
             return "allow"
+        if ctx.channel_key in m.gm_channels() and not ctx_is_admin(ctx) \
+                and not caller_hosts(ctx, m) and name != "as":
+            return "reject_gm"
         access = self._effective_access(name, args, m, user,
                                         ctx_role_ids(ctx))
         if access == "all":
@@ -1364,16 +1368,32 @@ class CommandRegistry:
             req["counts_from"] = _undo_stamp(m, undone[0])
         req["note"] = takes
         sender = getattr(ctx, "send_approval", None)
-        if callable(sender):
-            return await sender(req)
         cmd = _request_cmd(req)
         limit = m.request_expiry()
-        await ctx.send(
-            f"🕓 `{cmd}`{takes} needs host approval (request `{req['id']}`, by "
-            f"{req['user_name']}). A host can `!approve {req['id']}` or "
-            f"`!deny {req['id']}`"
-            + (f" within {_span_text(limit)}." if limit is not None else ".")
-        )
+        within = f" within {_span_text(limit)}" if limit is not None else ""
+        asks = (f"🕓 `{cmd}`{takes} needs host approval (request "
+                f"`{req['id']}`, by {req['user_name']}). A host can "
+                f"`!approve {req['id']}` or `!deny {req['id']}`{within}.")
+        poster = getattr(ctx, "post_to_channel", None)
+        gms = m.gm_channels()
+        if gms and (callable(sender) or callable(poster)):
+            # #708: the hosts answer it in their own channel; the player's
+            # reads that it was sent.
+            sent = False
+            for ck in gms:
+                if callable(sender):
+                    sent = bool(await sender(req, channel_key=ck)) or sent
+                else:
+                    await poster(ck, asks)
+                    sent = True
+            if sent:
+                return await ctx.send(
+                    f"🕓 `{cmd}`{takes} was sent to the hosts (request "
+                    f"`{req['id']}`, by {req['user_name']}); they can answer "
+                    f"it{within}. `!cancel {req['id']}` takes it back.")
+        if callable(sender):
+            return await sender(req)
+        await ctx.send(asks)
 
     async def run(self, name: str, args: List[str], ctx: ReplyContext, mgr: MatchManager):
         # One command at a time per manager. On Discord every message is its
@@ -1536,6 +1556,7 @@ class CommandRegistry:
             await _flush_formula_log(ctx)
             if outer:
                 await _post_window_elsewhere(ctx, mgr)
+                await _post_to_gm(ctx, mgr)
             if tags_token is not None:
                 warn = _vocabulary_warning(mgr, ctx, STORED_TAGS.get() or {})
                 if warn:
@@ -1577,8 +1598,12 @@ class CommandRegistry:
         # say(private=True) lines (#215) show in this reply only when its
         # caller is a host reading a channel without a team view.
         mid = mgr.active_by_channel.get(ctx.channel_key)
+        # A match with a GM channel (#708) sends them there, so another
+        # channel's reply holds none.
+        gms = mgr.matches[mid].gm_channels() if mid in mgr.matches else []
         host_view = (mid in mgr.matches
-                     and _var_reader(ctx, mgr, mid) is None)
+                     and _var_reader(ctx, mgr, mid) is None
+                     and (not gms or ctx.channel_key in gms))
         token = SAY_HOST_VIEW.set(bool(host_view))
         # Whose `me` (#400): the requester of an approved command, else the
         # caller (a held command's and a replayed entry's ctx is theirs).
@@ -1676,6 +1701,10 @@ class CommandRegistry:
             return
         if gate == "reject_host":
             await refuse(ctx, "❌ Only a host can do that.")
+            return
+        if gate == "reject_gm":
+            await refuse(ctx, "❌ This is the match's GM channel: only its "
+                              "hosts' commands run here.")
             return
         # A paused table: non-hosts' state-changing commands are refused
         # (not queued — the table is on a break), and with
@@ -1966,7 +1995,9 @@ class CommandRegistry:
         # read), part of that command's undo step.
         hm = (mgr.matches.get(pre_active_mid)
               if pre_active_mid and name.lower() != "as" else None)
-        if hm is not None and (hm.held_reminders or hm.held_says) \
+        if hm is not None and hm.gm_channels():
+            _to_gm(mgr, ctx, hm, name, args)
+        elif hm is not None and (hm.held_reminders or hm.held_says) \
                 and _acts_as_host(ctx, hm) and _view_pov(ctx, hm, []) is None:
             held, hm.held_reminders = hm.held_reminders, []
             says, hm.held_says = hm.held_says, []
@@ -2127,6 +2158,12 @@ class CommandRegistry:
                             await _flush_formula_log(ctx)
                         finally:
                             FORMULA_TEXT_HIDDEN.reset(hide_tok)
+        # What the settling and the watchers held for the GM channel.
+        for gm_match in mgr.matches.values():
+            if (gm_match.held_says or gm_match.held_reminders) \
+                    and gm_match.gm_channels():
+                _to_gm(mgr, ctx, gm_match, name, args)
+                post_state = None
         if jpre is not None:
             _journal_command(mgr, ctx, jm, pre_active_mid, name, typed,
                              typed_args, jpre, jrng, jmine,
@@ -8419,10 +8456,16 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         label = None
         pov = None
         follow = None
+        gm = None
         positional = []
         for a in args[1:]:
             if a.startswith("label="):
                 label = a[len("label="):]
+            elif a.lower() in ("gm", "gm=on", "gm=off") \
+                    and a not in mgr.matches:
+                # #708: the hosts' own channel (a match named `gm` keeps
+                # its id).
+                gm = a.lower() != "gm=off"
             elif a.startswith("follow="):
                 # #634: follow=team moves the binding with its team's
                 # units to another match; follow=off keeps it here
@@ -8451,7 +8494,12 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         require_target_host(ctx, m, "bind a channel to it")
         if pov is not None and _open_view(m, pov):
             pov = "omniscient"
-        newly = m.bind_channel(ctx.channel_key, label=label, pov=pov)
+        if pov not in (None, "", "omniscient") and (
+                gm or (gm is None and ctx.channel_key in m.gm_channels())):
+            return await refuse(ctx,
+                "❌ A GM channel has no team view: `!match bind gm=off "
+                f"pov={pov}` makes it a team's channel.")
+        newly = m.bind_channel(ctx.channel_key, label=label, pov=pov, gm=gm)
         if follow is not None:
             meta = m.bound_channels[ctx.channel_key]
             if follow == "default":
@@ -8466,7 +8514,11 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             bits.append(f"label '{label}'")
         # A binding keeps the view it had when none is given.
         eff = m.channel_pov(ctx.channel_key)
-        if pov is not None or eff:
+        if ctx.channel_key in m.gm_channels():
+            bits.append("the GM channel: requests, private lines, errors "
+                        "and secret reminders come here, and only hosts' "
+                        "commands run here")
+        elif pov is not None or eff:
             bits.append((f"POV {eff}" if eff else "POV omniscient")
                         + (", as before" if pov is None else ""))
         tail = f" ({', '.join(bits)})" if bits else ""
@@ -8511,6 +8563,8 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             here = " ← here" if ch == ctx.channel_key else ""
             lab = f" — '{label}'" if label else ""
             povtag = f" [POV: {pov}]" if (pov and pov != "omniscient") else " [POV: omniscient]"
+            if meta.get("gm"):
+                povtag = " [GM channel]"
             fol = (" (follows its team)" if _binding_follows(m, meta)
                    else "")
             lines.append(f"- `{ch}`{lab}{povtag}{fol}{here}")
@@ -8996,7 +9050,7 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "match", "bind",
-    usage="!match bind [<id>] [label=<text>] [pov=<team|omniscient>] [follow=team|off|default]",
+    usage="!match bind [<id>] [gm|gm=off] [label=<text>] [pov=<team|omniscient>] [follow=team|off|default]",
     desc=(
         "`follow=team` (#634) moves the binding with its view's team: "
         "once the team has no living unit left in this match and living "
@@ -18471,6 +18525,21 @@ class _RequesterChannelCtx:
         return getattr(self._inner, name)
 
 
+class _BothChannelsCtx:
+    """A run whose text goes to two channels (#708): `there`, which also
+    gets its menus and images, and the GM channel it was approved in."""
+
+    def __init__(self, there: ReplyContext, here: ReplyContext):
+        self._there, self._here = there, here
+
+    async def send(self, message: str) -> None:
+        await self._there.send(message)
+        await self._here.send(message)
+
+    def __getattr__(self, name):
+        return getattr(self._there, name)
+
+
 _NOTHING_TO_UNDO = (
     "Nothing to undo: no command autosave is kept (`!history list` shows what "
     "is; `!help undo` the forms).")
@@ -18539,6 +18608,18 @@ async def run_approved_request(req: dict, ctx: ReplyContext,
                        f"{undone[0]}, and it counts back from the newest: it "
                        f"would undo something else, so it doesn't run.")
         return
+    said_in = None
+    if m is not None and ch != ctx.channel_key \
+            and ctx.channel_key in m.gm_channels():
+        # #708: approved in the GM channel, its replies, menus and images
+        # go to the channel it was asked in; the hosts read the text too.
+        go_there = getattr(ctx, "in_channel", None)
+        said_in = go_there(ch) if callable(go_there) else None
+        if said_in is not None:
+            await said_in.send(f"✅ {ctx_user_name(ctx) or 'A host'} approved "
+                               f"`{_request_cmd(req)}` (by "
+                               f"{req.get('user_name')}).")
+            ctx = _BothChannelsCtx(said_in, ctx)
     # The approver's authority in the requester's channel, credited to the
     # requester, the approver named beside it (L58, user call).
     run_ctx = _RequesterChannelCtx(ctx, ch, req.get("user_name")
@@ -18563,6 +18644,9 @@ async def run_approved_request(req: dict, ctx: ReplyContext,
                 await registry.run(req["name"],
                                    kept_words(req["args"], req), run_ctx, mgr)
     finally:
+        flush = getattr(said_in, "flush_dropped", None)
+        if callable(flush):
+            await flush()
         APPROVED_REQUEST.reset(ar_token)
         APPROVED_BY.reset(ab_token)
         _RUN_DEPTH.reset(depth)
@@ -26920,6 +27004,45 @@ async def _follow_team_bindings(ctx: ReplyContext,
             posts.append((ck, dest.id, line))
 
 
+def _to_gm(mgr: MatchManager, ctx: ReplyContext, m: "Match", name: str,
+           args: List[str]) -> None:
+    """Queue what match `m` holds for its hosts (secret reminders, private
+    lines, hook and watcher errors) for its GM channels (#708), posted when
+    the command ends."""
+    lines = [m.reminder_line(r) for r in m.held_reminders] + m.held_says
+    if not lines:
+        return
+    m.held_reminders, m.held_says = [], []
+    posts = getattr(mgr, "_gm_posts", None)
+    if posts is None:
+        posts = mgr._gm_posts = []
+    who = ctx_user_name(ctx) if ctx_user(ctx) else None
+    posts.append((m.id, f"🎲 `{_command_label(name, args)}`"
+                        + (f" ({who})" if who else "") + ":", lines))
+
+
+async def _post_to_gm(ctx: ReplyContext, mgr: MatchManager) -> None:
+    """Post what this command queued for the GM channels (_to_gm): in the
+    reply where the command ran in one, else through `post_to_channel`."""
+    posts = getattr(mgr, "_gm_posts", None)
+    if not posts:
+        return
+    mgr._gm_posts = []
+    poster = getattr(ctx, "post_to_channel", None)
+    for mid, head, lines in posts:
+        m = mgr.matches.get(mid)
+        for ck in (m.gm_channels() if m is not None else ()):
+            at = _ChannelCtx(ctx, ck)
+            # A GM channel looking at another match names this one.
+            where = (f"**{m.name}** (`{mid}`) "
+                     if mgr.active_by_channel.get(ck) != mid else "")
+            if ck == ctx.channel_key:
+                await ctx.send("\n".join(lines))
+            elif poster is not None:
+                await poster(ck, _filter_unit_lines(
+                    "\n".join([where + head] + lines), at, mgr))
+
+
 async def _post_window_elsewhere(ctx: ReplyContext, mgr: MatchManager
                                  ) -> None:
     """Post the reaction windows this command opened to the team channels
@@ -30496,11 +30619,16 @@ def autoupdate_board_text(mgr: MatchManager, m: "Match", channel_key: str,
     is a message of its own, which the surface adds): the summary for a
     state board, then the roster, as a player of the channel reads them,
     whoever turned the board on: the channel's team view, private vars
-    hidden, formula text per formula_text_visibility for a player."""
+    hidden, formula text per formula_text_visibility for a player. In the
+    GM channel it is what a host reads."""
     pov = m.channel_pov(channel_key)
-    hidden = (str(m.rules.get("formula_text_visibility", "all")) == "host"
+    # The GM channel's board reads as a host's `!list` there (#708).
+    gm = channel_key in m.gm_channels()
+    hidden = (not gm
+              and str(m.rules.get("formula_text_visibility", "all")) == "host"
               and getattr(m, "owner", None) is not None)
-    tokens = [(VAR_READER, VAR_READER.set(VarReader(team=pov, host=False))),
+    tokens = [(VAR_READER, VAR_READER.set(
+                  None if gm else VarReader(team=pov, host=False))),
               (FORMULA_TEXT_HIDDEN, FORMULA_TEXT_HIDDEN.set(hidden)),
               (CURRENT_WORKSPACE, CURRENT_WORKSPACE.set(mgr)),
               (PARTIAL_CACHE, PARTIAL_CACHE.set({})),
@@ -33401,7 +33529,8 @@ def _bindings_token(args: List[str]) -> Optional[str]:
 def _describe_binding(meta: Dict[str, Any]) -> str:
     pov = meta.get("pov")
     label = meta.get("label")
-    bits = [f"POV {pov}" if pov and pov != "omniscient" else "POV omniscient"]
+    bits = ["the GM channel" if meta.get("gm") else
+            f"POV {pov}" if pov and pov != "omniscient" else "POV omniscient"]
     if label:
         bits.append(f"label '{label}'")
     return ", ".join(bits)
@@ -34346,6 +34475,11 @@ _DIFF_SKIP_KEYS = frozenset({
 })
 
 
+# How that line names a field its key says little about.
+_DIFF_FIELD_WORDS = {"held_says": "private lines for the hosts",
+                     "held_reminders": "secret reminders for the hosts"}
+
+
 def _snap_turn_name(snap: Snapshot, ctx: ReplyContext, m: Match) -> str:
     """Whose turn a snapshot was taken in, for undo replies: the acting
     unit, else under team turns the side (its state's side_key), else
@@ -34598,7 +34732,8 @@ def _format_snapshot_diff(snap_a: Snapshot, snap_b: Snapshot,
     if gp_changes:
         lines.append("- Global passives:")
         lines.extend(gp_changes)
-    other = sorted([f"`{k}`" for k in set(sa) | set(sb)
+    other = sorted([_DIFF_FIELD_WORDS.get(k, f"`{k}`")
+                    for k in set(sa) | set(sb)
                     if k not in _DIFF_SKIP_KEYS and not same_value(sa.get(k), sb.get(k))]
                    + map_other)
     if other:
@@ -44415,6 +44550,8 @@ def _restore_all_matches(mgr: MatchManager, snap: Dict[str, Any],
     # A reaction window the undone lines opened isn't posted (R5).
     if getattr(mgr, "_window_posts", None):
         mgr._window_posts = []
+    if getattr(mgr, "_gm_posts", None):
+        mgr._gm_posts = []
     # A match deleted, restored or rerun by them is as it was: no news for
     # `!server audit`.
     audit = _AUDIT_NOTES.get()
