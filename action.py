@@ -5361,7 +5361,8 @@ def _snapshot_other_matches(mgr: Any, match: "Match") -> Dict[str, Any]:
                      if m is not match},
             "hist": {mid: m.history.mark() for mid, m in mgr.matches.items()
                      if m is not match},
-            "active": dict(mgr.active_by_channel)}
+            "active": dict(mgr.active_by_channel),
+            "event_posts": len(mgr._event_posts)}
 
 
 class Undoable:
@@ -5438,6 +5439,7 @@ def _restore_other_matches(mgr: Any, match: "Match",
             mgr.apply_system_rules(m)
     mgr.active_by_channel.clear()
     mgr.active_by_channel.update(snap["active"])
+    del mgr._event_posts[snap["event_posts"]:]
 
 
 def _actor_alive(e: Any) -> bool:

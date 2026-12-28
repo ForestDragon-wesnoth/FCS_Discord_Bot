@@ -2011,6 +2011,10 @@ class Lines(str):
 class VTTError(Exception):
     pass
 
+class ScrollStopped(VTTError):
+    """A unit stands in the way of `!map shift` / map_shift() (#730)."""
+
+
 class OutOfBounds(VTTError):
     pass
 
@@ -7301,6 +7305,17 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "Changing this rule renames the var on every map."
         ),
     },
+    "map_shift_empty_zones": {
+        "default": "remove",
+        "schema": {"type": "enum", "choices": ["remove", "keep"]},
+        "desc": (
+            "What becomes of a zone whose last cell a scroll (`!map shift`, "
+            "map_shift()) slides over the edge. 'remove' (default): the zone "
+            "goes, so a long chase leaves no empty names behind. 'keep': it "
+            "stays without cells, its data and hooks ready to be placed "
+            "again."
+        ),
+    },
     "map_void_occupied_mode": {
         "default": "refuse",
         "schema": {"type": "enum", "choices": ["refuse", "kill"]},
@@ -11254,7 +11269,7 @@ MAP_RESERVED_NAMES = frozenset({
     "scene", "image", "color", "teamcolor", "resize", "layer", "autoupdate",
     "legend", "coords", "pan", "center", "new", "list", "delete", "rename",
     "remove", "del", "drop", "rm",
-    "copy", "use", "var", "fog", "unseen", "attach", "detach", "void",
+    "copy", "use", "var", "fog", "unseen", "attach", "detach", "shift", "void",
     "shape", "raycast", "random", "ground", "effect",
     "add", "create", "make", "def", "define"})
 
@@ -21625,34 +21640,8 @@ class Match:
         with move_hook_level(self.rules, log, self.id, move=True) as ok:
             if not ok:
                 return
-            after = self._zone_cover(mp, new)
-            for eid in self._turn_ordered(set(before) | set(after)):
-                e = self.entities.get(eid)
-                if e is None or name not in mp.zones:
-                    continue
-                b, a = before.get(eid, set()), after.get(eid, set())
-                order = list(self.entity_cells(e))
-                alive = True
-                exited = False
-                for c in order:
-                    if alive and c in b and c not in a:
-                        if not a and not exited:
-                            exited = True
-                            alive = self._zone_unit_hook(
-                                name, eid, "on_exit", c, mp, log)
-                        if alive:
-                            alive = self._zone_unit_hook(
-                                name, eid, "on_cell_exit", c, mp, log)
-                entered = False
-                for c in order:
-                    if alive and c in a and c not in b:
-                        if not b and not entered:
-                            entered = True
-                            alive = self._zone_unit_hook(
-                                name, eid, "on_enter", c, mp, log)
-                        if alive:
-                            alive = self._zone_unit_hook(
-                                name, eid, "on_cell_enter", c, mp, log)
+            self._zone_crossed(name, mp, before, self._zone_cover(mp, new),
+                               log)
             if name in mp.zones:
                 covered = self._turn_ordered(self._zone_cover(
                     mp, mp.zones[name].get("cells") or ()))
@@ -21660,6 +21649,52 @@ class Match:
                     "on_moved", name, self.current_entity_id(), mp,
                     extra={"zone_moved": True, "zone_dx": dx, "zone_dy": dy,
                            "move_dir": move_dir, "zone_covered": covered}))
+
+    def _zone_crossed(self, name: str, mp: "Map",
+                      before: Dict[str, Set[Any]], after: Dict[str, Set[Any]],
+                      log: List[str]) -> None:
+        """The exit and enter hooks of zone `name` for units it covered
+        `before` its move and those it covers `after`."""
+        for eid in self._turn_ordered(set(before) | set(after)):
+            e = self.entities.get(eid)
+            if e is None or name not in mp.zones:
+                continue
+            b, a = before.get(eid, set()), after.get(eid, set())
+            order = list(self.entity_cells(e))
+            alive = True
+            exited = False
+            for c in order:
+                if alive and c in b and c not in a:
+                    if not a and not exited:
+                        exited = True
+                        alive = self._zone_unit_hook(
+                            name, eid, "on_exit", c, mp, log)
+                    if alive:
+                        alive = self._zone_unit_hook(
+                            name, eid, "on_cell_exit", c, mp, log)
+            entered = False
+            for c in order:
+                if alive and c in a and c not in b:
+                    if not b and not entered:
+                        entered = True
+                        alive = self._zone_unit_hook(
+                            name, eid, "on_enter", c, mp, log)
+                    if alive:
+                        alive = self._zone_unit_hook(
+                            name, eid, "on_cell_enter", c, mp, log)
+
+    def _zone_slid_hooks(self, name: str, mp: "Map",
+                         before: Dict[str, Set[Any]], among: Set[str],
+                         log: List[str]) -> None:
+        """Zone `name` slid with the ground (#730): the crossing hooks of the
+        units of `among`, then the stop hooks of those newly covered."""
+        after = {i: c for i, c in self._zone_cover(
+            mp, mp.zones[name].get("cells") or ()).items() if i in among}
+        if before == after:
+            return
+        self._zone_crossed(name, mp, before, after, log)
+        if name in mp.zones:
+            self._zone_stop_hooks(name, before, log)
 
     @_move_kind("zone")
     def _zone_stop_hooks(self, name: str, start: Dict[str, Set[Any]],
@@ -25030,10 +25065,12 @@ class Match:
         # Entities whose post-shift footprint would fall (even partly) off
         # the new grid — a large entity is "cut" if ANY covered cell lands
         # off-grid.
-        cut = by_name(e.id for e in self.entities.values()
-                     if e.map == mp.name
-                     and not all(in_new(cx + ox, cy + oy)
-                                 for cx, cy in self.standing_cells(e)))
+        def cut_ids() -> List[str]:
+            return by_name(e.id for e in self.entities.values()
+                          if e.map == mp.name
+                          and not all(in_new(cx + ox, cy + oy)
+                                      for cx, cy in self.standing_cells(e)))
+        cut = cut_ids()
         log: List[str] = []
         killed: List[str] = []
         unseen = self.unseen_names(cut, [
@@ -25052,31 +25089,8 @@ class Match:
             # kill mode: kill the cut entities before shifting. Their corpses
             # land at the current cell and are dropped below if that cell
             # shifts off-grid (which, being in the cut region, it does).
-            # Death hooks can SPAWN units (a summon-on-death) after the cut
-            # list was taken; one landing in the cut region would then shift
-            # off the new grid. Repeat until nothing would be cut. A unit
-            # still cut after its kill (a body part or segment, destroyed in
-            # place; a unit a death hook brought back) is removed outright.
-            # Terminates: every pass kills or removes a unit, each id is
-            # killed once, and summons per command are capped by
-            # summon_event_limit.
-            handled: Set[str] = set()
-            while cut:
-                for eid in cut:
-                    e = self.entities.get(eid)
-                    if e is None:
-                        continue
-                    if eid in handled:
-                        log.extend(e.remove())
-                        continue
-                    handled.add(eid)
-                    _, klog = self.kill_entity(eid)
-                    log.extend(klog)
-                    killed.append(eid)
-                cut = by_name(e.id for e in self.entities.values()
-                             if e.map == mp.name
-                             and not all(in_new(cx + ox, cy + oy)
-                                         for cx, cy in self.standing_cells(e)))
+            killed, klog = self._kill_until_clear(cut_ids)
+            log.extend(klog)
 
         # Shift survivors — each is in-bounds by construction (the off-grid
         # ones were just killed or we'd have raised).
@@ -25087,11 +25101,65 @@ class Match:
             e.y += oy
             self._shift_snake_path_vars(e.vars, ox, oy)
 
+        gone = self._slide_ground(mp, ox, oy, in_new)
+        # Shift each channel's viewport CAMERA by the same offset so it keeps
+        # framing the same content after a center/edge-anchored resize (the
+        # camera is coordinate-bearing too). resolve_viewport re-clamps on
+        # read, so an offset that lands off the (resized) grid self-corrects.
+        for views in self.channel_views.values():
+            off = views.get(mp.name) if isinstance(views, dict) else None
+            if isinstance(off, (list, tuple)) and len(off) == 2:
+                views[mp.name] = [off[0] + ox, off[1] + oy]
+
+        mp.grid_width, mp.grid_height = new_w, new_h
+        # L88: a ring a shrink clipped takes its cells back on a grow.
+        self.restamp_all_anchors(mp)
+        return ({"offset": (ox, oy), "anchor": key, "killed": killed,
+                 "unseen": unseen, **gone}, log)
+
+    def _kill_until_clear(self, cut_ids: Callable[[], List[str]]
+                          ) -> Tuple[List[str], List[str]]:
+        """Kill the units `cut_ids()` names until it names none: those on
+        ground that goes (a resize, cells turning void, a scroll). Death
+        hooks can SPAWN units there (a summon-on-death), so the list is
+        taken again after each pass. A unit still there after its kill (a
+        body part or segment, destroyed in place; a unit a death hook
+        brought back) is removed outright. Terminates: every pass kills or
+        removes a unit, each id is killed once, and summons per command are
+        capped by summon_event_limit. Returns (the killed ids, log)."""
+        log: List[str] = []
+        killed: List[str] = []
+        handled: Set[str] = set()
+        cut = cut_ids()
+        while cut:
+            for eid in cut:
+                e = self.entities.get(eid)
+                if e is None:
+                    continue
+                if eid in handled:
+                    log.extend(e.remove())
+                    continue
+                handled.add(eid)
+                _, klog = self.kill_entity(eid)
+                log.extend(klog)
+                killed.append(eid)
+            cut = cut_ids()
+        return killed, log
+
+    def _slide_ground(self, mp: "Map", ox: int, oy: int,
+                      keep: Callable[[int, int], bool],
+                      auras: bool = True) -> Dict[str, Any]:
+        """Everything of map `mp` that lies on the ground moves by (ox, oy):
+        tiles, corpses, zones (`auras` False leaves those anchored to a unit
+        where they are), voids, fog memory and reveals; what `keep(x, y)`
+        refuses at its new cell is dropped. The units, the grid's size and
+        the auras' restamp are the caller's (a resize, a scroll). Returns
+        what was dropped."""
         # Re-key tiles and corpses; drop off-grid.
         old_tiles = len(mp.tiles)
         mp.tiles = {(x + ox, y + oy): cell
                     for (x, y), cell in mp.tiles.items()
-                    if in_new(x + ox, y + oy)}
+                    if keep(x + ox, y + oy)}
         # Per-unit hook marks of this map's tiles follow them (L63).
         tpre = f"tile:{mp.name}:"
 
@@ -25102,7 +25170,7 @@ class Match:
                 x, y = (int(v) for v in k[len(tpre):].split(","))
             except ValueError:
                 return k
-            if not in_new(x + ox, y + oy):
+            if not keep(x + ox, y + oy):
                 return None
             return f"{tpre}{x + ox},{y + oy}"
         self.rekey_hook_unit_data(_tile_key)
@@ -25112,7 +25180,7 @@ class Match:
         kept_corpses: Dict[str, Dict[str, Any]] = {}
         for cid, corpse in mp.corpses.items():
             x, y = _corpse_cell(corpse)
-            if in_new(x + ox, y + oy):
+            if keep(x + ox, y + oy):
                 corpse["x"], corpse["y"] = x + ox, y + oy
                 # The bodies' own cells too: a located part revives at its
                 # stored cell.
@@ -25131,13 +25199,18 @@ class Match:
 
         # Shift + clip zone cells.
         clipped_cells = 0
+        emptied: List[str] = []
         for zname, z in mp.zones.items():
+            if z.get("anchor") and not auras:
+                continue
             cells = z.get("cells")
             if isinstance(cells, set):
                 before = len(cells)
                 z["cells"] = {(x + ox, y + oy) for (x, y) in cells
-                              if in_new(x + ox, y + oy)}
+                              if keep(x + ox, y + oy)}
                 clipped_cells += before - len(z["cells"])
+                if before and not z["cells"]:
+                    emptied.append(zname)
                 mp.zone_touch(zname)
 
         # Shift + clip fog-explored memory and fog reveals (a reveal left
@@ -25145,14 +25218,14 @@ class Match:
         if mp.explored:
             mp.explored = {
                 team: {(x + ox, y + oy) for (x, y) in cells
-                       if in_new(x + ox, y + oy)}
+                       if keep(x + ox, y + oy)}
                 for team, cells in mp.explored.items()
             }
         for team in list(mp.fog_reveals):
             recs = []
             for r in mp.fog_reveals[team]:
                 cells = {(x + ox, y + oy) for (x, y) in r.get("cells", ())
-                         if in_new(x + ox, y + oy)}
+                         if keep(x + ox, y + oy)}
                 if cells:
                     recs.append({**r, "cells": cells})
             if recs:
@@ -25160,25 +25233,178 @@ class Match:
             else:
                 del mp.fog_reveals[team]
         mp.runs_changed("fog_reveals")
-        # Shift each channel's viewport CAMERA by the same offset so it keeps
-        # framing the same content after a center/edge-anchored resize (the
-        # camera is coordinate-bearing too). resolve_viewport re-clamps on
-        # read, so an offset that lands off the (resized) grid self-corrects.
-        for views in self.channel_views.values():
-            off = views.get(mp.name) if isinstance(views, dict) else None
-            if isinstance(off, (list, tuple)) and len(off) == 2:
-                views[mp.name] = [off[0] + ox, off[1] + oy]
-
-        # Voids shift with the content; cells a grow adds are ordinary.
+        # Voids go along; cells nothing slid onto are ordinary.
         mp.voids = {(x + ox, y + oy) for (x, y) in mp.voids
-                    if in_new(x + ox, y + oy)}
-        mp.grid_width, mp.grid_height = new_w, new_h
-        # L88: a ring a shrink clipped takes its cells back on a grow.
+                    if keep(x + ox, y + oy)}
+        return {"dropped_tiles": dropped_tiles,
+                "dropped_corpses": dropped_corpses,
+                "clipped_zone_cells": clipped_cells, "emptied": emptied}
+
+    def _carriage(self, e: "Entity") -> List["Entity"]:
+        """The whole body `e` travels in: from its outermost vehicle's root
+        body down (carried_body)."""
+        top, seen = self.body_root(e), set()
+        while top.mounted_on in self.entities and top.id not in seen:
+            seen.add(top.id)
+            top = self.body_root(self.entities[top.mounted_on])
+        return self.carried_body(top)
+
+    def shift_map(self, mp: "Map", dx: int, dy: int,
+                  carry: Iterable[str] = (),
+                  fill: Optional[Callable[[int, int, int, int], Any]] = None
+                  ) -> Tuple[Dict[str, Any], List[str]]:
+        """#730: scroll map `mp` by (dx, dy): the ground slides under the
+        units. Tiles, zones, corpses, voids and fog memory move as one and
+        what passes the edge is dropped; units keep their cells, but for the
+        ones `carry` names, whose whole bodies go along. A carried unit that
+        would leave the map or land on a unit that stays, and a void sliding
+        under a unit (map_void_occupied_mode refuse), stop the scroll
+        (ScrollStopped, nothing changed). `fill(x, y, w, h)` fills the freed
+        edge (a prefab stamp); whatever it refuses undoes the scroll. A zone
+        that loses its last cell goes under map_shift_empty_zones `remove`.
+        Under arrival_fires_enter_hooks the units that stayed fire the enter
+        and stop hooks of what slid under them. Returns (summary, log)."""
+        W, H = mp.grid_width, mp.grid_height
+        for v, side in ((dx, W), (dy, H)):
+            if isinstance(v, bool) or not isinstance(v, int):
+                raise VTTError("A scroll is a whole number of cells.")
+            if abs(v) >= side:
+                raise VTTError(f"Scrolling {abs(v)} cells would leave "
+                               f"nothing of the {mp.size_text()} map "
+                               f"`{mp.name}`.")
+        if not dx and not dy:
+            raise VTTError("A scroll of 0 cells moves nothing.")
+        if fill is not None and dx and dy:
+            raise VTTError("fill= takes a scroll along one axis: a slanted "
+                           "one frees an L-shaped edge. Scroll twice.")
+        carry = list(dict.fromkeys(carry))
+        # Only a kill or a fill can refuse once something has changed.
+        return self._undone_if_refused(
+            lambda: self._shift_map(mp, dx, dy, carry, fill),
+            guard=fill is not None or bool(mp.voids))
+
+    def _shift_map(self, mp, dx, dy, carry, fill):
+        W, H = mp.grid_width, mp.grid_height
+        keep = mp.in_rect
+
+        def carried() -> List["Entity"]:
+            """The bodies that go along, checked where they would land."""
+            units: Dict[str, "Entity"] = {}
+            for eid in carry:
+                e = self.entities.get(eid)
+                if e is not None and e.map == mp.name:
+                    units.update((u.id, u) for u in self._carriage(e)
+                                 if u.map == mp.name)
+            ignore = tuple(sorted(units))
+            for u in units.values():
+                for cx, cy in self.standing_cells(u):
+                    nx, ny = cx + dx, cy + dy
+                    if not keep(nx, ny):
+                        raise ScrollStopped(
+                            f"{self.units_named_text([u.id])} would be "
+                            f"carried off the map at ({nx},{ny}).")
+                    occ = (None if u.is_cell_stackable or u.is_hidden_rider
+                           else self.cell_occupant(nx, ny, ignore, mp))
+                    if occ is not None:
+                        raise ScrollStopped(
+                            f"{self.units_named_text([u.id])} would be "
+                            f"carried to ({nx},{ny}), which is "
+                            f"{self.occupied_text(occ)}.")
+            return list(units.values())
+
+        def over_voids() -> List[str]:
+            going = {u.id for u in moving}
+            voids = {(x + dx, y + dy) for x, y in mp.voids}
+            return by_name(e.id for e in self.entities.values()
+                          if e.map == mp.name and e.id not in going
+                          and any(c in voids for c in self.standing_cells(e)))
+        moving = carried()
+        log: List[str] = []
+        killed: List[str] = []
+        cut = over_voids() if mp.voids else []
+        if cut:
+            if str(self.rules.get("map_void_occupied_mode",
+                                  "refuse")) != "kill":
+                roots = by_name({self.body_root(self.entities[i]).id
+                                for i in cut})
+                raise ScrollStopped(
+                    f"A void would slide under {self.units_named_text(roots)}"
+                    f" (map_void_occupied_mode kill kills them).")
+            killed, log = self._kill_until_clear(over_voids)
+            moving = carried()          # a death hook may have moved them
+        unseen = self.unseen_names(killed, [
+            str(cid) for cid, c in mp.corpses.items()
+            if not keep(_corpse_cell(c)[0] + dx, _corpse_cell(c)[1] + dy)],
+            list(mp.zones))
+        going = {u.id for u in moving}
+        stay = [e.id for e in self.entities.values()
+                if e.map == mp.name and e.id not in going]
+        hooks = self.arrival_hooks_on()
+        covered = {z: self._zone_cover(mp, d.get("cells") or ())
+                   for z, d in mp.zones.items() if not d.get("anchor")} \
+            if hooks else {}
+        for u in moving:
+            u.x += dx
+            u.y += dy
+            self._shift_snake_path_vars(u.vars, dx, dy)
+        summary = self._slide_ground(mp, dx, dy, keep, auras=False)
+        removed = []
+        if self.rules.get("map_shift_empty_zones", "remove") == "remove":
+            for name in summary["emptied"]:
+                self.delete_zone(name)
+                removed.append(name)
         self.restamp_all_anchors(mp)
-        return ({"offset": (ox, oy), "anchor": key, "killed": killed,
-                 "dropped_tiles": dropped_tiles,
-                 "dropped_corpses": dropped_corpses, "unseen": unseen,
-                 "clipped_zone_cells": clipped_cells}, log)
+        if fill is not None:
+            summary["fill"] = fill(
+                W + dx + 1 if dx < 0 else 1, H + dy + 1 if dy < 0 else 1,
+                abs(dx) or W, abs(dy) or H)
+        for team in sorted({e.team for e in self.entities.values()
+                            if e.map == mp.name and e.team}, key=str):
+            self._record_vision(team)
+        if hooks:
+            log.extend(self._ground_arrived(mp, stay, covered, dx, dy))
+        summary.update({"killed": killed, "removed_zones": removed,
+                        "unseen": unseen,
+                        "carried": by_name(i for i in going
+                                          if i in self.entities)})
+        return summary, log
+
+    def _ground_arrived(self, mp: "Map", stay: List[str],
+                        covered: Dict[str, Dict[str, Set[Any]]],
+                        dx: int, dy: int) -> List[str]:
+        """The enter and stop hooks of the ground a scroll slid under the
+        units that stayed (`covered`: which unit each zone covered before):
+        a tile's as for a unit landing there, a zone's as for a zone that
+        moved onto or off a unit (`zone_moved`)."""
+        log: List[str] = []
+        tok = MOVE_KIND.set("arrive")
+        try:
+            with move_hook_level(self.rules, log, self.id, move=True) as ok:
+                if not ok:
+                    return log
+                for eid in self._turn_ordered(stay):
+                    e = self.entities.get(eid)
+                    if e is None or not e.is_alive or e.is_glued_part \
+                            or e.is_region_part or e.is_hidden_rider \
+                            or e.map != mp.name:
+                        continue
+                    spot, cells = (e.x, e.y, e.map), list(self.entity_cells(e))
+                    log.extend(self.fire_footprint_tile_enter(eid, [], cells,
+                                                              mp))
+                    if self.entities.get(eid) is e and e.is_alive \
+                            and (e.x, e.y, e.map) == spot:
+                        log.extend(self.fire_footprint_tile_stop(eid, cells,
+                                                                 mp))
+                for name in [z for z, d in mp.zones.items()
+                             if not d.get("anchor")]:
+                    if name not in mp.zones:
+                        continue
+                    before = {i: c for i, c in covered.get(name, {}).items()
+                              if i in stay}
+                    self._zone_slid_hooks(name, mp, before, set(stay), log)
+        finally:
+            MOVE_KIND.reset(tok)
+        return log
 
 
     # ---- void cells ---------------------------------------------------
@@ -25246,24 +25472,8 @@ class Match:
                 + ", ".join(bits)
                 + ". Run it again with `confirm` to go ahead.")
         log: List[str] = []
-        killed: List[str] = []
-        # As a resize kills: a death hook may summon onto a cell turning
-        # void, so repeat until nothing stands there; a unit still there
-        # after its kill (a destroyed part, a revived unit) is removed.
-        handled: Set[str] = set()
-        while cut:
-            for eid in cut:
-                e = self.entities.get(eid)
-                if e is None:
-                    continue
-                if eid in handled:
-                    log.extend(e.remove())
-                    continue
-                handled.add(eid)
-                _, klog = self.kill_entity(eid)
-                log.extend(klog)
-                killed.append(eid)
-            cut = cut_ids()
+        killed, klog = self._kill_until_clear(cut_ids)
+        log.extend(klog)
         dropped_corpses = by_name(str(cid) for c in added
                                  for cid in mp.corpse_ids_at(*c))
         gone_corpses = {cid: mp.take_corpse(cid) for cid in dropped_corpses}
@@ -29195,6 +29405,16 @@ class Match:
             (e.team is not None and str(e.team) in teams)
             or any(sn in defs for sn in e.status))
             and self.held_watchers(e) for e in self.entities.values())
+
+    def settle_held(self) -> List[str]:
+        """The deaths held to the end of a command (`deal_damage(hold=True)`,
+        a write refused after its hooks ran), which happen now; none inside
+        an action, whose end settles its own."""
+        if not (self._death_hold_targets or self._death_hold_queue
+                or self._hook_written) \
+                or self._action_depth or self._death_hold_all:
+            return []
+        return self.settle_hook_deaths() + self.release_death_holds()
 
     def fire_watchers(self) -> List[str]:
         """Re-check the watchers until a pass fires nothing new (at most
@@ -45698,7 +45918,8 @@ class Match:
 
     def emit_event(self, name: str, payload: Optional[Dict[str, Any]] = None,
                    target: Optional[str] = None,
-                   zone: Optional[str] = None) -> List[str]:
+                   zone: Optional[str] = None,
+                   sender: Optional[str] = None) -> List[str]:
         """Fire the custom event `name` — the GM-extensible event bus. Runs
         every passive whose `when` is 'event:<name>':
           - GLOBAL passives fire ONCE (self = `target` if given, else
@@ -45714,7 +45935,8 @@ class Match:
         (#438) fires once, maps in order and zones in creation order, with
         the global handlers' self, zone_name / zone_map / event_name bound;
         a zone an earlier handler deleted is skipped. `zone` fires that
-        zone alone (no passive runs).
+        zone alone (no passive runs). `sender` is the linked match an event
+        came from (MatchManager.send_event), bound as `sender_match`.
         Returns the handlers' log lines; `event_handlers_run` holds how many
         handlers ran (a line hidden by hook_output_lines, or a warning
         beside one, is no handler)."""
@@ -45742,7 +45964,9 @@ class Match:
             # self is the target or unbound: never the turn unit (the
             # this / self split, docs/team_turns_design.md §6).
             gself = target if target else None
-            extras: Dict[str, Any] = {"event_name": str(name), "hook_name": when}
+            extras: Dict[str, Any] = {"event_name": str(name),
+                                      "hook_name": when,
+                                      "sender_match": sender}
             if target is not None:
                 extras["target"] = target
             gctx = EvalCtx(this=this_id, target=gself, extras=extras)
@@ -45775,7 +45999,8 @@ class Match:
                 unit = gself if gself in self.entities else None
                 log.extend(self._fire_zone_hook(
                     when, zn, unit, None, None, mp,
-                    extra={"event_name": str(name)}))
+                    extra={"event_name": str(name),
+                           "sender_match": sender}))
                 ran += 1
         finally:
             self._event_stack.pop()
@@ -53716,6 +53941,16 @@ def template_remove_part(tpl: Dict[str, Any], name: str, part: str) -> List[str]
     return [template_part_label(i) for i in ids if i in gone]
 
 
+# What the handlers of an event from a linked match keep of the command that
+# sent it (MatchManager.send_event); every other context variable starts at
+# its default there.
+_CROSS_EVENT_VARS = (
+    COMMAND_USER, COMMAND_REASON, APPROVED_BY, COMMAND_CTX, JOURNAL_AS_STATE,
+    PREFAB_READS, PREFAB_REPLAY, MATCHES_SENT_UNITS, CROSS_MATCH_GUARD,
+    CRASH_CONTEXT, MATCHES_TOUCHED, MOVE_HOOK_DEPTH, MOVE_HOOK_WARNED,
+    MOVE_HOOK_FIRED, CURRENT_WORKSPACE, WARNED_ONCE)
+
+
 class MatchManager:
     """One WORKSPACE: the game systems, matches, channel pointers and save
     folder of one Discord server (or of the local CLI / GUI). Each server
@@ -53724,6 +53959,11 @@ class MatchManager:
     something inside its own workspace."""
 
     def __init__(self, guild_key: str = LOCAL_WORKSPACE):
+        # What handlers of events from linked matches said (send_event):
+        # (match, sender, event, lines), posted when the command ends.
+        self._event_posts: List[Tuple[str, str, str, List[str]]] = []
+        # The matches whose formulas are sending one right now.
+        self._event_senders: List["Match"] = []
         self.guild_key: str = str(guild_key)
         # A display name for the workspace (the Discord server's name; the
         # adapter refreshes it on each command). Runtime-only.
@@ -54924,6 +55164,86 @@ class MatchManager:
             return False
         stamp = dest.link_stamps.get(sender.id)
         return stamp is None or stamp == sender.uid
+
+    def send_event(self, src: "Match", dest_id: Any, name: str,
+                   payload: Optional[Dict[str, Any]] = None) -> None:
+        """Fire the event `name` in match `dest_id` for a formula of `src`
+        (emit(match=), #693): the destination has to link the sender
+        (link_trusts, as for transfer_entity), and its global handlers and
+        zones run on it with `sender_match` bound to src's id. They run in a
+        frame of their own (_CROSS_EVENT_VARS): nothing of the sender's
+        action, damage packet or reply reaches them, and their lines go to
+        the channels showing the destination, or wait for its hosts
+        (_event_posts, held_says). What they change is one undo step there;
+        a failed action of the sender takes it back. A chain of events
+        bouncing between matches counts toward one event_recursion_limit."""
+        dest = self.matches.get(dest_id) if isinstance(dest_id, str) else None
+        if dest is None:
+            raise VTTError(f"no match with id {dest_id!r}.")
+        if dest is src:
+            raise VTTError("that is this match: leave match= out.")
+        if not self.link_trusts(dest, src):
+            raise VTTError(
+                f"`{dest_id}` takes no events from `{src.id}` (a host of "
+                f"`{dest_id}` runs `!match link {src.id}` there).")
+        touch_match(dest_id)
+        guard = CROSS_MATCH_GUARD.get()
+        if guard is not None:
+            guard()
+        payload = _own_value(dict(payload or {}))
+        # An event coming back into a match whose own command or event is
+        # under way is part of it: that one's end settles and records it.
+        inner = any(s is dest for s in self._event_senders)
+        pre = None if inner else dest.to_dict(include_history=False)
+        frame = contextvars.Context()
+        for var in _CROSS_EVENT_VARS:
+            frame.run(var.set, var.get())
+        lines: List[str] = []
+        self._event_posts.append((dest_id, src.id, name, lines))
+        frame.run(FORMULA_LOG_SINK.set, lines)
+        # An action of the destination may be under way: this very event may
+        # come back to it. Its buffer isn't this event's.
+        depth, buf = dest._event_depth, dest._runtime_buffer
+        self._event_senders.append(src)
+        dest._event_depth = max(depth, src._event_depth) + 1
+        dest._runtime_buffer = None
+        try:
+            lines += frame.run(dest.emit_event, name, payload,
+                               sender=src.id)
+            if not depth:
+                lines += dest._event_warnings
+                dest._event_warnings = []
+            # What ends a command there: held deaths, then the watchers.
+            if not inner:
+                lines += frame.run(dest.settle_held)
+                if dest.has_watchers():
+                    lines += frame.run(dest.fire_watchers)
+                    lines += frame.run(dest.settle_held)
+        finally:
+            self._event_senders.pop()
+            dest._event_depth, dest._runtime_buffer = depth, buf
+            if not depth:
+                dest._event_warned = False
+        if pre is not None and dest.to_dict(include_history=False) != pre:
+            dest.history.record_command(
+                dest, f"event {name} (from {src.id})", pre_state=pre,
+                by=COMMAND_USER.get() or "")
+        jstate = JOURNAL_AS_STATE.get()
+        if jstate is not None:
+            jstate[0] = True
+        sent = MATCHES_SENT_UNITS.get()
+        if sent is not None:
+            sent.add(("event", src.id))
+        if not self._event_senders:
+            # A match no channel shows keeps the lines for its hosts.
+            shown = set(self.active_by_channel.values())
+            for mid, src_id, _name, said in self._event_posts:
+                if said and mid not in shown:
+                    held = self.matches[mid].held_says
+                    held += [f"📨 From match `{src_id}`:"] + said
+                    del held[:-HELD_SAY_MAX]
+            self._event_posts[:] = [p for p in self._event_posts
+                                    if p[3] and p[0] in shown]
 
     def delete_match(self, match_id: str):
         if match_id not in self.matches:

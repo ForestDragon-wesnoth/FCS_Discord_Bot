@@ -26092,7 +26092,7 @@ SCENARIO 842 — transfer_entity: the destination opts in with !match link
 !match use dungeon
 !map new depths 6 6
 !match links
-?? accepts units from no other match
+?? accepts units and events from no other match
 !match use town
 !ent add ogre Ogre 20 2 2
 !ent set_vars ogre footprint_w=2 footprint_h=2
@@ -26102,13 +26102,13 @@ SCENARIO 842 — transfer_entity: the destination opts in with !match link
 ?? ❌ transfer_entity: `dungeon` doesn't accept units from `town` (a host of `dungeon` runs `!match link town` there).
 !match use dungeon
 !match link town
-?? **Dungeon** now accepts units that formulas in `town` send with transfer_entity
+?? **Dungeon** now accepts what formulas in `town` send: units (transfer_entity)
 !match link dungeon
 ?? ❌ A match can't link to itself.
 !match link nowhere
 ?? ❌ No match with id `nowhere`
 !match links
-?? accepts units sent by transfer_entity from: `town`.
+?? accepts units (transfer_entity) and events (emit with match=) from: `town`.
 !match use town
 !tile hook add 6 5 on_enter "transfer_entity(self, 'dungeon', 3, 4, map='depths')"
 !ent move ogre 3 down
@@ -26132,11 +26132,11 @@ SCENARIO 842 — transfer_entity: the destination opts in with !match link
 ?? Ogre (ogre)
 !match use dungeon
 !match unlink town
-?? no longer accepts units from `town`
+?? no longer accepts units and events from `town`
 !match link town
 !match delete town confirm
 !match links
-?? accepts units from no other match
+?? accepts units and events from no other match
 
 Expected: HARNESS-ALLOWS-ERRORS. A formula in town can send a unit into
 dungeon only once a host of dungeon runs `!match link town` there (the
@@ -72716,3 +72716,238 @@ error and match. The same crash on the same server within the hour (the
 owner limit crash_alert_repeat_minutes) edits its line with a count; later,
 or under 0, it gets a line of its own. The setting outlives a restart and
 is the bot owner's alone. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1818 — scrolling a map: the ground slides under the units (#730)
+------------------------------------------------------------------------
+!match new k K 8 4
+!match use k
+!tile def new rock glyph=^
+!tile place rock 3 2
+!tile place rock 1 4
+!zone new oil
+!zone cell add oil 7 1
+!zone cell add oil 8 1
+!zone new crate
+!zone cell add crate 2 3
+!ent add hero Hero 10 4 3 5 team=blue
+!ent add goon Goon 10 1 1 3 team=red
+!ent kill goon
+!ent add wagon Wagon 30 5 1 2 footprint_w=2 footprint_h=2
+!ent add mule Mule 10 8 4 2
+!map shift left
+?? Scrolled map `main` 1 cell(s) left. Over the edge went 1 tile cell(s), the corpses of `goon`.
+!assert "tile_template_of(2, 2) == 'rock' and zone_cells('oil') == [[6, 1], [7, 1]] and zone_cells('crate') == [[1, 3]]"
+!assert "[entity[hero].x, entity[wagon].x] == [4, 5] and all_corpses() == []"
+!map shift l 1
+?? Over the edge went 1 zone cell(s); zones gone with their last cell: `crate`.
+!assert "not zone_exists('crate') and tile_template_of(1, 2) == 'rock'"
+!map shift right 1 carry=wagon,mule
+?? ❌ `mule` would be carried off the map at (9,4).
+!assert "[entity[wagon].x, entity[mule].x] == [5, 8] and tile_template_of(1, 2) == 'rock'"
+!map shift down_right 1 carry=wagon
+?? Carried along: `wagon`.
+!assert "footprint_cells('wagon') == [[6, 2], [7, 2], [6, 3], [7, 3]]"
+!undo command 1
+!assert "entity[wagon].x == 5"
+!map shift left 8
+?? ❌ Scrolling 8 cells would leave nothing of the 8x4 map `main`.
+!map shift left 0
+?? ❌
+!map shift sideways
+?? `sideways` is not a direction.
+!as player ana
+!map shift left
+?? needs host approval
+!as host
+!system set default map_shift_empty_zones keep
+!map shift up
+?? Over the edge went 2 zone cell(s)
+?! zones gone
+!assert "zone_exists('oil') and len(zone_cells('oil')) == 0"
+Expected: `!map shift left` moves tiles, zones and corpses one cell left and
+leaves the units where they stand; what passes the edge is gone, corpses by
+name, and a zone that lost its last cell goes too (map_shift_empty_zones). A
+unit named by carry= goes along with its whole body; when it can't, nothing
+scrolls. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1819 — a chase: map_shift() each round with a prefab at the front (#730)
+--------------------------------------------------------------------------------
+!match new k K 7 3
+!match use k
+!system set default arrival_fires_enter_hooks true
+!tile def new spikes glyph=^
+!tile def hook spikes on_enter "deal_damage(self, 3)"
+!zone def new gate
+!zone def hook gate on_enter "say(self + ' enters ' + zone_name)"
+!zone def hook gate on_exit "say(self + ' leaves ' + zone_name)"
+!map new workshop 2 3
+!tile place spikes 1 2 map=workshop
+!zone place gate 2 1 map=workshop
+!ent add bush Bush 1 2 3 0 map=workshop tags=scenery
+!prefab save road 1 1 2 3 map=workshop
+!ent remove bush
+!map remove workshop
+!ent add hero Hero 20 4 2 5
+!ent add cart Cart 20 4 1 4
+!passive add cart drive on_round_start "map_shift(-2, 0, fill='road', carry=units_with_tag('scenery'))"
+!turn next
+!assert "[tile_template_of(6, 2), entity[bush].x, entity[hero].hp] == ['spikes', 7, 20]"
+!map
+!turn next
+!turn next
+!turn next
+!assert "[tile_template_of(4, 2), entity[bush].x, entity[bush2].x, entity[hero].hp] == ['spikes', 5, 7, 17]"
+!turn next
+!turn next
+!turn next
+!turn next
+!assert "[entity[bush].x, entity[bush2].x, entity[bush3].x, entity[hero].hp, entity[hero].x] == [3, 5, 7, 14, 4]"
+!map shift right 1 fill=road
+?? ❌ Prefab `road` is 2x3, and the scroll frees 1x3 cells
+!assert "entity[bush].x == 3 and tile_template_of(2, 2) == 'spikes'"
+!eval "map_shift(-1, 0, carry='nobody')"
+?? unknown entity id 'nobody' in carry=
+!eval "map_shift(-3, 0, carry=units_with_tag('scenery'))"
+?? False
+!assert "entity[bush].x == 3"
+!roll $(map_shift(1, 0))
+?? ❌
+Expected: each round the ground slides two cells left under the units, the
+prefab `road` fills the freed edge and the bushes it brought ride along. The
+spikes that slide under the hero hurt (arrival_fires_enter_hooks). A prefab
+wider than the freed edge refuses the scroll and nothing moves; a bush that
+would be carried over the edge makes map_shift() return False.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1820 — scrolling voids, zones under units, auras and fog memory (#730)
+-------------------------------------------------------------------------------
+!match new k K 8 4
+!match use k
+!system set default arrival_fires_enter_hooks true
+!ent add hero Hero 10 4 2 5 team=blue fog_vision_radius=1
+!ent add imp Imp 10 4 4 5 team=red
+!ent add wyrm Wyrm 30 1 1 5 footprint_w=2 footprint_h=2
+!map void add 6 2
+!map shift left 2
+?? ❌ A void would slide under `hero` (map_void_occupied_mode kill kills them).
+!assert "entity[hero].x == 4"
+!map shift left
+!assert "void_cells() == [[5, 2]]"
+!map void remove 5 2
+!zone new mist
+!zone cell add mist 5 2
+!zone cell add mist 3 1
+!zone cell add mist 5 4
+!zone hook mist on_enter "say(self + ' in')"
+!zone hook mist on_exit "say(self + ' out')"
+!zone new glow
+!zone anchor glow hero 1
+!match fog on
+!match fog memory on
+!turn next
+!map shift left
+?? hero in >> imp in
+?? wyrm in
+!assert "len(zone_cells('glow')) == 9 and in_zone('hero', 'glow') and zone_cells('mist') == [[2, 1], [4, 2], [4, 4]]"
+!map shift left
+?? hero out >> imp out
+?! wyrm
+!system set default map_void_occupied_mode kill
+!map void add 5 4
+!map shift left
+?? Killed `imp`
+!assert "not exists('imp') and entity[hero].x == 4"
+Expected: a void never slides under a unit (or kills it, under
+map_void_occupied_mode kill). A zone sliding under or off a unit fires its
+enter and exit hooks once per unit (the wyrm's body covers two of its cells);
+an aura stays with its unit.
+
+SCENARIO 1821 — events between linked matches (#693)
+----------------------------------------------------
+!match new castle Castle 6 4
+!match new gate Gate 6 4
+!match use gate
+!ent add guard Guard 10 2 2 3 team=blue
+!ent add ogre Ogre 40 4 1 1 footprint_w=2 footprint_h=2 team=red
+!gpassive add alarm event:bell "say('The bell of ' + str(sender_match) + ' rings: ' + event_get('why'))\nstatus_apply('guard', 'alert', 3)"
+!zone new portcullis
+!zone cell add portcullis 6 2
+!zone hook portcullis event:bell "zone_set(zone_name, 'shut', sender_match)"
+!watch add doom "var_has('match', 'fire')" "deal_damage('ogre', 5)"
+!gpassive add fire event:fire "match.fire = event_get('n')"
+!match use castle
+!eval "emit('bell', {'why': 'fire'}, match='gate')"
+?? ❌ emit(..., match=): `gate` takes no events from `castle` (a host of `gate` runs `!match link castle` there).
+!eval "emit('bell', match='moon')"
+?? no match with id 'moon'
+!eval "emit('bell', match='castle')"
+?? that is this match
+!eval "emit('bell', target='guard', match='gate')"
+?? the other match decides who answers
+!match use gate
+!match link castle
+!match use castle
+!gpassive add local event:bell "say('from ' + str(sender_match))"
+!eval "emit('bell', {'why': 'fire'}, match='gate')"
+?! rings
+!eval "emit('bell')"
+?? from None
+!eval "emit('fire', {'n': 2}, match='gate')"
+!match use gate
+!state
+?? 📨 From match `castle`: >> The bell of castle rings: fire
+!assert "status_has('guard', 'alert') and zone_get('portcullis', 'shut') == 'castle'"
+!assert "match.fire == 2 and entity[ogre].hp == 35"
+!undo command 1
+?? This undid an event sent between matches on THIS match only
+!assert "entity[ogre].hp == 40 and status_has('guard', 'alert')"
+!undo command 1
+!assert "not status_has('guard', 'alert') and entity[guard].hp == 10"
+Expected: `emit(..., match='gate')` rings in the gate's match only once a host
+there linked the castle. Its handlers and zones run there with `sender_match`
+bound, its watchers follow, and what they change is an undo step of the gate's
+own; the castle's reply shows none of their lines. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1822 — an event sent by an action that fails is taken back (#693)
+--------------------------------------------------------------------------
+!match new castle Castle 6 4
+!match new gate Gate 6 4
+!match use gate
+!match link castle
+!ent add guard Guard 10 2 2 3
+!gpassive add alarm event:bell "deal_damage('guard', 4)\nemit('echo', match='castle')"
+!match use castle
+!match link gate
+!ent add ringer Ringer 10 2 2 3
+!gpassive add echo event:echo "var_add('ringer', 'echoes', 1)\nif entity[ringer].echoes < 3:\n    emit('bell', match='gate')"
+!ent set_var ringer kit.actions.ring.target none
+!ent set_var ringer kit.actions.ring.body "emit('bell', match='gate')\nfail('the rope snaps')"
+!action ringer ring
+?? the rope snaps
+!assert "not var_has('ringer', 'echoes')"
+!ent set_var ringer kit.actions.pull.target none
+!ent set_var ringer kit.actions.pull.body "emit('bell', match='gate')\ndeal_damage(self, 1)"
+!action ringer pull
+?! Guard
+!assert "entity[ringer].echoes == 3 and entity[ringer].hp == 9"
+!undo command 1
+?? This undid an event sent between matches on THIS match only
+!assert "not var_has('ringer', 'echoes') and entity[ringer].hp == 10"
+!match use gate
+!assert "not exists('guard')"
+!undo command 1
+?? Reverted past `event bell (from castle)`
+!assert "entity[guard].hp == 10"
+!match use castle
+!simulate 2 !action ringer pull
+!match use gate
+!assert "entity[guard].hp == 10"
+!as channel gatehouse
+!match use gate
+!as channel CLI
+!match use castle
+!action ringer pull
+?? 📨 to `gatehouse`: >> **Guard** (`guard`) died
+Expected: an event a failed action sent never happened at the other match;
+two matches answering each other stop when their handlers do. The three rings
+kill the guard. HARNESS-ALLOWS-ERRORS

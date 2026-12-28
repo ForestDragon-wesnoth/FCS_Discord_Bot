@@ -34,7 +34,7 @@ from __future__ import annotations
 import ast
 import copy
 import re
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 import logic
 from logic import (by_name, ZONE_STATUS_AURA_KEY, STATUS_AURA_FIELD, status_aura_spec, VTTError, Entity, Match, Map, check_id,
@@ -1484,6 +1484,20 @@ def replace_victims(m: Match, mp: Map, x: int, y: int, w: int, h: int
 
 class NeedsConfirm(VTTError):
     """A replace stamp that would delete things, run without `confirm`."""
+
+
+def edge_filler(mgr: Any, m: Match, mp: Map, name: str, pf: Dict[str, Any]
+                ) -> Callable[[int, int, int, int], Dict[str, Any]]:
+    """The `fill` of Match.shift_map (#730): prefab `name` stamped at the top
+    left of the edge a scroll freed, which it has to fit."""
+    def fill(x: int, y: int, w: int, h: int) -> Dict[str, Any]:
+        pw, ph = int(pf["width"]), int(pf["height"])
+        if pw > w or ph > h:
+            raise VTTError(f"Prefab `{name}` is {pw}x{ph}, and the scroll "
+                           f"frees {w}x{h} cells: scroll further, or save a "
+                           f"smaller one.")
+        return stamp_prefab(mgr, m, name, pf, x, y, mp)
+    return fill
 
 
 def stamp_prefab(mgr: Any, m: Match, name: str, pf: Dict[str, Any], x: int,

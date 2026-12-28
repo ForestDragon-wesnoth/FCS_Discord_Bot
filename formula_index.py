@@ -1487,7 +1487,7 @@ NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
     "zone_grow": {"name": "zone"}, "zone_shrink": {"name": "zone"},
     "zone_unanchor": {"name": "zone"},
     "zone_ungrant": {"name": "zone", "status": "status"},
-    "emit": {"name": "event", "zone": "zone"},
+    "emit": {"name": "event", "zone": "zone", "dest_t": None},
     # unit vars and stores
     "container_has_tag": {"path": _V}, "container_tags": {"path": _V},
     "corpse_has": {"path": _V}, "corpse_var": {"path": _V},
@@ -1561,6 +1561,7 @@ NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
     "summon_template_near": {"name": "template"},
     "summon_template_in": {"name": "template", "zone": "zone"},
     "prefab_size": {"name": "prefab"}, "stamp_prefab": {"name": "prefab"},
+    "map_shift": {"fill": "prefab"},
     "table_roll": {"name": "table", "path": None},
     "select": {"name": "selector"},
     "shape_cells": {"text": None},

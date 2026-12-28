@@ -1,7 +1,7 @@
 <!-- Written by tools/make_reference.py from the bot's own help texts. Edit those, then run the script. -->
 # Gamerules
 
-473 rules, as `!help rule <rule>` describes them. `!system set <system> <rule> <value>` changes one for a game system.
+474 rules, as `!help rule <rule>` describes them. `!system set <system> <rule> <value>` changes one for a game system.
 
 ### action_actor_gone_message_format
 
@@ -1577,6 +1577,13 @@ Allowed: enum: block, kill
 Default: `'block'`
 
 What `!map resize` does when shrinking would push a live entity outside the new grid (after the anchor shift). 'block' (default) refuses the whole resize and lists the entities in the way — nothing changes. 'kill' runs the configured kill function (default_kill_function_effects + the corpse/delete death pipeline) on each out-of-bounds entity, then completes the resize. Out-of-bounds TILES and CORPSES are dropped and zone cells clipped either way (only entities trigger block).
+
+### map_shift_empty_zones
+
+Allowed: enum: keep, remove  
+Default: `'remove'`
+
+What becomes of a zone whose last cell a scroll (`!map shift`, map_shift()) slides over the edge. 'remove' (default): the zone goes, so a long chase leaves no empty names behind. 'keep': it stays without cells, its data and hooks ready to be placed again.
 
 ### map_tags_var
 

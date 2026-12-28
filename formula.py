@@ -5836,6 +5836,8 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     # The server's prefabs (`!prefab`): stamp_prefab(name, x, y, ...) ->
     # the new top-level unit ids; prefab_names(), prefab_size(name).
     "stamp_prefab", "prefab_names", "prefab_size",
+    # Scrolling a map's ground under its units (#730).
+    "map_shift",
     # Partial templates on a unit's vars:
     #   give_template(eid, path, name) -> True (build partial `name` at path)
     #   take_template(eid, path, name) -> takes a layer off (#673)
@@ -6155,7 +6157,7 @@ ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "use_action", "eval_at", "rule_eval", "attempt",
     "summon", "summon_near", "summon_from", "remove_entity",
     "summon_template", "summon_template_near", "summon_template_in",
-    "give_template", "take_template", "stamp_prefab",
+    "give_template", "take_template", "stamp_prefab", "map_shift",
     "kill", "revive", "transform", "replace_form", "revert",
     "remove_corpse",
     "schedule", "schedule_on", "cancel_schedule",
@@ -6415,6 +6417,7 @@ _GRANT_SETTLE_FUNCS: "frozenset[str]" = frozenset({
     "zone_grow", "zone_shrink",
     "summon", "summon_near", "summon_from", "summon_template",
     "summon_template_near", "summon_template_in", "stamp_prefab",
+    "map_shift",
     "remove_entity", "kill",
     "revive", "transform", "replace_form", "revert", "mount", "dismount",
     "switch_slot",
@@ -6827,6 +6830,9 @@ HOOK_CONTEXT_NAMES: Tuple[str, ...] = (
     # emitted event's name; None elsewhere. The event's payload is read with
     # the event_get / event_has functions (not a binding).
     "event_name",
+    # The linked match a custom event came from (emit(match=)), its id; None
+    # for this match's own events and elsewhere.
+    "sender_match",
     # Mounts / vehicles. `vehicle` and `rider` are entity ids (usable in
     # entity[vehicle] / entity[rider]); `slot` is the slot name string.
     # Bound during slot cost/condition evaluation (Match.can_mount etc.) —
@@ -6969,7 +6975,7 @@ def _fill_hook_bindings() -> None:
         "on_tile_stopped": tile_side,
         "on_zone_entered": zone_side, "on_zone_exited": zone_side,
         "on_zone_stopped": zone_side,
-        "event": {"event_name", "target"},
+        "event": {"event_name", "target", "sender_match"},
     }
     for hook in ("on_status_added", "on_status_removed", "on_status_changed",
                  "on_status_suppressed", "on_status_resumed"):
@@ -7002,7 +7008,8 @@ def _fill_hook_bindings() -> None:
     for hook in ("on_expire", "on_turn_start", "on_turn_end",
                  "on_round_start", "on_round_end"):
         HOOK_BINDINGS["zone:" + hook] = frozenset(zone)
-    HOOK_BINDINGS["zone:event"] = frozenset(zone | {"event_name", "target"})
+    HOOK_BINDINGS["zone:event"] = frozenset(
+        zone | {"event_name", "target", "sender_match"})
     HOOK_BINDINGS["status_tick"] = frozenset({"status_name"})
     HOOK_BINDINGS["watcher"] = frozenset({"watcher_name",
                                           "watcher_source"})
@@ -12179,8 +12186,8 @@ class FormulaEngine:
 
         # ---- custom event bus -------------------------------------------
         def _emit(name: Any, payload: Any = None, target: Any = None,
-                  zone: Any = None) -> int:
-            """emit(name, payload=None, target=None, zone=None): fire the
+                  zone: Any = None, dest_t: Any = None) -> Any:
+            """emit(name, payload=None, target=None, zone=None, match=None): fire the
             custom event `name`, running every passive subscribed via
             when='event:<name>'. Global handlers fire once; passing a
             `target` entity ALSO fires that target's team + own handlers
@@ -12189,7 +12196,12 @@ class FormulaEngine:
             that zone alone. `payload` is a dict readable in handlers via
             event_get / event_has. Returns the number of handlers fired.
             Decouples cause from effect — the GM's extensible hook
-            surface."""
+            surface. `match` names another match of this server that links
+            this one (a host there ran `!match link <this match>`): ITS
+            global handlers and zones run, on their own match, with
+            `sender_match` bound to this one's id; their lines show in its
+            channels, and the call returns None (a bell rung in the castle
+            is heard at the gate)."""
             if not isinstance(name, str) or not name:
                 raise FormulaError("emit(name, ...): name must be a non-empty string.")
             if payload is not None and not isinstance(payload, dict):
@@ -12197,6 +12209,20 @@ class FormulaEngine:
             if zone is not None and (not isinstance(zone, str)
                                      or match.zone_map(zone) is None):
                 raise FormulaError(f"emit(...): no zone `{zone}`.")
+            if dest_t is not None:
+                if target is not None or zone is not None:
+                    raise FormulaError(
+                        "emit(..., match=): the other match decides who "
+                        "answers; target= and zone= are for this one.")
+                mgr = CURRENT_WORKSPACE.get()
+                if mgr is None or mgr.matches.get(match.id) is not match:
+                    raise FormulaError("emit(..., match=): this formula runs "
+                                       "outside a server's matches.")
+                try:
+                    mgr.send_event(match, dest_t, name, payload)
+                except VTTError as ex:
+                    raise FormulaError(f"emit(..., match=): {ex}")
+                return None
             tid = None if target is None else _eid(target)
             lines = match.emit_event(name, payload, tid, zone=zone)
             ran = match.event_handlers_run
@@ -13577,7 +13603,51 @@ class FormulaEngine:
             _ws, _n, pf = _prefab_get("prefab_size", name)
             return [int(pf["width"]), int(pf["height"])]
 
+        def _map_shift(dx: Any, dy: Any, map: Any = None, fill: Any = None,
+                       carry: Any = None) -> bool:
+            """map_shift(dx, dy, map=None, fill=None, carry=None): scroll the
+            map by (dx, dy) cells, as `!map shift`: its tiles, zones, corpses,
+            voids and fog memory slide under the units (a chase, a train, a
+            river), and what passes the edge is gone. Units keep their cells,
+            but for the ones in `carry` (an id or a list of ids, such as
+            units_with_tag('scenery')), which go along with their whole
+            bodies. `fill` names a prefab stamped on the freed edge. False,
+            with nothing moved, when a carried unit would leave the map or
+            land on a unit that stays, or a void would slide under a unit."""
+            from logic import ScrollStopped
+            from prefab import edge_filler
+            mp = _map_arg(map, "map_shift") if map is not None \
+                else _cur_map()
+            for v, what in ((dx, "dx"), (dy, "dy")):
+                if not isinstance(v, int) or isinstance(v, bool):
+                    raise FormulaError(f"map_shift: {what} must be a whole "
+                                       f"number.")
+            ids = [] if carry is None else [_eid(c) for c in (
+                carry if isinstance(carry, (list, tuple)) else [carry])]
+            for eid in ids:
+                if eid not in match.entities:
+                    raise FormulaError(f"map_shift: unknown entity id "
+                                       f"'{eid}' in carry=.")
+            filler = None
+            if fill is not None:
+                ws, key_name, pf = _prefab_get("map_shift", fill)
+                filler = edge_filler(ws, match, mp, key_name, pf)
+            _cell_budget(len(mp.tiles) + sum(
+                len(z.get("cells") or ()) for z in mp.zones.values()),
+                "map_shift", cell_limit)
+            try:
+                done, log = match.shift_map(mp, dx, dy, ids, filler)
+            except ScrollStopped:
+                return False
+            except VTTError as ex:
+                raise FormulaError(f"map_shift: {ex}")
+            stamped = done.get("fill") or {}
+            match.surface_log(stamped.get("notes", []) + stamped.get("log", [])
+                              + log)
+            return True
+
         ns["stamp_prefab"] = _stamp_prefab
+        ns["map_shift"] = _map_shift
         ns["prefab_names"] = _prefab_names
         ns["prefab_size"] = _prefab_size
         ns["template_data"]        = _template_data

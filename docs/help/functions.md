@@ -1,7 +1,7 @@
 <!-- Written by tools/make_reference.py from the bot's own help texts. Edit those, then run the script. -->
 # Formula functions
 
-493 functions, as `!help function <name>` describes them.
+494 functions, as `!help function <name>` describes them.
 
 ### abs
 
@@ -663,10 +663,10 @@ the items of a list, or the KEYS of a dict (insertion order) — the loop source
 
 ### emit
 
-`emit(name, payload=None, target=None, zone=None)`
+`emit(name, payload=None, target=None, zone=None, match=None)`
 
 *changes the match (not allowed in $() arguments).*  
-fire the custom event `name`, running every passive subscribed via when='event:&lt;name>'. Global handlers fire once; passing a `target` entity ALSO fires that target's team + own handlers (self = target). Then every zone holding an `event:<name>` hook (its own or its definition's, #438) fires once; `zone=` fires that zone alone. `payload` is a dict readable in handlers via event_get / event_has. Returns the number of handlers fired. Decouples cause from effect — the GM's extensible hook surface.
+fire the custom event `name`, running every passive subscribed via when='event:&lt;name>'. Global handlers fire once; passing a `target` entity ALSO fires that target's team + own handlers (self = target). Then every zone holding an `event:<name>` hook (its own or its definition's, #438) fires once; `zone=` fires that zone alone. `payload` is a dict readable in handlers via event_get / event_has. Returns the number of handlers fired. Decouples cause from effect — the GM's extensible hook surface. `match` names another match of this server that links this one (a host there ran `!match link <this match>`): ITS global handlers and zones run, on their own match, with `sender_match` bound to this one's id; their lines show in its channels, and the call returns None (a bell rung in the castle is heard at the gate).
 
 ### end_turn
 
@@ -1451,6 +1451,13 @@ the name of the map the unit stands on (also entity[eid].map).
 
 *reads the match; usable in $().*  
 the map's role on the unit carrying it (#509), or None for a map of its own (a name, 'view' or '@&lt;unit>'; none = the formula's map).
+
+### map_shift
+
+`map_shift(dx, dy, map=None, fill=None, carry=None)`
+
+*changes the match (not allowed in $() arguments).*  
+scroll the map by (dx, dy) cells, as `!map shift`: its tiles, zones, corpses, voids and fog memory slide under the units (a chase, a train, a river), and what passes the edge is gone. Units keep their cells, but for the ones in `carry` (an id or a list of ids, such as units_with_tag('scenery')), which go along with their whole bodies. `fill` names a prefab stamped on the freed edge. False, with nothing moved, when a carried unit would leave the map or land on a unit that stays, or a void would slide under a unit.
 
 ### map_tags
 

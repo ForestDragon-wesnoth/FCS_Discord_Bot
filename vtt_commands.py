@@ -23,7 +23,7 @@ from match_history import (DEFINITION_KINDS, DefinitionLog, MatchHistory,
                            Snapshot, HistoryError, _now_iso)
 from storage import (storage_of, valid_id, fmt_bytes, server_label_file,
                      kept_copy_name)
-from prefab import capture_prefab, check_prefab, check_prefab_name, stamp_prefab, system_allows, Turn, PREFAB_KINDS, map_levels, carried_maps_lines
+from prefab import capture_prefab, check_prefab, check_prefab_name, stamp_prefab, edge_filler, system_allows, Turn, PREFAB_KINDS, map_levels, carried_maps_lines
 
 #used for Gamesystem-related commands
 from logic import (
@@ -391,7 +391,7 @@ ELEVATED_ARGS: Dict[str, frozenset] = {
                       "legend", "autoupdate", "background", "border", "mode",
                       "coords", "new", "remove", "rename", "copy", "use",
                       "var", "unseen", "attach", "detach", "void", "shape",
-                      "raycast", "random", "ground", "effect"}),
+                      "raycast", "random", "ground", "effect", "shift"}),
     "list": frozenset({"full", "autoupdate"}),
     # `!log` reads for anyone, but `clear` wipes the match's event log.
     "log": frozenset({"clear", "add"}),
@@ -2048,6 +2048,10 @@ class CommandRegistry:
                 hidden_label = (_command_label(name, [
                     "answer=???" if str(a).lower().startswith("answer=")
                     else a for a in args]) if private_answers else "")
+                if ("event", pre_active_mid) in sent:
+                    label += _EVENT_OUT_MARK
+                    if hidden_label:
+                        hidden_label += _EVENT_OUT_MARK
                 if pre_active_mid in sent:
                     # A formula sent units to another match: undoing this
                     # step changes this match only (_is_transfer_label).
@@ -2186,8 +2190,7 @@ def _release_holds(m: Optional[Match]) -> bool:
                          or m._hook_written) \
             or getattr(m, "_action_depth", 0) or m._death_hold_all:
         return False
-    # (_hook_written: a write that was refused after its hooks ran.)
-    m.surface_log(m.settle_hook_deaths() + m.release_death_holds())
+    m.surface_log(m.settle_held())
     return True
 
 
@@ -8705,7 +8708,7 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             _check_tail(args, 1, (), "!match links")
             if not m.links:
                 return await ctx.send(
-                    f"**{m.name}** accepts units from no other match "
+                    f"**{m.name}** accepts units and events from no other match "
                     f"(`!match link <id>` lets one send them).")
             def row(i: str) -> str:
                 o = mgr.matches.get(i)
@@ -8714,7 +8717,8 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                             f"`!match link {i}` trusts the one there now)")
                 return f"`{i}`"
             return await ctx.send(
-                f"**{m.name}** accepts units sent by transfer_entity from: "
+                f"**{m.name}** accepts units (transfer_entity) and events "
+                f"(emit with match=) from: "
                 + ", ".join(row(i) for i in m.links) + ".")
         if await return_help_if_not_enough_args(ctx, args, 2, "match", sub):
             return
@@ -8722,25 +8726,26 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         other = args[1]
         if sub == "unlink":
             if other not in m.links:
-                raise VTTError(f"**{m.name}** doesn't accept units from "
+                raise VTTError(f"**{m.name}** accepts nothing from "
                                f"`{other}`.")
             m.links.remove(other)
             m.link_stamps.pop(other, None)
             return await ctx.send(f"**{m.name}** no longer accepts units "
-                                  f"from `{other}`.")
+                                  f"and events from `{other}`.")
         if other == m.id:
             raise VTTError("A match can't link to itself.")
         if other not in mgr.matches:
             raise NotFound(f"No match with id `{other}` (see `!match list`).")
         if mgr.link_trusts(m, mgr.matches[other]):
-            return await ctx.send(f"**{m.name}** already accepts units from "
-                                  f"`{other}`.")
+            return await ctx.send(f"**{m.name}** already accepts units "
+                                  f"and events from `{other}`.")
         if other not in m.links:
             m.links.append(other)
         m.link_stamps[other] = mgr.matches[other].uid
         return await ctx.send(
-            f"**{m.name}** now accepts units that formulas in `{other}` send "
-            f"with transfer_entity (`!match unlink {other}` revokes it).")
+            f"**{m.name}** now accepts what formulas in `{other}` send: "
+            f"units (transfer_entity) and events (emit with match=). "
+            f"`!match unlink {other}` revokes it.")
     if sub == "rename":
         if await return_help_if_not_enough_args(ctx, args, 3, "match", "rename"):
             return
@@ -9246,7 +9251,9 @@ registry.annotate_sub(
     "match", "link",
     usage="!match link <id>",
     desc=("Let formulas in match <id> send units into THIS match with "
-          "transfer_entity (a portal tile's hook, an action). The "
+          "transfer_entity (a portal tile's hook, an action) and fire "
+          "events here with emit(name, payload, match=) (a bell rung in one "
+          "match heard in the other). The "
           "destination opts in, so a table can't push units into another's "
           "match. Saved with this match; `!match unlink <id>` revokes it, "
           "`!match links` lists them. `!ent transfer` keeps its own check "
@@ -9255,7 +9262,8 @@ registry.annotate_sub(
 registry.annotate_sub(
     "match", "unlink",
     usage="!match unlink <id>",
-    desc="Stop accepting units that formulas in match <id> send here."
+    desc="Stop accepting the units and events formulas in match <id> send "
+         "here."
 )
 registry.annotate_sub(
     "match", "links",
@@ -27150,12 +27158,37 @@ async def _post_to_gm(ctx: ReplyContext, mgr: MatchManager) -> None:
                     "\n".join([where + head] + lines), at, mgr))
 
 
+async def _post_event_lines(ctx: ReplyContext, mgr: MatchManager) -> None:
+    """Post what the handlers of events from linked matches said (#693,
+    MatchManager.send_event) to every channel showing their match, one post
+    per match as that channel's view reads it. (A match no channel shows
+    kept them for its hosts already.)"""
+    posts, mgr._event_posts = mgr._event_posts, []
+    told: Dict[Tuple[str, str], List[str]] = {}
+    for mid, src, _name, lines in posts:
+        told.setdefault((mid, src), []).extend(lines)
+    poster = getattr(ctx, "post_to_channel", None)
+    for (mid, src), lines in told.items():
+        if poster is None or mid not in mgr.matches:
+            continue
+        for ck in [c for c, at in mgr.active_by_channel.items() if at == mid]:
+            shown = _filter_unit_lines("\n".join(lines),
+                                       _ChannelCtx(ctx, ck), mgr)
+            if shown.strip():
+                text = f"📨 From match `{src}`:\n{shown}"
+                if ck == ctx.channel_key:
+                    await ctx.send(text)
+                else:
+                    await poster(ck, text)
+
+
 async def _post_window_elsewhere(ctx: ReplyContext, mgr: MatchManager
                                  ) -> None:
     """Post the reaction windows this command opened to the team channels
     reactions._note_team_posts recorded (R5), each as its channel's view
     reads it, through the surface's `post_to_channel`. A surface without it
     (a replay, a simulation) posts nothing."""
+    await _post_event_lines(ctx, mgr)
     posts = getattr(mgr, "_window_posts", None)
     if not posts:
         return
@@ -29078,6 +29111,69 @@ def _void_summary(m: "Match", mp: "Map", res: Dict[str, Any]) -> List[str]:
     return lines
 
 
+def _scroll_text(m: Match, s: Dict[str, Any]) -> str:
+    """What a scroll (Match.shift_map's summary) did beyond the sliding."""
+    unseen, bits = s["unseen"], []
+    if s["killed"]:
+        bits.append("killed " + m.view_names_text(s["killed"], unseen))
+    if s["carried"]:
+        bits.append("carried along: " + m.units_named_text(s["carried"]))
+    over = []
+    if s["dropped_tiles"]:
+        over.append(f"{s['dropped_tiles']} tile cell(s)")
+    if s["clipped_zone_cells"]:
+        over.append(f"{s['clipped_zone_cells']} zone cell(s)")
+    if s["dropped_corpses"]:
+        over.append("the corpses of " + m.view_names_text(
+            s["dropped_corpses"], unseen))
+    if over:
+        bits.append("over the edge went " + ", ".join(over))
+    if s["removed_zones"]:
+        bits.append("zones gone with their last cell: " + m.view_names_text(
+            s["removed_zones"], unseen, "zone"))
+    return ("; ".join(bits)[:1].upper() + "; ".join(bits)[1:] + "."
+            if bits else "")
+
+
+def _map_shift(ctx: ReplyContext, m: Match, mgr: MatchManager,
+               args: List[str], mp: Map) -> str:
+    """`!map shift <dir> [<n>] [fill=<prefab>] [carry=<selector>]` (#730)."""
+    usage = "!map shift <dir> [<n>] [fill=<prefab>] [carry=<selector>]"
+    words = [a for a in args[1:] if "=" not in a]
+    opts = {a.split("=", 1)[0].lower(): a.split("=", 1)[1]
+            for a in args[1:] if "=" in a}
+    if not 1 <= len(words) <= 2:
+        raise VTTError(f"Usage: `{usage}`.")
+    way = normalize_direction(words[0])
+    if way not in DIRECTION_VECTORS:
+        raise VTTError(f"`{words[0]}` is not a direction.")
+    n = _parse_count(words[1], usage) if len(words) > 1 else 1
+    notes: List[str] = []
+    carry: List[str] = []
+    if opts.get("carry"):
+        ids = [_resolve_eid(m, t) for t in opts["carry"].split(",") if t]
+        carry = ids if all(i in m.entities for i in ids) else \
+            _target_selector(ctx, m, notes)(
+                "entity", split_command_line(opts["carry"]), True)
+    fill = None
+    if opts.get("fill"):
+        fill = edge_filler(mgr, m, mp, *_get_prefab(mgr, opts["fill"],
+                                                    read=True))
+    dx, dy = DIRECTION_VECTORS[way]
+    s, log = m.shift_map(mp, dx * n, dy * n, carry, fill)
+    said = [f"Scrolled map `{mp.name}` {n} cell(s) {way}. "
+            + _scroll_text(m, s)]
+    if s.get("fill"):
+        res = s["fill"]
+        said[0] = (said[0].rstrip() + f" Prefab `{opts['fill']}` fills the "
+                   f"freed edge" + (": " + ", ".join(
+                       f"`{u}`" for u in res["units"]) if res["units"]
+                       else "") + ".")
+        notes += res["notes"] + res["log"]
+    return "\n".join([said[0].rstrip()] + notes + log + [
+        _map_render_reply(ctx, m, [], mp=mp)])
+
+
 async def _map_void(ctx: ReplyContext, m: "Match", args: List[str],
                     mp: "Map"):
     """`!map void list | add | remove ...`: the map's void cells."""
@@ -29271,6 +29367,7 @@ for _sub, _usage in (
         ("color", "!map color <on|off>"),
         ("teamcolor", "!map teamcolor <list | clear <team> | <team> <color> [ascii=<name>] [style=solid|dashed|dotted|double]>"),
         ("resize", "!map resize <w> <h> [anchor] [map=<map>]"),
+        ("shift", "!map shift <dir> [<n>] [fill=<prefab>] [carry=<selector>] [map=<map>]"),
         ("layer", "!map layer <list | <name> <on|off>> [map=<map>]"),
         ("effect", " | ".join(f"{u} [map=<map>]" for u in effect_usage(
             "!map effect").split(" | "))),
@@ -29634,7 +29731,7 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # maps names them; a list or `all` runs it on each); anything else
     # reads or renders one map by the hierarchy (`!map center <eid>`
     # frames that unit's map).
-    writes = (sub == "resize"
+    writes = (sub in ("resize", "shift")
               or (sub == "void" and len(args) >= 2
                   and args[1].lower() != "list")
               or (sub in ("background", "border", "unseen", "ground")
@@ -30084,6 +30181,8 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if log:
             msg = msg + "\n" + "\n".join(log)
         return await ctx.send(msg + "\n" + _map_render_reply(ctx, m, [], mp=mp))
+    if sub == "shift":
+        return await ctx.send(_map_shift(ctx, m, mgr, args, mp))
     # ---- !map effect add|remove|list|clear (#696) ----
     if args and args[0].lower() == "effect":
         what = (f"map `{mp.name}`" if len(m.maps) > 1
@@ -33527,6 +33626,12 @@ def _restore_snapshot(mgr: MatchManager, mid: str, snapshot: Snapshot,
             and _is_transfer_label(x.label)
             for x in old.history.command_saves):
         notes.append(_TRANSFER_UNDO_NOTE)
+    if notes is not None and any(
+            x.sequence >= snapshot.sequence and (
+                _EVENT_OUT_MARK in str(x.label)
+                or _EVENT_IN_RE.fullmatch(str(x.label)))
+            for x in old.history.command_saves):
+        notes.append(_EVENT_UNDO_NOTE)
     new_match = Match.from_dict(snapshot.state)
     # A link to a match deleted since stays gone (deleting a match drops
     # it from every match's links).
@@ -33693,6 +33798,14 @@ _TRANSFER_LABELS = ("!ent transfer", "transfer_entity")
 _TRANSFER_OUT_MARK = " [transfer_entity]"
 
 
+# ... or an event (emit(match=), #693).
+_EVENT_OUT_MARK = " [emit to a linked match]"
+_EVENT_IN_RE = re.compile(r"event .+ \(from [^\s()]+\)")
+_EVENT_UNDO_NOTE = (
+    "⚠️ This undid an event sent between matches on THIS match only: the "
+    "other match keeps its side (undo there separately).")
+
+
 def _is_transfer_label(label: Any) -> bool:
     """Whether an undo step moved a unit between matches (either side)."""
     label = str(label)
@@ -33730,8 +33843,9 @@ def _check_overwrite(full: str, shown: str, overwrite: bool) -> None:
 
 
 def _bindings_suffix(notes: List[str]) -> str:
-    warn = [n for n in notes if n == _TRANSFER_UNDO_NOTE]
-    rest = [n for n in notes if n != _TRANSFER_UNDO_NOTE]
+    sides = (_TRANSFER_UNDO_NOTE, _EVENT_UNDO_NOTE)
+    warn = [n for n in notes if n in sides]
+    rest = [n for n in notes if n not in sides]
     return ((" Channels: " + "; ".join(rest) + ".") if rest else "") + \
         "".join("\n" + w for w in warn)
 
@@ -44655,6 +44769,7 @@ def _restore_all_matches(mgr: MatchManager, snap: Dict[str, Any],
     are left as they are unless deleted or replaced (comparing a big match
     nobody touched cost a serialization per run)."""
     # A reaction window the undone lines opened isn't posted (R5).
+    mgr._event_posts = []
     if getattr(mgr, "_window_posts", None):
         mgr._window_posts = []
     if getattr(mgr, "_gm_posts", None):

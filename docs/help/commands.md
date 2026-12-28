@@ -544,6 +544,7 @@ Render the ASCII map for the active match, from this channel's POV. On large map
 - `!map scene [full] [list | describe] [as=<team>] [hide=<layers>] [coords=on|off] [legend=on|off] [map=<map>]`
 - `!map shape <map> <mask ...>`  
   Give a map the shape a mask draws, laid from its top-left cell: one character per cell, a space for a void, any other character a cell; cells past a short row or below the last row are void. Rows go on their own lines (in a ``` block on Discord, so the spaces stay) or, on one line, between `/`. Add `confirm` after the mask when the reshape drops something (as `!map void add`). `!map new <name> shape=<mask>` makes a map the mask's size.
+- `!map shift <dir> [<n>] [fill=<prefab>] [carry=<selector>] [map=<map>]`
 - `!map teamcolor <list | clear <team> | <team> <color> [ascii=<name>] [style=solid|dashed|dotted|double]>`
 - `!map unseen [show | blank_named | blank_unnamed | hidden | default] [map=<map>]`
 - `!map use [<map> | clear]`
@@ -573,7 +574,7 @@ List matches, create one, or switch the active match for this channel.
 - `!match journal [n] | !match journal export <file> [overwrite]`  
   The match's command journal, newest first (default the last 15): every command that changed it, with who ran it and when, plus stored states (an undo or history restore, a `!run` file, a change made from another channel), edits to its systems and the server's templates. `export <file>` writes it, with the state, systems and templates it starts from, to the saves folder for `!match replay` (administrators). Hosts only; its size is the command_journal_limit rule.
 - `!match link <id>`  
-  Let formulas in match &lt;id> send units into THIS match with transfer_entity (a portal tile's hook, an action). The destination opts in, so a table can't push units into another's match. Saved with this match; `!match unlink <id>` revokes it, `!match links` lists them. `!ent transfer` keeps its own check (a host of both matches).
+  Let formulas in match &lt;id> send units into THIS match with transfer_entity (a portal tile's hook, an action) and fire events here with emit(name, payload, match=) (a bell rung in one match heard in the other). The destination opts in, so a table can't push units into another's match. Saved with this match; `!match unlink <id>` revokes it, `!match links` lists them. `!ent transfer` keeps its own check (a host of both matches).
 - `!match links`  
   The matches whose formulas may send units into this one.
 - `!match list`  
@@ -607,7 +608,7 @@ List matches, create one, or switch the active match for this channel.
 - `!match unbind [<id>]`  
   Unbind THIS channel from a match (defaults to the active one).
 - `!match unlink <id>`  
-  Stop accepting units that formulas in match &lt;id> send here.
+  Stop accepting the units and events formulas in match &lt;id> send here.
 - `!match use <id>`  
   Set the current channel's active match.
 - `!match var <set <path> <value> | get <path> | unset <path> | list>`  
