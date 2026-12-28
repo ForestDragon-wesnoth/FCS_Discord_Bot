@@ -201,6 +201,24 @@ each(...)`) and pointing at `!help functions loopable` (Y10). Iterations are bou
 (`map_with(items, f)`, `filter_with`, `sort_by(items, f, desc=False)`; `f` is
 a `!func` name or a lambda; banned in `$()`, since a `!func` may write).
 
+**attempt()** (#694, 1779-1780). `attempt('<fn>', args...)` calls a
+built-in or a `!func` and gives None when it refuses; what that call changed
+(match, other matches, lines, death holds) is taken back
+(`action.Undoable`), the program goes on, and `attempt_error()` holds the
+reason. A refusal is what a command would answer with ❌: `fail()`, a
+VTTError, a built-in's own refusal, a refused `cmd` line (its reply is taken
+out). A MISTAKE still stops the program (`formula._mistake`,
+`_is_refusal`): a misspelt var or function, wrong arguments, a limit rule
+reached. The choices inside it still ask. Counted as a mutator (banned in
+`$()`, refused in a condition when what it calls writes). The index reads
+its first argument as the function called (`called_name`), so a rename, lint
+and `!search` follow it.
+
+**columns()** (#724, 1781). `columns(rows, headers=None, align=None)` (pure)
+gives the lines of a table, numbers to the right (`align`: a letter `l` /
+`r` / `c` per column); `say()`, `!say` and `!eval` print it in a code block
+on lines of its own. Wide characters count two (`_text_width`).
+
 **Maps.** A coordinate on another map is `[x, y, map]`; unit-less spatial
 functions take `map=` (§7.8 "Maps in formulas").
 

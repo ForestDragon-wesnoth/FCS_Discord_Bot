@@ -627,6 +627,8 @@ back, load the schema with `ToolSearch` before calling
   parameters), the queries (`find`, `data_matches`), the rewrites
   (`plan_rename`, `plan_var_rename`, `plan_replace`, `apply_plan`) and
   the lints (`lint_slot`, `arity_specs`, `var_typo_findings`).
+- **`working.py`**: `!eval show`: notes the values a formula computes and
+  prints it worked out step by step (§7.7).
 - **`completion.py`**: Tab completion for a typed line, shared by gui.py and
   cli.py (readline). It walks the typed words through the command's usage
   strings (`_usage_tails` / `_usage_tokens`, the stray-word check's
