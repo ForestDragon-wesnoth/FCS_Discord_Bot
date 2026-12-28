@@ -70832,3 +70832,424 @@ SCENARIO 1773 — a hook failing at every step says so once
 
 Expected: the failing passive's ⚠️ line stood between the other passive's
 lines at every step; one line with a count says it.
+
+SCENARIO 1774 — picking several, and sharing out an amount
+-----------------------------------------------------------
+!match new t1774 T 12 8
+!match use t1774
+!ent add gob Gob 10 5 3 3
+!ent add orc Orc 10 5 4 3
+!ent add ogre Ogre 30 1 6 3 footprint_w=2 footprint_h=2
+!ent set_var gob actions.volley {"target":"none","body":"for t in each(choose_many('Targets', ['orc','ogre'], 2)):\n    entity[t].hp -= 3"}
+!action gob volley
+?? Targets
+!assert "entity[orc].hp == 10 and entity[ogre].hp == 30"
+?choose orc
+!assert "entity[orc].hp == 10"
+!action gob volley
+?choose orc,ogre
+!assert "entity[orc].hp == 7 and entity[ogre].hp == 27"
+!action gob volley answer=orc,orc
+?? `orc` is picked twice
+!assert "entity[orc].hp == 7"
+!ent set_var gob actions.missiles {"target":"none","body":"got = choose_split('Missiles', ['orc','ogre'], 5, each_max=4)\nfor t, n in items(got):\n    entity[t].hp -= n"}
+!action gob missiles
+?choose orc:1,ogre:4
+!assert "entity[orc].hp == 6 and entity[ogre].hp == 23"
+!action gob missiles answer=orc:5
+?? `orc` takes at most 4, got 5
+!action gob missiles answer=orc:1,ogre:3
+?? the amounts come to 4; share out 5
+!assert "entity[orc].hp == 6 and entity[ogre].hp == 23"
+!ent set_var gob actions.maybe {"target":"none","body":"got = choose_many('Guards', ['orc','ogre'], 2, up_to=True)\nsay('guards:', list_text(got) if got else 'nobody')"}
+!action gob maybe answer=none
+?? guards: nobody
+!action gob maybe answer=ogre
+?? guards: Ogre
+
+Expected: choose_many() waits for exactly the number asked (two targets), or up
+to it with up_to=True; a wrong answer changes nothing. choose_split() shares out
+an amount, each option at most each_max of it.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1775 — a choice nobody is there to answer
+---------------------------------------------------
+!match new t1775 T 12 8
+!match use t1775
+!ent add gob Gob 10 5 3 3 team=red
+!ent add orc Orc 10 5 6 3 team=blue
+!ent set_var gob actions.taunt {"target":"none","body":"w = choose('Shout?', ['Boo', 'Rar'], default='Rar')\nsay('shouts', w)"}
+!action gob taunt
+?? Shout?
+?choose Boo
+?? shouts Boo
+!passive add gob angry on_damage_taken "use_action(self, 'taunt')"
+!ent damage gob 1
+?? shouts Rar
+!ent set_var gob actions.taunt.body "w = choose('Shout?', ['Boo', 'Rar'])\nsay('shouts', w)"
+!ent damage gob 1
+?? it needs a choice
+!assert "entity[gob].hp == 8"
+!ent set_var gob actions.taunt.body "n = choose_number('How loud?', 1, 5, default=3)\nsay('loud', n)"
+!ent damage gob 1
+?? loud 3
+!action gob taunt answer=5
+?? loud 5
+
+Expected: an action a passive runs has nobody to ask: a choice with default=
+takes it there, and asks when a player types the action. Without a default the
+use is refused, naming the question.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1776 — a template that asks as it spawns
+--------------------------------------------------
+!match new t1776 T 14 8
+!match use t1776
+!ent add smith Smith 20 5 1 1
+!template save smith t1776_knight
+!template on_spawn t1776_knight "w = choose('Weapon', ['sword', 'mace'])\nentity[self].weapon = w\nentity[self].skills = choose_many('Skills', ['ride', 'shout', 'climb'], 2)"
+!template spawn t1776_knight 3 3 id=bors
+?? Weapon
+!list
+?! bors
+?choose mace
+?? Skills
+?choose ride,climb
+!assert "entity[bors].weapon == 'mace' and entity[bors].skills == ['ride', 'climb']"
+!template spawn t1776_knight 5 3 id=gwen answer=sword answer=shout,ride name="Lady Gwen"
+!assert "entity[gwen].weapon == 'sword' and entity[gwen].name == 'Lady Gwen'"
+!template spawn t1776_knight 7 3 count=2 name="Page {n}" answer=mace answer=ride,shout answer=sword answer=climb,shout
+!assert "entity[t1776_knight].name == 'Page 1' and entity[t1776_knight2].name == 'Page 2'"
+!assert "entity[t1776_knight].weapon == 'mace' and entity[t1776_knight2].weapon == 'sword'"
+!template spawn t1776_knight 9 5 id=late answer=axe
+?? invalid choice 'axe'
+!template spawn t1776_knight 9 5 id=late name=Late set.name=Later answer=mace answer=ride,shout
+!template spawn t1776_knight 9 5 id=late answer=mace answer=ride,shout answer=extra
+!list
+?? late
+!undo command 1
+!list
+?! late
+?? t1776_knight2
+
+Expected: `choose` in a template's code opens a menu, and nothing stands on the
+map until the last question is answered; `answer=` gives the answers at once,
+unit by unit with count=, and `{n}` in name= is the copy's number.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1777 — the questions of a summon, a gift, and a reacting enemy
+------------------------------------------------------------------------
+!match new t1777 T 14 8
+!match use t1777
+!ent add gob Gob 10 5 1 1
+!ent add imp Imp 4 5 2 1
+!template save imp t1777_imp
+!template on_spawn t1777_imp "entity[self].element = choose('Element', ['fire', 'ice'])"
+!ent set_var gob actions.call {"target":"none","body":"side = choose('Where?', ['north', 'south'])\nx = summon_template('t1777_imp', 8, 2 if side == 'north' else 6)\nentity[x].caller = self"}
+!action gob call
+?choose south
+?? Element
+?choose ice
+!assert "len(all_entities()) == 3 and cell_entity(8, 6) == 't1777_imp'"
+!assert "entity[t1777_imp].element == 'ice' and entity[t1777_imp].caller == 'gob'"
+!action gob call answer=north answer=fire
+!assert "entity[t1777_imp2].element == 'fire' and entity[t1777_imp2].y == 2"
+!passive add gob horde on_turn_start "summon_template('t1777_imp', 10, 4)"
+!turn next
+?? it needs a choice
+!assert "len(all_entities()) == 4"
+!template on_spawn t1777_imp "entity[self].element = choose('Element', ['fire', 'ice'], default='fire')"
+!turn set gob
+!assert "entity[t1777_imp3].element == 'fire'"
+!ent add orc Orc 10 5 3 5
+!ent set_var orc actions.parry {"reacts_to": "attack", "before": "say('parry')"}
+!ent set_var gob ammo 3
+!ent set_var gob actions.aim {"target":"none","tags":"attack","prepare":"entity[self].ammo -= 1","body":"say('at the', choose('Aim', ['head', 'legs']))"}
+!action gob aim
+?? Aim
+!assert "entity[gob].ammo == 3"
+?choose legs
+?? at the legs
+!assert "entity[gob].ammo == 2"
+
+Expected: a summon in an action asks its template's question as part of the
+action. A passive's summon has nobody to ask: it is refused without a default
+and spawns nothing. An enemy able to react leaves the action its menu, and what
+`prepare` paid is paid once.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1778 — renaming a unit from a formula
+-----------------------------------------------
+!match new t1778 T 12 8
+!match use t1778
+!ent add egg Egg 5 1 2 2
+!ent add ogre Ogre 30 8 5 4 footprint_w=2 footprint_h=2
+!func def crown u "set_name(u, entity[u].name + ' the Great')\nreturn entity[u].name"
+!eval "crown('ogre')"
+!assert "entity[ogre].name == 'Ogre the Great'"
+!list
+?? Ogre the Great (ogre)
+!eval "set_name('egg', '  ')"
+!assert "entity[egg].name == 'Egg'"
+!eval "entity[egg].name = 'Chick'"
+?? set_name(<id>, <name>)
+!ent info $(set_name('egg', 'Hacked'))
+?? banned
+!assert "entity[egg].name == 'Egg'"
+!undo command 1
+!assert "entity[ogre].name == 'Ogre'"
+!passive add egg hatch on_turn_start "set_name(self, 'Dragon')"
+!turn set egg
+!assert "entity[egg].name == 'Dragon'"
+
+Expected: set_name() writes a unit's display name; a blank one, a `$()` word
+and a direct write of the reserved `name` are refused.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1779 — attempt(): a refusal the program survives
+----------------------------------------------------------
+!match new t1779 T 12 8
+!match use t1779
+!ent add ogre Ogre 30 2 3 5 footprint_w=2 footprint_h=2
+!ent add rock Rock 5 6 3 1
+!ent add cart Cart 20 10 6 1
+!ent set_var cart slots {"seat":{"capacity":1}}
+!ent add rat Rat 3 9 2 1
+!mount rat cart seat
+!ent set_var ogre actions.charge {"target":"none","body":"went = attempt('move_entity', self, 5, 3)\nif went is None:\n    say('blocked:', attempt_error())\n    went = attempt('move_entity', self, 3, 5)\nsay('stands at', entity[self].x, entity[self].y, attempt_error())"}
+!action ogre charge
+?? blocked: >> stands at 3 5
+!assert "entity[ogre].x == 3 and entity[ogre].y == 5 and cell_entity(4, 6) == 'ogre'"
+!func def board u "entity[u].tired = 1\nstatus_apply(u, 'winded')\ndeal_damage(u, 2)\nmount(u, 'cart', 'seat')\nreturn 'aboard'"
+!ent set_var rock actions.climb {"target":"none","body":"r = attempt('board', self)\nentity[self].tries = 1\nsay(r, attempt_error())"}
+!action rock climb
+?? None slot 'seat' is full
+?! takes 2 damage
+!assert "entity[rock].hp == 5 and not status_has('rock', 'winded') and var_get('rock', 'tired', 0) == 0"
+!assert "entity[rock].tries == 1"
+!ent remove rat
+!action rock climb
+?? takes 2 damage >> aboard
+!assert "entity[rock].hp == 3 and mount_of('rock') == 'cart' and entity[rock].tired == 1"
+
+Expected: attempt() gives None when the function it calls refuses, takes back
+only what that call did (the status, the damage and its line, the var), and the
+program goes on with attempt_error() holding the reason.
+
+SCENARIO 1780 — attempt(): mistakes still stop the program
+-----------------------------------------------------------
+!match new t1780 T 12 8
+!match use t1780
+!ent add gob Gob 10 5 3 3
+!ent add rat Rat 5 1 6 3
+!func def typo u "entity[u].hp -= 3\nreturn entity[u].hpp"
+!ent set_var gob actions.a {"target":"none","body":"entity[self].hp -= 1\nsay(attempt('typo', self))"}
+!action gob a
+?? Variable 'hpp' is not defined
+!assert "entity[gob].hp == 10"
+!ent set_var gob actions.a.body "say(attempt('deal_damage', self))"
+!action gob a
+?? deal_damage() missing 1 required
+!ent set_var gob actions.a.body "say(attempt('moove', self))"
+?? calls `moove`, which is neither built in
+!ent set_var gob actions.a.body "attempt('cmd', '!ent move gob 50 left')\nsay('no:', attempt_error())\nattempt('cmd', 'ent hp gob -1')\nsay('yes:', attempt_error(), entity[self].hp)\nattempt('fail', 'cost', 'no gold')\nsay(attempt_error())"
+!action gob a
+?? no: (0,3) outside 12x8 >> yes:  9 >> no gold
+?! ❌
+!ent info $(attempt('kill', 'rat'))
+?? banned
+!ent set_var gob actions.a.condition "attempt('kill', 'rat') or True"
+!action gob a
+?? only reads
+!assert "entity[rat].hp == 5 and entity[gob].hp == 9"
+!ent set_var gob actions.b {"target":"none","body":"attempt('typo', self)"}
+!func rename typo typist
+!ent get gob actions.b.body
+?? attempt('typist', self)
+
+Expected: a misspelt var, a wrong number of arguments and an unknown function
+are mistakes, and cancel the action as ever. A command line that refuses counts
+as a refusal and prints nothing; cmd() reads a line typed with its `!`.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1781 — columns(): a table from a formula
+--------------------------------------------------
+!match new t1781 T 12 8
+!match use t1781
+!ent add gob Gob 10 5 3 3 gold=120
+!ent add ogre Ogre 30 1 6 3 footprint_w=2 footprint_h=2 gold=5
+!eval "columns(map_with(sorted(all_entities()), lambda u: [entity[u].name, entity[u].hp, entity[u].gold]), ['Unit', 'HP', 'Gold'])"
+?? Unit  HP  Gold >> Gob   10   120 >> Ogre  30     5
+!ent set_var gob actions.ledger {"target":"none","body":"say('The books:', columns([['iron', 12], ['a very long name', 3]]), 'done')"}
+!action gob ledger
+?? The books: >> iron >> 12 >> a very long name >> 3 >> done
+!eval "columns([['a', 1], ['b']], ['x', 'y'], align='rl')"
+!eval "columns([['a', 1, 2]], ['x', 'y'])"
+?? a  1  2
+!eval "columns('abc')"
+?? ❌
+!say $(columns([['gob', entity[gob].hp]]))
+
+Expected: columns() lines the cells of each row up, numbers to the right, with
+an optional heading row; say() and `!eval` print it in a code block.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1782 — !eval show: a formula worked out step by step
+--------------------------------------------------------------
+!match new t1782 T 12 8
+!match use t1782
+!match rng set 4
+!ent add gob Gob 10 5 3 3 str=14 prof=2
+!ent add ogre Ogre 30 1 6 3 footprint_w=2 footprint_h=2 armor=3
+!func def mod n "return (n - 10) // 2"
+!eval show "mod(entity[gob].str) + entity[gob].prof"
+?? mod(14) + 2 >> 2 + 2 >> 4
+!eval show --as gob "max(0, roll('1d6') + entity[self].str - entity[ogre].armor)"
+?? 14 - 3
+!eval show "bonus = entity[gob].prof * 2\nentity[ogre].hp -= bonus + 1\nentity[ogre].hp"
+!assert "entity[ogre].hp == 25"
+!eval show "entity[gob].str + entity[gob].dexx"
+?? ❌
+!eval show "entity_distance('gob', 'ogre') if entity[gob].hp > 5 else 99"
+?? if 10 > 5 else 99 >> 3
+!help eval
+?? show
+
+Expected: the formula, then each round of values put into it, down to the
+result; a failing formula says how far it came.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1783 — connected and spreading areas
+----------------------------------------------
+!match new t1783 T 14 9
+!match use t1783
+!tile def new water glyph=~ tags=liquid
+!tile def new wall glyph=# block=True opaque=True tags=solid
+!tile fill water rect 1 1 3 3
+!tile fill water 4 3
+!tile fill water rect 5 1 6 2
+!map preview connected 1 1
+?? 10 cell(s)
+!tile fill connected 5 1 glyph %
+?? 4 tile(s)
+!assert "len(cells_connected(1, 1)) == 10 and [5, 1] not in cells_connected(1, 1)"
+!tile fill wall rect 9 1 14 6
+!tile clear rect 10 2 13 5
+!assert "len(cells_connected(10, 2, los='sight')) == 16"
+!assert "len(cells_connected(10, 2, los='sight', edge=True)) == 36"
+!zone new gas spread 10 2 200
+!assert "len(zone_cells('gas')) == 16"
+!tile clear 9 5
+!zone new leak spread 10 5 18
+!assert "len(zone_cells('leak')) == 18 and cell_in_zone(7, 5, 'leak')"
+!ent add ogre Ogre 30 11 3 1 footprint_w=2 footprint_h=2
+!assert "len(cells_spread('ogre', n=6)) == 6"
+!assert "len(cells_spread('ogre', n=4)) == 4 and cells_spread('ogre', n=4) == footprint_cells('ogre')"
+!assert "cells_spread(1, 9, 100, steps=2) == [[1, 9], [1, 8], [2, 9], [1, 7], [2, 8], [3, 9]]"
+!eval "cells_spread(1, 9)"
+?? n is how many cells it fills
+!map preview connected 1 1 same=height
+?? ❌
+!map preview connected 1 1 width=3
+?? ❌
+!ent set_var ogre actions.fume {"target":"none","body":"for x, y in cells_spread(self, n=9, los='sight'):\n    tile_set(x, y, 'smoke', True)\n    tile_set(x, y, 'tags', ['smoky'])"}
+!action ogre fume
+!assert "len(shape_cells('cells:tag:smoky')) == 9 and tile_get(11, 2, 'smoke', False) and not tile_has(8, 5, 'smoke')"
+
+Expected: `connected` takes every cell reached through cells of the same
+template (or `same=` tags / data, or what a line kind crosses; `edge=yes` with
+the walls around it); `spread` takes the nearest n cells reached through open
+ground, out through a gap, from a cell or a unit's whole body.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1784 — shapes added, cut out and crossed
+--------------------------------------------------
+!match new t1784 T 14 9
+!match use t1784
+!tile def new water glyph=~ tags=liquid
+!tile fill water rect 1 1 6 2
+!zone new ring burst 8 5 2 minus burst 8 5 1
+!assert "len(zone_cells('ring')) == 16 and not cell_in_zone(8, 5, 'ring')"
+!zone new l rect 1 5 2 8 plus rect 3 8 5 8
+!assert "len(zone_cells('l')) == 11"
+!zone new shore burst 5 3 2 and cells:tag:liquid
+!assert "len(zone_cells('shore')) == 8"
+!zone new both burst 8 5 2 minus burst 8 5 1 plus 8 5
+!assert "len(zone_cells('both')) == 17 and cell_in_zone(8, 5, 'both')"
+!assert "len(shape_cells('connected 1 1 minus rect 1 1 1 2')) == 10"
+!tile clear connected 1 1 minus 1 1
+!assert "tile_template_of(1, 1) == 'water' and not tile_template_of(2, 1)"
+!map preview burst 3 3 1 minus
+?? ❌
+!map preview burst 3 3 2 cover minus 3 3
+?? ❌
+!map void add rect 1 5 2 8 plus rect 13 1 14 2 confirm
+!assert "is_void(1, 5) and is_void(14, 2) and not is_void(3, 8)"
+?tab "!zone fill ring burst 8 5 2 "
+?? minus
+?tab "!map preview co"
+?? connected
+?tab "!zone fill ring burst 1 1 1 minus spread 1 1 3 s"
+?? steps=
+
+Expected: `minus`, `plus` and `and` join shapes from left to right, each shape
+with its own options, in every command that takes an area.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1785 — a preview floods only what the team sees
+---------------------------------------------------------
+!match new t1785 T 14 9
+!match use t1785
+!tile def new water glyph=~ tags=liquid
+!tile fill water rect 1 1 12 2
+!match fog on
+!ent add hero Hero 10 5 2 3 team=red fog_vision_radius=3
+!map preview connected 1 1
+?? 24 cell(s)
+!as view red
+!map preview connected 1 1
+?? 15 cell(s)
+!as view off
+!zone new pool connected 1 1
+!assert "len(zone_cells('pool')) == 24"
+
+Expected: the reply to a fogged team counts and draws only the part of the lake
+that team sees; a GM's command takes the whole of it.
+
+SCENARIO 1786 — amounts as a share of the maximum
+--------------------------------------------------
+!match new t1786 T 12 8
+!match use t1786
+!ent add gob Gob 40 5 3 1 stamina=10 max_stamina=10 mana=4
+!ent add ogre Ogre 30 8 3 1 footprint_w=2 footprint_h=2
+!ent hp gob 50%
+!assert "entity[gob].hp == 20"
+!ent hp gob -25%
+!assert "entity[gob].hp == 10"
+!ent hp gob +10%
+!assert "entity[gob].hp == 14"
+!ent hp gob =100%
+!assert "entity[gob].hp == 40"
+!ent damage gob 25% pool=stamina
+!assert "entity[gob].stamina == 8"
+!ent damage gob 25% pool=mana
+?? none for `mana`
+!assert "entity[gob].mana == 4"
+!clamp add gob mana max=8
+!ent damage gob 25% pool=mana
+!assert "entity[gob].mana == 2"
+!damage explain - ogre 12.5%
+!ent damage ogre 20%
+!assert "entity[ogre].hp == 24"
+!ent heal ogre 10%
+!assert "entity[ogre].hp == 27"
+!ent hp ogre $(5 * 10)%
+!assert "entity[ogre].hp == 15"
+!ent hp ogre %
+?? ❌
+!foreach hp>0 ; ent hp $id -10%
+!assert "entity[gob].hp == 36 and entity[ogre].hp == 12"
+
+Expected: `50%` is half of the unit's maximum (max_hp, a clamp's upper bound or
+a `max_<pool>` var), read for each unit; a pool without a maximum refuses it.
+HARNESS-ALLOWS-ERRORS

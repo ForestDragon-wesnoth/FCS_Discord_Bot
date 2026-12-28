@@ -2076,6 +2076,13 @@ class _Analyzer:
                 if name not in signatures() and name not in getattr(
                         _formula, "_ACTION_BUILTINS", ()):
                     self._named("function", node.args[0], fname, "fn")
+                else:
+                    # Linted as the call it is (its argument count).
+                    self.calls.append(Call(
+                        name, self.t.span(node.args[0]), node.lineno,
+                        len(node.args) - 1,
+                        tuple(k.arg for k in node.keywords
+                              if k.arg is not None)))
                 self._arguments(name, ast.copy_location(ast.Call(
                     func=ast.copy_location(ast.Name(name, ast.Load()),
                                            node.func),
