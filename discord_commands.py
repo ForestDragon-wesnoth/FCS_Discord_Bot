@@ -618,20 +618,22 @@ class DiscordCtxWrapper:
         except Exception:
             await self._post(question)
 
-    async def offer_choice(self, m, prompt: str, options, lo, hi,
-                           name: str, args: list, private: bool,
+    async def offer_choice(self, m, need, name: str, args: list,
+                           private: bool,
                            approval: Optional[dict] = None) -> None:
-        """#633: a choose() / choose_number() the action asked without an
-        answer: its options as a select menu (a number range as a button
-        opening a form), with Cancel; a pick by the person who used the
-        action or a host runs the command again with the answer added, as
-        a typed command. A private_choice action posts only a button its
+        """#633: a choose() (or one of its family) the action asked without
+        an answer (`need`, the ChoiceNeeded): its options as a select menu,
+        one that takes several picks for choose_many (#692), a number range
+        or an amount to share out (#719) as a button opening a form, with
+        Cancel; a pick by the person who used the action or a host runs the
+        command again with the answer added, as a typed command. A private_choice action posts only a button its
         user opens (Discord shows the menu to them alone). The menu lives
         as long as an approval request (pending_request_expiry_seconds)."""
         limit = m.request_expiry() if hasattr(m, "request_expiry") else None
         timeout = float(limit) if limit else None
         # The post holds the prompt cut to fit one message (a prompt near
         # 2000 characters lost its menu and the fallback alike).
+        prompt = need.prompt
         if len(prompt) > 1500:
             prompt = prompt[:1499] + "…"
         # L130: an approved request's menu is the requester's, posted in
@@ -644,7 +646,7 @@ class DiscordCtxWrapper:
             if target is not None:
                 send = target.send
         try:
-            view = _ChoiceView(m.id, asker, prompt, options, lo, hi,
+            view = _ChoiceView(m.id, asker, need, prompt,
                                name, args, self._mgr, timeout=timeout,
                                approval=approval)
             if private:
@@ -653,7 +655,7 @@ class DiscordCtxWrapper:
                     f"🔒 {prompt}: the choice is for the person who used "
                     f"the action.", view=opener)
                 return
-            view.message = await send(f"🔽 {prompt}", view=view)
+            view.message = await send(view.text(), view=view)
         except Exception:
             await self._post(f"🔽 {prompt}: type the command again with "
                              f"`answer=<choice>`.")
@@ -1178,22 +1180,35 @@ class _ChoiceView(discord.ui.View):
     number form; Cancel. The person who used the action or a host of the
     match picks; anyone else gets a refusal only they see. A pick runs the
     command again with the answer added (a late pick runs against the
-    board as it is then)."""
+    board as it is then).
+
+    choose_many (#692) takes its picks in one select, which answers as it
+    closes; past one page the picks gather in the post and Confirm sends
+    them. choose_split (#719), and a choose_many whose options may be picked
+    again, take an amount per option in a form of five fields: up to five
+    options answer as the form is sent, more go form by form with
+    Confirm."""
 
     PAGE = 25
+    FIELDS = 5          # the inputs a Discord form holds
 
-    def __init__(self, mid: str, asker: str, prompt: str, options, lo, hi,
+    def __init__(self, mid: str, asker: str, need, prompt: str,
                  name: str, args: list, mgr, timeout=None,
                  approval: Optional[dict] = None):
         super().__init__(timeout=timeout)
         self._mid, self._asker, self._prompt = mid, asker, prompt
+        self._need = need
         # L130: an approved request's menu: its pick runs unasked.
         self._approval = approval
-        self._options = [str(o) for o in options] if options is not None \
-            else None
-        self._lo, self._hi = lo, hi
+        self._options = [str(o) for o in need.options] \
+            if need.options is not None else None
+        self._lo, self._hi = need.lo, need.hi
         self._name, self._args, self._mgr = name, list(args), mgr
         self._page = 0
+        self._amounts = need.kind == "split" or (need.kind == "many"
+                                                 and need.repeat)
+        # The picks (0 / 1 each) or amounts gathered so far.
+        self._given = [0] * len(self._options or [])
         # Set before the first await of a pick, a number sent or Cancel
         # (L147: two picks, or a Cancel racing a pick, each went through
         # in the two round trips before the menu was disabled).
@@ -1201,32 +1216,99 @@ class _ChoiceView(discord.ui.View):
         self.message = None
         self._build()
 
+    def _per_page(self) -> int:
+        return self.FIELDS if self._amounts else self.PAGE
+
+    def _gathers(self) -> bool:
+        """Whether the answer is put together over several pages and sent
+        by Confirm."""
+        return self._need.kind in ("many", "split") \
+            and len(self._options) > self._per_page()
+
+    def _value(self):
+        """What is gathered so far as the answer; ValueError when it
+        doesn't do yet."""
+        if self._amounts:
+            return self._need.read_amounts(self._given)
+        return self._need.read([self._need.options[i]
+                                for i, n in enumerate(self._given) if n])
+
+    def _ready(self) -> bool:
+        try:
+            self._value()
+            return True
+        except ValueError:
+            return False
+
+    def text(self) -> str:
+        """The post: the prompt, what a choice of several takes, and what
+        is picked so far."""
+        if self._need.kind not in ("many", "split"):
+            return f"🔽 {self._prompt}"
+        out = f"🔽 {self._prompt} ({self._need.how_many()})"
+        if self._gathers():
+            got = [o + (f" ×{n}" if self._amounts else "")
+                   for o, n in zip(self._options, self._given) if n]
+            line = (f"So far {sum(self._given)} of {self._need.count}: "
+                    + (", ".join(got) or "nothing") + ".")
+            out += "\n" + (line if len(line) <= 400 else line[:399] + "…")
+        return out
+
     def _build(self) -> None:
         self.clear_items()
-        if self._options is not None:
-            start = self._page * self.PAGE
+        many = self._need.kind == "many" and not self._amounts
+        start = self._page * self._per_page()
+        if self._amounts:
+            chunk = self._options[start:start + self.FIELDS]
+            form = discord.ui.Button(
+                label=(f"Enter amounts ({start + 1}-{start + len(chunk)})"
+                       if self._gathers() else "Enter amounts"),
+                style=discord.ButtonStyle.primary)
+            form.callback = self._form
+            self.add_item(form)
+        elif self._options is not None:
             chunk = self._options[start:start + self.PAGE]
+            top = min(self._need.count, len(chunk)) if many else 1
+            low = (0 if self._gathers() or self._need.up_to
+                   else self._need.count) if many else 1
             sel = discord.ui.Select(
                 placeholder=self._prompt[:150] or "Choose",
-                options=[discord.SelectOption(label=o[:100] or "-",
-                                              value=str(start + i))
-                         for i, o in enumerate(chunk)])
-            sel.callback = self._picked
+                min_values=low, max_values=top,
+                options=[discord.SelectOption(
+                    label=o[:100] or "-", value=str(start + i),
+                    default=many and self._gathers()
+                    and bool(self._given[start + i]))
+                    for i, o in enumerate(chunk)])
+            sel.callback = self._picked_many if many else self._picked
             self.add_item(sel)
-            if len(self._options) > self.PAGE:
-                prev = discord.ui.Button(label="◀", disabled=self._page == 0)
-                prev.callback = self._prev
-                nxt = discord.ui.Button(
-                    label="▶", disabled=start + self.PAGE >= len(self._options))
-                nxt.callback = self._next
-                self.add_item(prev)
-                self.add_item(nxt)
         else:
             num = discord.ui.Button(
                 label=f"Enter a number ({self._lo}-{self._hi})"[:80],
                 style=discord.ButtonStyle.primary)
             num.callback = self._number
             self.add_item(num)
+        if self._options is not None \
+                and len(self._options) > self._per_page():
+            prev = discord.ui.Button(label="◀", disabled=self._page == 0)
+            prev.callback = self._prev
+            nxt = discord.ui.Button(
+                label="▶",
+                disabled=start + self._per_page() >= len(self._options))
+            nxt.callback = self._next
+            self.add_item(prev)
+            self.add_item(nxt)
+        if self._need.kind in ("many", "split"):
+            if self._gathers():
+                ok = discord.ui.Button(label="Confirm",
+                                       disabled=not self._ready(),
+                                       style=discord.ButtonStyle.success)
+                ok.callback = self._confirm
+                self.add_item(ok)
+            elif self._need.up_to:
+                # A menu closed with nothing picked sends no click.
+                none = discord.ui.Button(label="None")
+                none.callback = self._none
+                self.add_item(none)
         cancel = discord.ui.Button(label="Cancel",
                                    style=discord.ButtonStyle.secondary)
         cancel.callback = self._cancel
@@ -1275,9 +1357,14 @@ class _ChoiceView(discord.ui.View):
         if not await self._allowed(interaction):
             return
         self._page = page
+        await self._redraw(interaction)
+
+    async def _redraw(self, interaction) -> None:
+        """Show the menu as it stands now, as the answer to a click."""
         self._build()
         try:
-            await interaction.response.edit_message(view=self)
+            await interaction.response.edit_message(content=self.text(),
+                                                    view=self)
         except Exception:
             pass
 
@@ -1297,18 +1384,122 @@ class _ChoiceView(discord.ui.View):
             return
         await self._run(interaction, answer)
 
-    async def _number(self, interaction):
-        if str(getattr(interaction.user, "id", "")) != self._asker:
-            m = self._mgr.matches.get(self._mid)
-            ictx = _InteractionCtx(interaction, self._mgr)
-            if m is None or not vtt_commands.caller_hosts(ictx, m):
-                await _click_reply(interaction, "❌ This choice is for the "
-                                   "person who used the action (or a "
-                                   "host).", ephemeral=True)
-                return
+    async def _open(self, interaction) -> bool:
+        """Whether a click that asks for more (a form, a page's picks) may
+        go on: the clicker may answer and nobody has yet."""
+        if not await self._allowed(interaction):
+            return False
         if self._answered:
             await _click_reply(interaction, "This choice was already made.",
                                ephemeral=True)
+            return False
+        return True
+
+    async def _picked_many(self, interaction):
+        vals = (interaction.data or {}).get("values") or []
+        try:
+            picks = {int(v) for v in vals}
+        except (ValueError, TypeError):
+            return
+        if self._gathers():
+            # One page of several: kept, shown, sent by Confirm.
+            if not await self._open(interaction):
+                return
+            start = self._page * self.PAGE
+            for i in range(start, min(start + self.PAGE,
+                                      len(self._options))):
+                self._given[i] = int(i in picks)
+            await self._redraw(interaction)
+            return
+        try:
+            answer = self._need.text(self._need.read(
+                [self._need.options[i] for i in sorted(picks)]))
+        except (IndexError, ValueError):
+            await _click_reply(interaction, f"❌ This choice: "
+                               f"{self._need.how_many()}.", ephemeral=True)
+            return
+        if await self._claim(interaction, "choice"):
+            await self._run(interaction, answer)
+
+    async def _none(self, interaction):
+        if await self._claim(interaction, "choice"):
+            await self._run(interaction, "none")
+
+    async def _confirm(self, interaction):
+        try:
+            answer = self._need.text(self._value())
+        except ValueError as ex:
+            await _click_reply(
+                interaction, f"❌ {str(ex)[:1].upper()}{str(ex)[1:]}.",
+                ephemeral=True)
+            return
+        if await self._claim(interaction, "choice"):
+            await self._run(interaction, answer)
+
+    async def _form(self, interaction):
+        """The amounts of this page's options, a field each."""
+        if not await self._open(interaction):
+            return
+        view = self
+        start = self._page * self.FIELDS
+        idx = list(range(start, min(start + self.FIELDS,
+                                    len(self._options))))
+
+        class _AmountForm(discord.ui.Modal):
+            def __init__(self):
+                super().__init__(title=(view._prompt[:44] or "Amounts"))
+                self.fields = []
+                for i in idx:
+                    top = view._need.each_max[i] if view._need.each_max \
+                        else None
+                    more = f" (at most {top})" if top is not None else ""
+                    # A field's label holds 45 characters (L148).
+                    name = view._options[i][:45 - len(more)] + more
+                    field = discord.ui.TextInput(
+                        label=name or "-", required=False, max_length=9,
+                        default=str(view._given[i] or ""),
+                        placeholder=f"0-{view._need.count}")
+                    self.fields.append(field)
+                    self.add_item(field)
+
+            async def on_submit(self, inter):
+                given = list(view._given)
+                for i, field in zip(idx, self.fields):
+                    text = str(field.value or "").strip() or "0"
+                    if not text.isdecimal():
+                        await _click_reply(
+                            inter, f"❌ `{view._options[i]}` needs a whole "
+                            f"number, not `{text}`.", ephemeral=True)
+                        return
+                    given[i] = int(text)
+                if view._gathers():
+                    if not await view._open(inter):
+                        return
+                    view._given = given
+                    await view._redraw(inter)
+                    return
+                try:
+                    answer = view._need.text(view._need.read_amounts(given))
+                except ValueError as ex:
+                    # Kept, so the form opens again as it was filled in.
+                    view._given = given
+                    await _click_reply(
+                        inter, f"❌ {str(ex)[:1].upper()}{str(ex)[1:]}.",
+                        ephemeral=True)
+                    return
+                # A form opened before another answer came in (L147).
+                if await view._claim(inter, "amounts"):
+                    await view._run(inter, answer)
+
+        try:
+            await interaction.response.send_modal(_AmountForm())
+        except Exception:
+            await _click_reply(
+                interaction, f"❌ The form couldn't open. Type the command "
+                f"again with `{self._need.example()}`.", ephemeral=True)
+
+    async def _number(self, interaction):
+        if not await self._open(interaction):
             return
         view = self
         # Discord's text input label holds 45 characters (L148: a long
@@ -1393,8 +1584,7 @@ class _PrivateChoiceView(discord.ui.View):
             return
         try:
             await interaction.response.send_message(
-                f"🔽 {self._inner._prompt}", view=self._inner,
-                ephemeral=True)
+                self._inner.text(), view=self._inner, ephemeral=True)
         except Exception:
             pass
 

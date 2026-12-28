@@ -34,7 +34,8 @@ from logic import LOCAL_WORKSPACE
 from storage import open_workspaces, load_local_settings, local_persistence_note
 from vtt_commands import (registry, _view_pov, split_command_line,
                           message_commands)
-from completion import apply_completion, format_candidates, picked_option
+from completion import (apply_completion, format_candidates, picked_option,
+                        picked_answer)
 
 
 # ----------------------------------------------------------------------------
@@ -98,8 +99,12 @@ class GuiCtx:
             if ans == label:
                 self.queued = (name, args)
 
-    async def prompt_choice(self, prompt, options, lo, hi):
+    async def prompt_choice(self, prompt, options, lo, hi, need=None):
         from tkinter import simpledialog
+        if need is not None and need.kind in ("many", "split"):
+            return ask_choice_form(self.app.root, need)
+        if need is not None and need.problem:
+            prompt = f"{need.problem}.\n{prompt}"
         if options is not None:
             shown = "\n".join(f"{i + 1}) {o}" for i, o in enumerate(options))
             ans = simpledialog.askstring(
@@ -111,6 +116,102 @@ class GuiCtx:
             return None
         ans = ans.strip()
         return picked_option(ans, options) if options is not None else ans
+
+
+def ask_choice_form(root, need) -> Optional[str]:
+    """The dialog of a choice of several (#692) or of an amount to share
+    out (#719): a tick box per option, or a number box where an option takes
+    an amount or may be picked again; a line says how much is given and OK
+    works once it fits. The answer as an `answer=` word holds it, None when
+    cancelled."""
+    import tkinter as tk
+    from tkinter import simpledialog
+    amounts = need.kind == "split" or need.repeat
+    names = [str(o) for o in need.options]
+
+    class _Form(simpledialog.Dialog):
+        def body(self, master):
+            tk.Label(master, text=need.prompt, wraplength=420,
+                     justify="left").pack(anchor="w")
+            # Many options scroll.
+            box = tk.Canvas(master, highlightthickness=0, width=360,
+                            height=min(360, 28 * len(names) + 4))
+            rows = tk.Frame(box)
+            bar = tk.Scrollbar(master, orient="vertical", command=box.yview)
+            box.configure(yscrollcommand=bar.set)
+            box.create_window((0, 0), window=rows, anchor="nw")
+            rows.bind("<Configure>", lambda _e: box.configure(
+                scrollregion=box.bbox("all")))
+            self.vars = []
+            for i, name in enumerate(names):
+                top = need.each_max[i] if need.each_max else None
+                if amounts:
+                    v = tk.StringVar(value="0")
+                    tk.Label(rows, text=name + (
+                        f" (at most {top})" if top is not None else "")
+                        ).grid(row=i, column=0, sticky="w", padx=4)
+                    tk.Spinbox(rows, from_=0, width=6, textvariable=v,
+                               to=need.count if top is None
+                               else min(top, need.count)
+                               ).grid(row=i, column=1, padx=4)
+                else:
+                    v = tk.BooleanVar(value=False)
+                    tk.Checkbutton(rows, text=name, variable=v).grid(
+                        row=i, column=0, sticky="w")
+                v.trace_add("write", lambda *_a: self.check())
+                self.vars.append(v)
+            box.pack(side="left", fill="both", expand=True)
+            if len(names) > 12:
+                bar.pack(side="right", fill="y")
+            return None
+
+        def buttonbox(self):
+            self.said = tk.Label(self, wraplength=420, justify="left")
+            self.said.pack(anchor="w", padx=6)
+            line = tk.Frame(self)
+            self.ok_button = tk.Button(line, text="OK", width=10,
+                                       command=self.ok)
+            self.ok_button.pack(side="left", padx=5, pady=5)
+            tk.Button(line, text="Cancel", width=10,
+                      command=self.cancel).pack(side="left", padx=5)
+            line.pack()
+            self.bind("<Return>", self.ok)
+            self.bind("<Escape>", self.cancel)
+            self.check()
+
+        def answer(self):
+            """The answer as filled in; ValueError says what is wrong."""
+            if not amounts:
+                got = [need.options[i] for i, v in enumerate(self.vars)
+                       if v.get()]
+                return need.read(got)
+            nums = []
+            for name, v in zip(names, self.vars):
+                text = v.get().strip() or "0"
+                if not text.isdecimal():
+                    raise ValueError(f"`{name}` needs a whole number")
+                nums.append(int(text))
+            return need.read_amounts(nums)
+
+        def check(self):
+            if not hasattr(self, "said"):
+                return
+            try:
+                self.answer()
+                why = ""
+            except ValueError as ex:
+                why = str(ex)
+            self.said.configure(text=(why or need.how_many()) + ".")
+            self.ok_button.configure(state="disabled" if why else "normal")
+
+        def validate(self):
+            try:
+                self.result = need.text(self.answer())
+                return True
+            except ValueError:
+                return False
+
+    return _Form(root, "Choose").result
 
 
 class GuiApp:

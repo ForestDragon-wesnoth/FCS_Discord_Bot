@@ -1426,6 +1426,15 @@ def soft_breaks(text: str) -> str:
     return str(text).replace("\r\n", "\n").replace("\n", SOFT_BREAK)
 
 
+def numbered_name(sets: Optional[Dict[str, Any]], n: int
+                  ) -> Optional[Dict[str, Any]]:
+    """A spawn's overrides for its copy number `n`: `{n}` in the display
+    name stands for the number (`name="Goblin {n}" count=3`, #718)."""
+    if sets and isinstance(sets.get("name"), str) and "{n}" in sets["name"]:
+        return dict(sets, name=sets["name"].replace("{n}", str(n)))
+    return sets
+
+
 def display_name_text(name: Any) -> Any:
     """A unit's display name as it is stored: without the reply markers'
     characters (a break stays: a name sprite draws its lines)."""
@@ -8313,8 +8322,8 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
         "default": 20,
         "schema": {"type": "int", "min": 0, "max": 100, "ceiling": True},
         "desc": (
-            "Maximum number of mid-body choices (choose / choose_number "
-            "prompts) a single action invocation may make. The runner "
+            "Maximum number of mid-body choices (choose, choose_number, "
+            "choose_many and choose_split prompts) a single action invocation may make. The runner "
             "re-runs the body once per choice (replay model), so this "
             "bounds that work and catches a body that loops choose() "
             "unboundedly. Hitting it raises an engine fault. Raise it if "
@@ -11214,7 +11223,8 @@ def reserved_var_path_error(path: str, where: str) -> Optional[str]:
     seg0 = path.split(".", 1)[0]
     if seg0 not in RESERVED_VAR_PATHS:
         return None
-    fix = {"name": "`!ent rename <id> <name>`",
+    fix = {"name": "`!ent rename <id> <name>` (in a formula, "
+                   "`set_name(<id>, <name>)`)",
            "map": "`!ent tp <id> <x> <y> <map>`"}.get(
                seg0, "`!ent tp <id> <x> <y>`")
     return (f"{where}: `{seg0}` is a reserved var path (the entity's own "
@@ -14988,6 +14998,7 @@ def check_formula_args(names: Iterable[Any],
 
 # Action built-ins and bindings a `!func` name would never reach.
 _FORMULA_RESERVED_NAMES = frozenset({"cmd", "fail", "choose", "choose_number",
+                                     "choose_many", "choose_split",
                                      "source", "args"})
 
 
@@ -20478,6 +20489,9 @@ class Match:
     _choice_answers: List[Any] = field(default_factory=list, repr=False, compare=False)
     # Whether the typed action running now keeps its choices private.
     _choice_private: bool = field(default=False, repr=False, compare=False)
+    # Whether nobody can be asked for them (the run was started by a hook
+    # or a formula), so a choice takes its `default=`.
+    _choice_unasked: bool = field(default=False, repr=False, compare=False)
     _choice_cursor: int = field(default=0, repr=False, compare=False)
     # Per-command summon counter, reset to 0 at the start of every
     # top-level command dispatch (see CommandRegistry.run). Incremented
@@ -39911,6 +39925,21 @@ class Match:
             return anchors[self.formula_rng().randrange(len(anchors))]
         return zmp, pick
 
+    def rename_entity(self, e: "Entity", name: Any) -> str:
+        """Give unit `e` the display name `name` (`!ent rename`,
+        set_name()): text that isn't blank; the turn order, whose ties may
+        go by name, re-sorts. Returns the name as stored."""
+        if isinstance(name, bool) or not isinstance(name, (str, int, float)) \
+                or not str(name).strip():
+            raise VTTError("a display name is text that isn't blank.")
+        ranked = e.id in self.turn_order and self.rules.get(
+            "turnorder_tiebreaker", "name") == "name"
+        before = self._sorted_turn_ids() if ranked else None
+        e.name = str(name).strip()
+        if ranked and self._sorted_turn_ids() != before:
+            self._mark_turn_order_dirty(f"`{e.id}`'s name", e.id)
+        return e.name
+
     def apply_spawn_overrides(self, e: "Entity", sets: Dict[str, Any],
                               where: str) -> None:
         """#274: a spawn's `set.<path>=<value>` overrides written onto the
@@ -50645,7 +50674,8 @@ TEMPLATE_SPAWN_KEYS = ("args", TEMPLATE_ON_SPAWN_KEY)
 TEMPLATE_DEFINITIONS_KEY = "definitions"
 TEMPLATE_DEFINITION_MODES = ("used", "all", "none")
 # The words `!template spawn` takes itself, which no spawn arg can take.
-TEMPLATE_SPAWN_WORDS = ("near", "count", "map", "id", "in", "fit", "layers")
+TEMPLATE_SPAWN_WORDS = ("near", "count", "map", "id", "in", "fit", "layers",
+                        "answer", "name")
 _TEMPLATE_LIBRARY_KEYS = _TEMPLATE_META_KEYS + (TEMPLATE_PRIVATE_KEY,
                                                TEMPLATE_NOTES_KEY,
                                                TEMPLATE_DEFINITIONS_KEY) \

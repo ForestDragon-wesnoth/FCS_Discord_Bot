@@ -1407,6 +1407,7 @@ NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
     "roll_dice": {"spec": None, "label": None},
     "roll_mean": {"spec": None}, "roll_odds": {"spec": None},
     "roll_table": {"spec": None},
+    "set_name": {"name": None},
     "fmt": {"template": None}, "print": {"text": None},
     "say": {"text": None}, "say_to": {"text": None},
     "list_text": {"word": None}, "plural": {"word": None},
@@ -1558,6 +1559,7 @@ NAME_ARGS: Dict[str, Dict[str, Optional[str]]] = {
     "watcher_enable": {"name": "watcher"},
     # higher-order helpers
     "map_with": {"f": "function"}, "filter_with": {"f": "function"},
+    "attempt": {"fn": "function"},
     "sort_by": {"f": "function"},
     "format_duration": {}, "split_units": {},
 }
@@ -2065,6 +2067,25 @@ class _Analyzer:
         self.calls.append(Call(fname, sp, node.lineno, len(node.args),
                                tuple(k.arg for k in node.keywords
                                      if k.arg is not None)))
+        if fname == "attempt" and node.args:
+            # attempt('<function>', ...): the rest are that function's own
+            # arguments (#694).
+            called = self._resolve(node.args[0])
+            if called and len(called) == 1:
+                name = called[0][0]
+                if name not in signatures() and name not in getattr(
+                        _formula, "_ACTION_BUILTINS", ()):
+                    self._named("function", node.args[0], fname, "fn")
+                self._arguments(name, ast.copy_location(ast.Call(
+                    func=ast.copy_location(ast.Name(name, ast.Load()),
+                                           node.func),
+                    args=node.args[1:], keywords=node.keywords), node))
+                return
+        self._arguments(fname, node)
+
+    def _arguments(self, fname: str, node: ast.Call) -> None:
+        """The names and var paths among the arguments of a call of
+        `fname`."""
         sigs = signatures()
         if fname in _BUILTIN_ARGS:
             for kind, arg in zip(_BUILTIN_ARGS[fname], node.args):
@@ -2276,8 +2297,9 @@ def formula_free_names(text: str) -> frozenset:
         tree = _formula.parse_formula(normalize_body_source(text))
     except SyntaxError:
         return frozenset()
-    called = {n.func.id for n in ast.walk(tree)
-              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    called = {_formula.called_name(n) for n in ast.walk(tree)
+              if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+              } | {"attempt"}
     index = {id(n.slice) for n in ast.walk(tree)
              if isinstance(n, ast.Subscript)
              and isinstance(n.value, ast.Name) and n.value.id == "entity"}
@@ -3365,7 +3387,7 @@ def compile_problem(text: str, sl: Slot) -> Optional[str]:
     calls, names, roots = set(), set(), set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            calls.add(node.func.id)
+            calls |= {node.func.id, _formula.called_name(node)}
         elif isinstance(node, ast.Attribute):
             base = node.value
             while isinstance(base, ast.Attribute):

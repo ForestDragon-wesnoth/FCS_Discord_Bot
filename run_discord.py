@@ -141,6 +141,10 @@ def _view_problem(view) -> Optional[str]:
             values = [o.value for o in item.options]
             if len(set(values)) != len(values):
                 return "a menu with two options of one value"
+            if not 0 <= item.min_values <= item.max_values \
+                    <= len(values) or item.max_values < 1:
+                return (f"a menu of {len(values)} options taking "
+                        f"{item.min_values} to {item.max_values} picks")
             for o in item.options:
                 if not o.label.strip() or len(o.label) > 100:
                     return f"a menu option labelled {o.label[:40]!r}"
@@ -150,6 +154,8 @@ def _view_problem(view) -> Optional[str]:
 def _form_problem(form) -> Optional[str]:
     if not 1 <= len(form.title) <= 45:
         return f"a form title of {len(form.title)} characters"
+    if not 1 <= len(form.children) <= 5:
+        return f"a form of {len(form.children)} fields"
     for item in form.children:
         label = item.to_component_dict().get("label") or ""
         if not 1 <= len(label) <= 45:
@@ -643,6 +649,11 @@ class Table:
         wanted = {pick, "No" if pick == "no" else
                   "Cancel" if pick.lower() == "cancel" else pick}
         for message in reversed(self._clickable(self.channel)):
+            view = message.view
+            if isinstance(view, adapter._ChoiceView) \
+                    and view._need.kind in ("many", "split") \
+                    and pick.lower() != "cancel":
+                return await self._answer_several(message, view, pick)
             for item in message.view.children:
                 if isinstance(item, discord.ui.Select):
                     value = next((o.value for o in item.options
@@ -655,8 +666,41 @@ class Table:
                     return await self._click(self.user, message, item,
                                              value=pick)
 
+    async def _answer_several(self, message: FakeMessage, view,
+                              pick: str) -> None:
+        """A `?choose a,b` / `?choose a:3,b:2` line on the menu or the form
+        of a choice of several, page by page."""
+        need = view._need
+        try:
+            value = need.read(pick)
+        except ValueError:
+            return await self._click(self.user, message, view.children[0])
+        names = [str(o) for o in need.options]
+        given = ([value.get(o, 0) for o in names] if need.kind == "split"
+                 else [sum(str(v) == o for v in value) for o in names])
+        gathers, per = view._gathers(), view._per_page()
+
+        def button(label: str):
+            return next((b for b in view.children
+                         if getattr(b, "label", None) == label), None)
+        if not gathers and not any(given) and button("None"):
+            return await self._click(self.user, message, button("None"))
+        for start in range(0, len(names), per):
+            page = given[start:start + per]
+            if view._amounts:
+                await self._click(self.user, message, view.children[0],
+                                  value=[str(n) for n in page])
+            else:
+                await self._click(
+                    self.user, message, view.children[0],
+                    value=[str(start + i) for i, n in enumerate(page) if n])
+            if gathers and start + per < len(names):
+                await self._click(self.user, message, button("▶"))
+        if gathers:
+            await self._click(self.user, message, button("Confirm"))
+
     async def _click(self, user, message: FakeMessage, item,
-                     value: Optional[str] = None, late: bool = False,
+                     value: Any = None, late: bool = False,
                      twice: bool = False) -> None:
         name = getattr(item, "label", None) or "menu"
         typed, self.at = self.at, f"{_short(self.at)} > click [{name}]" \
@@ -665,7 +709,13 @@ class Table:
         values = []
         if isinstance(item, discord.ui.Select):
             known = [o.value for o in item.options]
-            values = [value if value in known else self.rnd.choice(known)]
+            if isinstance(value, list):
+                values = value
+            elif value in known:
+                values = [value]
+            else:
+                values = self.rnd.sample(known, self.rnd.randint(
+                    item.min_values, item.max_values))
             item._values = values
         click = FakeClick(user, message, values, late)
         before = self._matches_now() if late else None
@@ -703,12 +753,14 @@ class Table:
         self.at = typed
 
     async def _fill(self, user, message: FakeMessage, form,
-                    value: Optional[str]) -> None:
+                    value: Any) -> None:
         problem = _form_problem(form)
         if problem:
             self.report(f"a form Discord refuses: {problem}")
-        for field in form.children:
-            field._value = value or self.rnd.choice(["1", "x", "3", "99999"])
+        for i, field in enumerate(form.children):
+            field._value = (value[i] if isinstance(value, list) else
+                            value or self.rnd.choice(["1", "x", "3",
+                                                      "99999"]))
         sent = FakeClick(user, message)
         await form.on_submit(sent)
         if not sent.response.is_done():

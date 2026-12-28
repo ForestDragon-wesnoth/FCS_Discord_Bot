@@ -38,7 +38,7 @@ from __future__ import annotations
 import contextvars
 import dataclasses
 import time
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from logic import (DataProxy, name_key, refuse, Refusal, Lines, soft_breaks, COMMAND_USER, APPROVED_BY, VTTError, UnitFlags, jcopy, _own_value,
                    tag_filter_matches, ACTION_IMMUNE_FIELDS,
@@ -1256,6 +1256,9 @@ class _Env:
         self.window: List[str] = []
         self.start: Dict[int, Tuple[Dict[str, Any], Any]] = {}
         self.finished: Dict[int, str] = {}
+        # The exchange whose body may ask a choice by taking the whole
+        # command back (`begin`, while no window opened).
+        self.may_ask: Optional[int] = None
 
     @property
     def m(self) -> Any:
@@ -1275,6 +1278,11 @@ class _Env:
     def runtime(self):
         return _NoRuntime() if self.inline else _Runtime(self.m, self.ctx,
                                                          self.mgr)
+
+
+class _BodyAsks(Exception):
+    """The body of an action no window opened for needs a choice: `begin`
+    takes the command back and offers its menu (#633)."""
 
 
 class _NoRuntime:
@@ -1732,6 +1740,9 @@ async def _body_phase(env: _Env, seq: int) -> str:
     ex = _ex(m, seq)
     if not ok:
         reason, message = why if isinstance(why, tuple) else ("", why)
+        if reason == "needs_choice" and env.may_ask == seq \
+                and not ex.get("picks"):
+            raise _BodyAsks()
         tag = f"[{reason}] " if reason else ""
         if fout.get("refund") and seq in env.start:
             # fail(refund): the whole exchange goes back to before its
@@ -2149,8 +2160,12 @@ async def begin(ctx: Any, mgr: Any, m: Any, action: Any, *,
                 actor_id: str, eff_actor_id: str, target: Any,
                 args: Dict[str, Any], answers: List[Any],
                 extra_ctx: Optional[Dict[str, Any]],
-                via: Optional[str], rider_mode: bool) -> None:
-    """A typed action that may open a reaction window (design §3)."""
+                via: Optional[str], rider_mode: bool,
+                offer: Optional[Callable[[Any], Any]] = None) -> None:
+    """A typed action that may open a reaction window (design §3).
+    `offer(nc)` posts the menu of a choice its prepare asks, or its body
+    while no window opened (#633; a pick runs the command again), and says
+    whether it did."""
     refusal = _body_less(action)
     if refusal is not None:
         # Refused before an exchange takes a number (L54: the refusal
@@ -2158,12 +2173,21 @@ async def begin(ctx: Any, mgr: Any, m: Any, action: Any, *,
         # entry while changing nothing a user sees).
         return await refuse(ctx, f"❌ action `{action.name}`: [reaction] "
                               f"{refusal}")
+    from action import _snapshot_rng, _restore_rng, _rollback_match
+    pre = None
+    if offer is not None:
+        pre = (m.to_dict(include_history=False), m.history.mark(),
+               m.hold_mark(), _snapshot_rng(m))
     with _Runtime(m, ctx, mgr):
         ok, why, pout, target, used = await _prepare(
             ctx, mgr, m, action, eff_actor_id, target, args, answers,
             extra_ctx)
     if not ok:
         reason, message = why
+        nc = getattr(ctx, "choice_needed", None)
+        if reason == "needs_choice" and nc is not None \
+                and offer is not None and await offer(nc):
+            return None
         tag = f"[{reason}] " if reason else ""
         return await refuse(ctx, f"❌ action `{action.name}`: {tag}{message}")
     m = mgr.matches.get(m.id, m)
@@ -2179,7 +2203,22 @@ async def begin(ctx: Any, mgr: Any, m: Any, action: Any, *,
     if _open(env, ex["seq"], "before"):
         await env.flush()
         return await _announce(env)
-    await _drive(env)
+    env.may_ask = ex["seq"] if pre is not None else None
+    try:
+        await _drive(env)
+    except _BodyAsks:
+        m = env.m
+        _rollback_match(m, mgr, pre[0])
+        m.hold_rewind(pre[2])
+        m.history.rewind(pre[1])
+        _restore_rng(m, pre[3])
+        nc = getattr(ctx, "choice_needed", None)
+        if nc is None or not await offer(nc):
+            from action import choice_unasked_text
+            await refuse(ctx, f"❌ action `{action.name}`: [needs_choice] "
+                         + choice_unasked_text(
+                             nc, bool(getattr(action, "private_choice",
+                                              False))))
 
 
 # ----------------------------------------------------------------------
@@ -2226,7 +2265,7 @@ def _plain_use(m: Any, mgr: Any, ctx: Any, action: Any, eid: str,
     """Run the action at once with no window (a formula outside any
     resolving step, or past reaction_depth_limit)."""
     from action import run_action, _BufferCtx
-    buf = ctx if hasattr(ctx, "out") else _BufferCtx.for_ctx(ctx)
+    buf = ctx if isinstance(ctx, _BufferCtx) else _BufferCtx.for_ctx(ctx)
     top = m._action_depth == 0
     ok, why_f = _sync(run_action(action, actor_id=eid, target=target,
                                  args=args, match=m, mgr=mgr, ctx=buf))
@@ -2281,7 +2320,7 @@ def _point_use(m: Any, mgr: Any, ctx: Any, action: Any, eid: str,
     k = step["counter"][0]
     step["counter"][0] += 1
     rec = (step.get("records") or {}).get(str(k)) or {}
-    buf = ctx if hasattr(ctx, "out") else _BufferCtx.for_ctx(ctx)
+    buf = ctx if isinstance(ctx, _BufferCtx) else _BufferCtx.for_ctx(ctx)
     ok, why, pout, target, _used = _sync(_prepare(
         buf, mgr, m, action, eid, target, args, [], None))
     if not ok:

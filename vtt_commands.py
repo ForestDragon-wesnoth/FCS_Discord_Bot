@@ -7,7 +7,7 @@ from logic import (TEAM_WHILE_FIELD, TEAM_SOURCE_WORD, TEAM_PRIORITY_FIELD,
                    TEAM_LABEL_FIELD, TEAM_LABEL_MAX, TEAM_WRITE_FIELD,
                    TEAM_WRITE_MODES, STATUS_DEATH_FIELD, STATUS_DEATH_MODES,
                    HOME_TEAM_KEY, team_text)
-from logic import held_arrivals as logic_held_arrivals, ID_RE
+from logic import held_arrivals as logic_held_arrivals, ID_RE, numbered_name
 from logic import GROUP_TURN_PREFIX, GROUP_NAME_PREFIX, remap_map_coords, _SAVING_TO_LIBRARY, NAME_LENGTH_LIMIT, LABEL_ANSWERS_HIDDEN
 from logic import _rel_get, _rel_set, _rel_del, entry_body, entry_description, make_entry, with_body, entry_bodies, checked_description, description_first_line, DESCRIPTION_MAX
 from logic import Refusal, refuse, is_refusal, Lines, REFUSAL_PREFIXES
@@ -2250,7 +2250,8 @@ def _journal_command(mgr: MatchManager, ctx: ReplyContext, jm: Match,
         # The author's roles: per-role access overrides judge them again.
         entry["roles"] = list(ctx_role_ids(ctx))
     answers = _INTERACTIVE_ANSWERS.get()
-    if answers and name == "action":
+    if answers and (name == "action" or (name == "template"
+                                         and sub in ("spawn", "give"))):
         # Answers typed at a prompt replay as `answer=` tokens.
         entry["cmd"] += [answer_token(a) for a in answers]
     meant = getattr(mgr, "_journal_cmd_as", None)
@@ -13729,11 +13730,11 @@ def _spawn_many(m: Match, name: str, tpl: Dict[str, Any], x: int, y: int,
         # `!ent clone ... count=` does), so a killing cell takes one copy.
         arrived: List[str] = []
         with logic_held_arrivals(arrived):
-            for _ in range(count):
+            for n in range(1, count + 1):
                 new_id, more = m.spawn_template(
                     name, tpl, x, y,
                     near_radius=None if pick is not None else radius,
-                    mp=mp, overrides=overrides, pick=pick)
+                    mp=mp, overrides=numbered_name(overrides, n), pick=pick)
                 ids.append(new_id)
                 log += [str(v) for v in more]
         log += [str(v) for v in arrived]
@@ -14901,11 +14902,14 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 ctx, args, 3 if in_zone else 4, "template", "spawn"):
             return
         usage = ("!template spawn <name> <x> <y> [near=<radius>] "
-                 "[count=<n>] [map=<map>] [id=<id>] [layers=<partial,...>] "
-                 "[set.<path>=<value> ...] [key=value ...] | "
+                 "[count=<n>] [map=<map>] [id=<id>] [name=<name>] "
+                 "[layers=<partial,...>] [set.<path>=<value> ...] "
+                 "[answer=<pick> ...] [key=value ...] | "
                  "!template spawn <name> in=<zone> [fit=body|anchor] "
-                 "[count=<n>] [id=<id>] [layers=<partial,...>] "
-                 "[set.<path>=<value> ...] [key=value ...]")
+                 "[count=<n>] [id=<id>] [name=<name>] "
+                 "[layers=<partial,...>] [set.<path>=<value> ...] "
+                 "[answer=<pick> ...] [key=value ...]")
+        typed_args = list(args)
         first = 2 if in_zone else 4
         stray = [a for a in args[first:] if "=" not in a]
         if stray:
@@ -14935,6 +14939,7 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         spawn_args: Dict[str, Any] = {}
         # #274: `set.<path>=<value>` overrides, written before the spawn.
         overrides: Dict[str, Any] = {}
+        answers: List[str] = []
         for t in args[first:]:
             key, _, raw = t.partition("=")
             if not key:
@@ -14954,6 +14959,19 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 continue
             if low == "id":
                 want_id = raw
+                continue
+            if low == "answer":
+                answers.append(raw)     # one per question, in order (#726)
+                continue
+            if low == "name":
+                # #718: the display name, `{n}` the copy's number.
+                if "name" in overrides:
+                    raise VTTError("the display name is given twice "
+                                   "(`name=` and `set.name=` are the same).")
+                if not raw.strip():
+                    raise VTTError(f"`name=` is the display name — usage: "
+                                   f"`{usage}`.")
+                overrides["name"] = raw
                 continue
             if low == "in":
                 zone_name = raw
@@ -15027,7 +15045,8 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 new_id, more = m.spawn_template(name, tpl, x, y,
                                                 near_radius=near, mp=smp,
                                                 exact_id=want_id,
-                                                overrides=overrides,
+                                                overrides=numbered_name(
+                                                    overrides, 1),
                                                 pick=pick)
             except Occupied as ex:
                 if pick is None:
@@ -15035,9 +15054,16 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 raise VTTError(f"No spot in zone `{zone_name}` for "
                                f"`{name}`: {ex}.")
             return [new_id], [str(v) for v in more]
+        _forget_choice(ctx)
         ok, why, ids, log = await template_spawn(m, mgr, ctx, name, tpl,
-                                                 spawn_args, place)
+                                                 spawn_args, place, answers)
         if not ok:
+            nc = getattr(ctx, "choice_needed", None)
+            if nc is not None and isinstance(why, tuple) \
+                    and why[0] == "needs_choice" \
+                    and await _offer_choice_menu(ctx, m, nc, "template",
+                                                 typed_args):
+                return None
             msg = why[1] if isinstance(why, tuple) else why
             return await refuse(ctx, f"❌ `{name}` refused the spawn: {msg}")
         ran = (" (its on_spawn ran" + (" for each" if count > 1 else "")
@@ -15074,8 +15100,9 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 3, "template", "give"):
             return
         usage = ("!template give <partial> <unit> [path] [add] "
-                 "[key=value ...]")
+                 "[answer=<pick> ...] [key=value ...]")
         m = active_match(mgr, ctx)
+        typed_args = list(args)
         name = check_template_name(args[1])
         e = m.entities.get(_resolve_eid(m, args[2]))
         if e is None:
@@ -15104,6 +15131,14 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             _usable_template(ctx, mgr, name, "give")
         tpl = m._template_library().get(name)
         declared = (tpl or {}).get(TEMPLATE_ARGS_KEY) or {}
+        answers: List[str] = []
+        if "answer" not in declared:
+            # The answers to what its on_give code asks (#726), in order,
+            # unless the partial has an arg of that name.
+            answers = [a.partition("=")[2] for a in args[3:]
+                       if a.lower().startswith("answer=")]
+            for k in [k for k in give_args if k.lower() == "answer"]:
+                del give_args[k]
         if path is None and "path" in give_args and "path" not in declared:
             # `path=` names the slot unless the partial has such an arg.
             path = str(give_args.pop("path"))
@@ -15113,10 +15148,17 @@ async def template_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 give_args[k] = _resolve_eid(m, str(give_args[k]))
                 if give_args[k] not in m.entities:
                     raise NotFound(f"Entity '{give_args[k]}' not found.")
+        _forget_choice(ctx)
         ok, why, log, path = await template_give(
             m, mgr, ctx, e, name, path, give_args, giver=current_giver(),
-            add=add)
+            add=add, answers=answers)
         if not ok:
+            nc = getattr(ctx, "choice_needed", None)
+            if nc is not None and isinstance(why, tuple) \
+                    and why[0] == "needs_choice" \
+                    and await _offer_choice_menu(ctx, m, nc, "template",
+                                                 typed_args):
+                return None
             msg = why[1] if isinstance(why, tuple) else why
             return await refuse(ctx, f"❌ `{name}` refused the give: {msg}")
         coded = bool((tpl or {}).get(TEMPLATE_ON_GIVE_KEY))
@@ -15525,7 +15567,7 @@ for _subs, _usage, _desc in (
          "(`monsters/undead`; made if new); a name is unique across "
          "folders, so naming another folder than the one it is in is "
          "refused (`!template move`)."),
-        (("spawn",), "!template spawn <name> [<x> <y>] [in=<zone>] [fit=body|anchor] [near=<radius>] [count=<n>] [map=<map>] [id=<id>] [layers=<partial,...>] [set.<path>=<value> ...] [key=value ...]",
+        (("spawn",), "!template spawn <name> [<x> <y>] [in=<zone>] [fit=body|anchor] [near=<radius>] [count=<n>] [map=<map>] [id=<id>] [name=<name>] [layers=<partial,...>] [set.<path>=<value> ...] [answer=<pick> ...] [key=value ...]",
          "Spawn an entity template at a cell (near=: the nearest free cell "
          "within the radius), or with `in=<zone>` (x and y left out) on a "
          "random free spot of the zone, from the match's dice: fit=body "
@@ -15538,8 +15580,9 @@ for _subs, _usage, _desc in (
          "random spots of the zone: all or nothing, the "
          "reply says how many fit when they don't all. `set.<path>=<value>` "
          "words override the template's values for this spawn "
-         "(`set.team=red set.hp=20 set.name=\"Orc Chief\"`; `set.name` is "
-         "the display name, `set.facing` its facing, any other path a "
+         "(`set.team=red set.hp=20`; `name=\"Orc Chief\"` (or `set.name=`) "
+         "is the display name, `{n}` in it the copy's number under count=, "
+         "`set.facing` its facing, any other path a "
          "var): written before the unit spawns, as the template's own values are (no var hooks), on "
          "every copy of count=, the unit itself (never its parts). "
          "`layers=elite,burning` (#673) lays partial templates on the whole "
@@ -15549,13 +15592,17 @@ for _subs, _usage, _desc in (
          "are the args the template declares (`!template arg`); a template "
          "with on_spawn code (`!template on_spawn`) runs it on each new "
          "unit, one transaction with the spawn that a fail() refuses "
-         "whole. One template can cover a creature at every level: a "
+         "whole. The code may ask, as an action's body does (choose() and "
+         "its family: a class, a starting weapon, points to share): a menu "
+         "asks where the surface has one, `answer=<pick>` words answer "
+         "ahead in the order of the questions, the copies of count= one "
+         "after the other. One template can cover a creature at every level: a "
          "`level` arg and on_spawn code writing the stats from it "
          "(`entity[self].max_hp = 50 * args.level`). To pass a unit to "
          "another match or bot as JSON: `!template save <unit> <name>` and "
          "`!template show <name>` there, `!template import <name> <json>` "
          "and `!template spawn` here."),
-        (("give",), "!template give <partial> <unit> [path] [add] [key=value ...]",
+        (("give",), "!template give <partial> <unit> [path] [add] [answer=<pick> ...] [key=value ...]",
          "Build a partial template into a unit's var path (replacing what is "
          "there); the unit's own changes to it are recorded from then on. "
          "The path defaults to the template's own (`!template path`); "
@@ -15563,7 +15610,8 @@ for _subs, _usage, _desc in (
          "arg`). A template with on_give code (`!template on_give`) runs it "
          "for the give, one transaction a fail() refuses whole; the code "
          "builds the container with give_template(self, template_path, "
-         "template_name), so it can add to a stack the unit holds. With "
+         "template_name), so it can add to a stack the unit holds; it may "
+         "ask (choose()), `answer=<pick>` words answering ahead. With "
          "`add` (#673) the partial goes on the container already there as a "
          "layer: a flaming sword, an enchanted flaming sword. Later layers "
          "lie on top; a plain value replaces, and in a partial's data "
@@ -15592,7 +15640,7 @@ for _subs, _usage, _desc in (
          "an entity template's spawn (`!template spawn <name> <x> <y> "
          "level=2`, summon_template(..., args=)), read by its on_spawn "
          "code; a spawn arg can't take near / count / map / id / in / fit / "
-         "layers. An "
+         "layers / answer / name. An "
          "arg without a default must be given; naming an arg the "
          "template doesn't declare, or a value of the wrong type, is "
          "refused. Its saver or an administrator."),
@@ -22958,9 +23006,7 @@ async def ent_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         eid = _resolve_eid(m, args[1])
         if eid not in m.entities:
             raise NotFound(f"Entity '{eid}' not found.")
-        new_name = " ".join(args[2:])
-        m.entities[eid].name = new_name
-        m._rebuild_turn_order()
+        m.rename_entity(m.entities[eid], " ".join(args[2:]))
         return await ctx.send(
             f"Renamed `{eid}` to **{m.entities[eid].name}**.")
 
@@ -48740,7 +48786,7 @@ async def _run_action_dispatch_impl(
             return await refuse(ctx, "❌ " + "\n".join(lines))
         action = matches[0]
     # Pull out any pre-supplied mid-body choice answers FIRST. `answer=`
-    # tokens feed choose()/choose_number() in order (a repeatable token,
+    # tokens feed choose() and its family in order (a repeatable token,
     # so they bypass the last-write-wins args dict); the rest go through
     # normal target + args parsing. The reserved 'cancel' value aborts at
     # that prompt.
@@ -48832,13 +48878,22 @@ async def _run_action_dispatch_impl(
     import reactions
     if (m.reaction_exchange is None and m._action_depth == 0
             and (action.prepare or reactions.has_holders(m))):
+        _forget_choice(ctx)
+
+        async def menu(nc: Any) -> bool:
+            return await _offer_choice_menu(
+                ctx, m, nc, "action",
+                [actor_id, requested_name] + list(tail_tokens),
+                bool(getattr(action, "private_choice", False)))
         try:
             return await reactions.begin(
                 ctx, mgr, m, action, actor_id=actor_id,
                 eff_actor_id=eff_actor_id, target=target_value,
                 args=args_dict, answers=answers, extra_ctx=extra_ctx,
                 via=via,
-                rider_mode=(bool(via) and eff_actor_id == actor_id))
+                rider_mode=(bool(via) and eff_actor_id == actor_id),
+                offer=(menu if callable(getattr(ctx, "offer_choice", None))
+                       else None))
         except FormulaError as fe:
             if not FORMULA_TEXT_HIDDEN.get():
                 return await refuse(ctx, f"❌ action `{action.name}`: {fe}")
@@ -48853,10 +48908,7 @@ async def _run_action_dispatch_impl(
     # The target as the checks left it (immune / misfit units dropped),
     # for the action_used_message_format line.
     tout: Dict[str, Any] = {}
-    try:
-        ctx.choice_needed = None
-    except Exception:
-        pass
+    _forget_choice(ctx)
     try:
         ok, fail_info = await run_action(
             action, actor_id=eff_actor_id, target=target_value,
@@ -48887,36 +48939,17 @@ async def _run_action_dispatch_impl(
         reason, message = fail_info
         tag = f"[{reason}] " if reason else ""
         nc = getattr(ctx, "choice_needed", None)
-        offer = getattr(ctx, "offer_choice", None)
         private = bool(getattr(action, "private_choice", False))
-        areq = APPROVED_REQUEST.get()
-        approved = areq is not None and _RUN_DEPTH.get() == areq["depth"]
-        if reason == "needs_choice" and nc is not None \
-                and callable(offer) and _may_offer() \
-                and (_RUN_DEPTH.get() <= 1 or approved):
-            # #633: a menu of the options; a pick runs the command again
-            # with the answer added, as a typed command. The menu comes
-            # alone (L146: a ❌ refusal above every menu told the user to
-            # pass `answer=` next to the menu that asks; L145: it listed a
-            # private choice's options to the channel). An approved
-            # request's menu is the requester's, posted in their channel,
-            # its pick running without a second approval (L130), and so is
-            # the next menu of the same action.
-            carried = (areq if approved else MENU_APPROVAL.get()
-                       if _RUN_DEPTH.get() <= 1 else None)
-            kw: Dict[str, Any] = {}
-            if carried is not None:
-                kw["approval"] = {k: carried.get(k) for k in
-                                  ("by", "user", "user_name", "channel_key")}
-            await offer(m, nc.prompt, nc.options, nc.lo, nc.hi, "action",
-                        [actor_id, requested_name] + list(tail_tokens),
-                        private, **kw)
-            return None
-        if reason == "needs_choice" and private and nc is not None:
-            # A private choice's options stay out of what others read.
-            message = (f"this action needs a choice ('{nc.prompt}') but no "
-                       f"answer was supplied — pass it as an "
-                       f"`answer=<value>` token.")
+        if reason == "needs_choice" and nc is not None:
+            if await _offer_choice_menu(
+                    ctx, m, nc, "action",
+                    [actor_id, requested_name] + list(tail_tokens),
+                    private):
+                return None
+            if private:
+                # A private choice's options stay out of what others read.
+                from action import choice_unasked_text
+                message = choice_unasked_text(nc, private=True)
         await refuse(ctx, f"❌ action `{action.name}`: {tag}{message}")
         return None
     m = mgr.matches.get(m.id, m)
@@ -48925,6 +48958,44 @@ async def _run_action_dispatch_impl(
         action.target_type, tout.get("target", target_value), m))
     if line:
         return await ctx.send(line)
+
+
+async def _offer_choice_menu(ctx: "ReplyContext", m: "Match", nc: Any,
+                             name: str, args: List[str],
+                             private: bool = False) -> bool:
+    """#633: post the menu of a choice nothing answered (`nc`, a
+    ChoiceNeeded), where the surface has menus and one may be posted now;
+    a pick runs `!<name> <args>` again with the answer added, as a typed
+    command. False when none was posted (the refusal says it all then).
+
+    The menu comes alone (L146: a ❌ refusal above every menu told the user
+    to pass `answer=` next to the menu that asks; L145: it listed a private
+    choice's options to the channel). An approved request's menu is the
+    requester's, posted in their channel, its pick running without a second
+    approval (L130), and so is the next menu of the same command."""
+    offer = getattr(ctx, "offer_choice", None)
+    areq = APPROVED_REQUEST.get()
+    approved = areq is not None and _RUN_DEPTH.get() == areq["depth"]
+    if not callable(offer) or not _may_offer() \
+            or not (_RUN_DEPTH.get() <= 1 or approved):
+        return False
+    carried = (areq if approved else MENU_APPROVAL.get()
+               if _RUN_DEPTH.get() <= 1 else None)
+    kw: Dict[str, Any] = {}
+    if carried is not None:
+        kw["approval"] = {k: carried.get(k) for k in
+                          ("by", "user", "user_name", "channel_key")}
+    await offer(m, nc, name, list(args), private, **kw)
+    return True
+
+
+def _forget_choice(ctx: "ReplyContext") -> None:
+    """Before a command that may ask: no choice is left over from another
+    one's refusal."""
+    try:
+        ctx.choice_needed = None
+    except Exception:
+        pass
 
 
 # ---- Automated Help command (shows available commands----------------------------------------------------------

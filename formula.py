@@ -404,7 +404,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import random
 
-from logic import STORE_CLAMPS_KEY, store_clamp_key_error, parse_store_ref, CURRENT_WORKSPACE, PARTIAL_CACHE, _node_count, SECRET_RULES, TEMPLATE_MARKER, VTTError, NotFound, RESERVED_VAR_PATHS, reserved_var_path_error, reserved_path_meaning, COMMAND_VIEW, MAP_SETTING_RULES, map_setting_value, COMMAND_USER, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, CROSS_MATCH_GUARD, MOVE_HOOK_DEPTH, move_hook_limit, _own_value, check_store_path, check_no_value_ancestor, checked_status_value, _coerce_number, VAR_TRACE, record_trace, tag_filter_matches, team_text, note_stored_tags, normalize_direction, parse_move_words, DIRECTION_VECTORS, prefab_read, prefab_read_names, FORMULA_RULES, FORMULA_HOLDING_RULES, FORMULA_TEXT_HIDDEN, size_number_ok, SIZE_LIMIT, VAR_READER as _VAR_READER, reader_template, private_templates_hidden, private_template_names, PRIVATE_REF_TEXT, jcopy, template_hidden, template_private_level, TEMPLATE_CREATOR_ONLY, template_route, ZONE_GRANT_KEY
+from logic import Refusal, STORE_CLAMPS_KEY, store_clamp_key_error, parse_store_ref, CURRENT_WORKSPACE, PARTIAL_CACHE, _node_count, SECRET_RULES, TEMPLATE_MARKER, VTTError, NotFound, RESERVED_VAR_PATHS, reserved_var_path_error, reserved_path_meaning, COMMAND_VIEW, MAP_SETTING_RULES, map_setting_value, COMMAND_USER, JOURNAL_AS_STATE, MATCHES_SENT_UNITS, CROSS_MATCH_GUARD, MOVE_HOOK_DEPTH, move_hook_limit, _own_value, check_store_path, check_no_value_ancestor, checked_status_value, _coerce_number, VAR_TRACE, record_trace, tag_filter_matches, team_text, note_stored_tags, normalize_direction, parse_move_words, DIRECTION_VECTORS, prefab_read, prefab_read_names, FORMULA_RULES, FORMULA_HOLDING_RULES, FORMULA_TEXT_HIDDEN, size_number_ok, SIZE_LIMIT, VAR_READER as _VAR_READER, reader_template, private_templates_hidden, private_template_names, PRIVATE_REF_TEXT, jcopy, template_hidden, template_private_level, TEMPLATE_CREATOR_ONLY, template_route, ZONE_GRANT_KEY
 from logic import segment_pieces as _segment_pieces
 from logic import entry_bodies as _entry_bodies
 from logic import held_arrivals as _held_arrivals
@@ -436,6 +436,38 @@ if sys.getrecursionlimit() < 3000:
 class FormulaError(VTTError):
     """Raised when a formula cannot be parsed or evaluated."""
     pass
+
+
+def _mistake(err: "FormulaError") -> "FormulaError":
+    """`err` marked as the formula's own mistake (a misspelt var, a write
+    where formulas only read), which attempt() lets through."""
+    err.mistake = True
+    return err
+
+
+def _is_refusal(ex: BaseException, builtins: "frozenset[Any]") -> bool:
+    """Whether `ex`, raised by a call attempt() made, is a refusal: a
+    built-in said no (or fail(), a cmd() line), also inside a `!func` the
+    call ran. An error of the formula text itself (a misspelt var or name,
+    a division by zero) isn't. `builtins`: the code objects of the
+    namespace's built-in functions."""
+    seen = 0
+    err: Optional[BaseException] = ex
+    while err is not None and seen < 20:
+        seen += 1
+        if getattr(err, "mistake", False) or not isinstance(err, VTTError):
+            return False
+        # The deepest formula code on the way: what it called raised.
+        tb, code, after = err.__traceback__, None, None
+        while tb is not None:
+            if tb.tb_frame.f_code.co_filename.startswith("<formula"):
+                code, after = tb, tb.tb_next
+            tb = tb.tb_next
+        if code is not None and (after is None or after.tb_frame.f_code
+                                 not in builtins):
+            return False
+        err = err.__cause__
+    return True
 
 
 class _ReturnSignal(BaseException):
@@ -1214,6 +1246,7 @@ def _noted(err: "FormulaError", note: str) -> "FormulaError":
     (the error names the deepest line it can)."""
     if note and not getattr(err, "_line_noted", False):
         msg = err.args[0] if err.args else ''
+        err._plain = msg            # attempt_error() gives it without
         # The note goes before a closing period ("not found (in `g`, line
         # 2: ...)." read "not found. (in" before, L69).
         hint = ""
@@ -5670,6 +5703,7 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     #                                    clean fail(). Counts toward
     #                                    action_recursion_limit.
     "has_action", "entity_actions", "use_action", "eval_at",
+    "attempt", "attempt_error",
     "action_tags_of", "action_forbidden_by", "immune_to_action",
     "unit_tags", "unit_has_tag", "units_with_tag", "corpse_tags",
     # sprite_effects_of(eid) -> the sprite effects (#624) drawn on the unit
@@ -5928,7 +5962,7 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     # Facing writes (set_facing / face_toward share !ent face's rules), map
     # size, unit-to-unit body distance, movement/sight cell checks, the
     # nearest free cell for a body, and a team roster.
-    "set_facing", "face_toward",
+    "set_facing", "face_toward", "set_name",
     "grid_width", "grid_height", "in_bounds",
     "entity_distance", "cell_blocked", "cell_opaque",
     "free_cell_near", "team_members",
@@ -6009,9 +6043,9 @@ ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "var_set", "var_del", "var_clear",
     "var_add", "var_move", "var_copy", "item_add", "item_consume",
     "match_var_set", "match_var_del",
-    "set_facing", "face_toward",
+    "set_facing", "face_toward", "set_name",
     "emit",
-    "use_action", "eval_at",
+    "use_action", "eval_at", "attempt",
     "summon", "summon_near", "summon_from", "remove_entity",
     "summon_template", "summon_template_near", "summon_template_in",
     "give_template", "take_template", "stamp_prefab",
@@ -6041,6 +6075,7 @@ ARG_MUTATING_MATCH_FUNCS: "frozenset[str]" = frozenset({
 # never silently expose a function in $() args. When unsure, classify a
 # function as MUTATING (leave it out of this set).
 ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
+    "attempt_error",
     "current_team", "side_units", "unit_done", "usable_actions",
     "sprite_effects_of",
     "actions_used", "actions_used_list", "action_get", "action_var_path",
@@ -6155,7 +6190,7 @@ EXPRESSION_READ = "\x00expression"
 # Mutating only through what they call (a `!func`, a lambda), and those
 # calls are guarded themselves.
 _READ_GUARD_FREE = frozenset({"map_with", "filter_with", "sort_by",
-                              "eval_at"})
+                              "eval_at", "attempt"})
 
 
 class _ReadOnlyAttrs(DataProxy):
@@ -6217,14 +6252,14 @@ def _read_only_namespace(ns: Dict[str, Any], why: str) -> None:
     def refusing(name: str, fn: Any = None) -> Any:
         def _refused(*_a: Any, **_k: Any) -> Any:
             if why == EXPRESSION_READ:
-                raise FormulaError(
+                raise _mistake(FormulaError(
                     f"{name} changes the match, and this formula is an "
                     f"expression (a condition, a rule's formula, a look), "
                     f"which only reads; a change belongs in a program (an "
-                    f"action, a passive, a watcher's effect, a hook).")
-            raise FormulaError(
+                    f"action, a passive, a watcher's effect, a hook)."))
+            raise _mistake(FormulaError(
                 f"{name} changes the match, and this formula runs inside a "
-                f"read (`!{why}`), which changes nothing.")
+                f"read (`!{why}`), which changes nothing."))
         _refused.__name__ = getattr(fn, "__name__", name)
         if fn is not None:
             _refused.__doc__ = getattr(fn, "__doc__", None)
@@ -7016,13 +7051,13 @@ def _is_python_dunder(name: str) -> bool:
     a legitimate var read."""
     return (isinstance(name, str) and len(name) > 4
             and name.startswith("__") and name.endswith("__"))
-# cmd/fail plus the mid-body choice prompts. choose(prompt, list) returns
-# the chosen element; choose_number(prompt, lo, hi) returns the chosen int.
-# Both are supplied as action_bindings by the runner (action-mode only).
+# cmd/fail plus the mid-body choice prompts (choose, choose_number,
+# choose_many, choose_split). They are supplied as action_bindings by the runner (action-mode only).
 # How the validator words a call to a function that isn't there; a store that
 # may come before its `!func` turns it into a ⚠️.
 UNKNOWN_FUNC_RE = re.compile(r"No function '(\w+)' \(")
-_ACTION_BUILTINS = frozenset({"cmd", "fail", "choose", "choose_number",
+_CHOICE_FUNCS = ("choose", "choose_number", "choose_many", "choose_split")
+_ACTION_BUILTINS = frozenset({"cmd", "fail", *_CHOICE_FUNCS,
                               # Reactions (#36): a unit's copy of the
                               # incoming action's locals, and a before
                               # half's target swap.
@@ -7177,7 +7212,7 @@ _TEXT_FIELD_FUNCS: Dict[str, Tuple[int, str]] = {
 # braces). `fail`'s text is its last argument (fail(reason, message)).
 _FILLED_TEXT_FUNCS: Dict[str, Tuple[int, str]] = {
     "fail": (-1, "message"), "log": (0, "message"),
-    "choose": (0, "prompt"), "choose_number": (0, "prompt"),
+    **{k: (0, "prompt") for k in _CHOICE_FUNCS},
     "declare_winner": (1, "reason")}
 _FILL_MARK = "__text"
 
@@ -8217,7 +8252,7 @@ def _validate_tree(
         if isinstance(n, ast.Call):
             if not isinstance(n.func, ast.Name):
                 raise FormulaError("Only direct function calls are allowed.")
-            fname = n.func.id
+            fname = called_name(n)
             if (fname not in _ENGINE_HELPER_NAMES
                     and fname not in _ALLOWED_FUNCS
                     and fname not in _MATCH_FUNC_NAMES
@@ -8234,7 +8269,7 @@ def _validate_tree(
                            "action's body." if fname == "fail" else
                            " 💡 Ask in the action's body and hand the answer "
                            "to the function as an argument."
-                           if fname in ("choose", "choose_number") else ""))
+                           if fname in _CHOICE_FUNCS else ""))
                 ref = function_ref_text(fname)
                 hits = [] if ref else near_functions(fname, pool)
                 raise FormulaError(
@@ -8595,9 +8630,9 @@ class FormulaEngine:
             unit per link, uncharged)."""
             self._loop_iters += n
             if self._loop_iters > loop_limit:
-                raise FormulaError(
+                raise _mistake(FormulaError(
                     f"{what} went past the formula loop limit "
-                    f"({loop_limit} steps, the formula_loop_limit rule).")
+                    f"({loop_limit} steps, the formula_loop_limit rule)."))
         def _rule_int(key: str, default: int) -> int:
             try:
                 return int(self._match.rules.get(key, default)) \
@@ -13019,7 +13054,8 @@ class FormulaEngine:
                     raise FormulaError(f"{fn}: {ex}")
             else:
                 mp = _place_map(fn, mv)
-            from logic import COMMAND_CTX, TEMPLATE_ON_SPAWN_KEY
+            from logic import (COMMAND_CTX, TEMPLATE_ON_SPAWN_KEY,
+                               numbered_name)
             from reactions import _sync
             import action as _action
 
@@ -13032,11 +13068,12 @@ class FormulaEngine:
                     try:
                         held: List[str] = []
                         with _held_arrivals(held):
-                            for _ in range(count):
+                            for n in range(1, count + 1):
                                 nid, more = match.spawn_template(
                                     key, tpl, 0, 0, mp=mp,
                                     exact_id=want_id,
-                                    overrides=dict(sets or {}), pick=pick)
+                                    overrides=numbered_name(
+                                        dict(sets or {}), n), pick=pick)
                                 ids.append(nid)
                                 out += [str(v) for v in more]
                         out += [str(v) for v in held]
@@ -13049,7 +13086,8 @@ class FormulaEngine:
                 nid, more = match.spawn_template(key, tpl, x, y,
                                                  near_radius=radius, mp=mp,
                                                  exact_id=want_id,
-                                                 overrides=dict(sets or {}))
+                                                 overrides=numbered_name(
+                                                     dict(sets or {}), 1))
                 return [nid], list(more)
             try:
                 if not tpl.get(TEMPLATE_ON_SPAWN_KEY):
@@ -13063,7 +13101,8 @@ class FormulaEngine:
                         or CURRENT_WORKSPACE.get()
                     ctx_local = getattr(match, "_runtime_ctx", None) \
                         or COMMAND_CTX.get()
-                    buf = (ctx_local if hasattr(ctx_local, "out")
+                    buf = (ctx_local
+                           if isinstance(ctx_local, _action._BufferCtx)
                            else _action._BufferCtx.for_ctx(ctx_local))
                     top = match._action_depth == 0
                     ok, why, ids, _log = _sync(_action.template_spawn(
@@ -13130,7 +13169,8 @@ class FormulaEngine:
             `name` on random free spots of zone `zone` (the match's dice),
             on the zone's map: fit 'body' keeps each whole body inside the
             zone, 'anchor' only its top-left cell. All or nothing. args /
-            set / layers / id as summon_template (id= for one copy).
+            set / layers / id as summon_template (id= for one copy); `{n}`
+            in set's name is the copy's number ({'name': 'Goblin {n}'}).
             Returns the list of new ids, or None when on_spawn code refused."""
             return _template_spawn("summon_template_in", name, 0, 0, None,
                                    None, id, args, set, zone=zone,
@@ -13248,7 +13288,7 @@ class FormulaEngine:
                 or CURRENT_WORKSPACE.get()
             ctx_local = getattr(match, "_runtime_ctx", None) \
                 or COMMAND_CTX.get()
-            buf = (ctx_local if hasattr(ctx_local, "out")
+            buf = (ctx_local if isinstance(ctx_local, _action._BufferCtx)
                    else _action._BufferCtx.for_ctx(ctx_local))
             top = match._action_depth == 0
             try:
@@ -13959,7 +13999,7 @@ class FormulaEngine:
             done = "".join(out) + text[pos:]
             if fname == "fail":
                 return done
-            if fname in ("choose", "choose_number"):
+            if fname in _CHOICE_FUNCS:
                 done = match.names_for_view(done, match.command_pov())
             return say_plain_text(done)
 
@@ -17173,6 +17213,17 @@ class FormulaEngine:
             engine._note_affected(eid)
             return d
 
+        def _set_name(eid_t: Any, name: Any) -> str:
+            """set_name(eid, name): give a unit the display name `name`, as
+            `!ent rename` does (its id stays). Returns the name."""
+            eid, e = _resolve_entity(eid_t, "set_name")
+            try:
+                got = match.rename_entity(e, name)
+            except VTTError as ex:
+                raise FormulaError(f"set_name: {ex}")
+            engine._note_affected(eid)
+            return got
+
         def _face_toward(eid_t: Any, a: Any, b: Any = None) -> str:
             """face_toward(eid, target) / face_toward(eid, x, y) /
             face_toward(eid, coord): turn a unit toward another unit's body
@@ -17333,6 +17384,7 @@ class FormulaEngine:
             return out
 
         ns["set_facing"] = _set_facing
+        ns["set_name"] = _set_name
         ns["face_toward"] = _face_toward
         ns["grid_width"] = _grid_width
         ns["grid_height"] = _grid_height
@@ -18221,6 +18273,104 @@ class FormulaEngine:
         ns["filter_with"] = _filter_with
         ns["sort_by"] = _sort_by
 
+        # #694: the last attempt()'s refusal, "" after one that went well.
+        refused = [""]
+
+        def _attempt(fn: Any, *args: Any, **kwargs: Any) -> Any:
+            """attempt(fn, ...): call the function named by the text `fn`,
+            a built-in or a `!func`, with the arguments that follow, and
+            give what it gives: attempt('mount', self, 'cart'). When it
+            refuses (a full vehicle, no free cell, a missing slot), the
+            answer is None, only what this call changed is taken back and
+            the program goes on; attempt_error() then says why. A mistake
+            in a formula (a misspelt var, a wrong number of arguments)
+            still stops the program."""
+            from action import (ActionFail, ActionEngineFault, ChoiceNeeded,
+                                Undoable)
+            _loop_charge(1, "calls of attempt()")
+            f = ns.get(fn) if isinstance(fn, str) \
+                and not fn.startswith("__") else None
+            own = isinstance(fn, str) and fn in funcs
+            if not callable(f) or not (
+                    own or fn in _MATCH_FUNC_NAMES or fn in _ALLOWED_FUNCS
+                    or fn in _ACTION_BUILTINS):
+                hits = near_functions(fn, set(_MATCH_FUNC_NAMES)
+                                      | set(_ALLOWED_FUNCS) | set(funcs)) \
+                    if isinstance(fn, str) else []
+                raise _mistake(FormulaError(
+                    f"attempt: no function '{fn}' (its first argument is "
+                    f"the name of a built-in or a `!func`, as text)."
+                    + (" Did you mean: " + ", ".join(
+                        f"'{h}'" for h in hits) + "?" if hits else "")))
+            if not own:
+                kwargs = {documented_keyword(fn, k): v
+                          for k, v in kwargs.items()}
+            refused[0] = ""
+            writes = own or fn in ARG_MUTATING_MATCH_FUNCS \
+                or fn in _ACTION_BUILTINS
+            mgr_local = getattr(match, "_runtime_mgr", None) \
+                or CURRENT_WORKSPACE.get()
+            if not writes or READ_ONLY_EVAL.get():
+                try:
+                    return f(*args, **kwargs)
+                except (ActionEngineFault, ChoiceNeeded):
+                    raise
+                except (VTTError, ActionFail) as ex:
+                    if not _refuses(ex):
+                        raise
+                    refused[0] = _refusal_text(ex)
+                    return None
+            buf = getattr(match, "_runtime_buffer", None)
+            said = len(buf.out) if fn == "cmd" and buf is not None else 0
+            with Undoable(match, mgr_local) as was:
+                try:
+                    got = f(*args, **kwargs)
+                    if fn == "cmd" and buf is not None:
+                        # A line the command refused answers, it doesn't
+                        # raise: its reply is the refusal.
+                        no = next((ln for ln in buf.out[said:]
+                                   if isinstance(ln, Refusal)), None)
+                        if no is not None:
+                            refused[0] = str(no).removeprefix("❌").strip()
+                            was.undo()
+                            del buf.out[said:]
+                    return got
+                except (ActionEngineFault, ChoiceNeeded):
+                    raise
+                except (VTTError, ActionFail) as ex:
+                    if not _refuses(ex):
+                        raise
+                    refused[0] = _refusal_text(ex)
+                    was.undo()
+                    return None
+
+        def _refuses(ex: BaseException) -> bool:
+            from action import ActionFail
+            if isinstance(ex, ActionFail):
+                return True
+            return _is_refusal(ex, frozenset(
+                inspect.unwrap(v).__code__ for k, v in ns.items()
+                if not k.startswith("__") and k not in funcs
+                and hasattr(inspect.unwrap(v) if callable(v) else v,
+                            "__code__")) | frozenset(
+                v.__code__ for k, v in ns.items()
+                if not k.startswith("__") and k not in funcs
+                and hasattr(v, "__code__")))
+
+        def _refusal_text(ex: BaseException) -> str:
+            from action import ActionFail
+            if isinstance(ex, ActionFail):
+                return str(ex.message)
+            return str(getattr(ex, "_plain", None) or ex).split(" 💡 ")[0]
+
+        def _attempt_error() -> str:
+            """attempt_error(): why the last attempt() of this program was
+            refused, "" when it went well (or none ran)."""
+            return refused[0]
+
+        ns["attempt"] = _attempt
+        ns["attempt_error"] = _attempt_error
+
         # User-defined formula functions. Each becomes a Python callable
         # in the namespace. The callable binds its arguments to the
         # function's parameters, then runs the (lazily compiled) body
@@ -18319,8 +18469,8 @@ class FormulaEngine:
                     raise
                 err = (FormulaError(str(ex))
                        if isinstance(ex, VTTError) else
-                       FormulaError(
-                           f"Runtime error: {_runtime_msg(ex)}"))
+                       _mistake(FormulaError(
+                           f"Runtime error: {_runtime_msg(ex)}")))
                 raise _noted(err, _line_note(
                     ex, src, "<formula-fn>", f"in `{name}`, ")) from ex
             finally:
@@ -19018,7 +19168,7 @@ class FormulaEngine:
         ns = self._namespace(ctx)
         if action_bindings:
             ns.update(action_bindings)
-            for k in ("fail", "choose", "choose_number"):
+            for k in ("fail", *_CHOICE_FUNCS):
                 if k in action_bindings:
                     ns[k] = _with_fields(k, ns[k], ns["__fill_text"])
         for k, v in preset.items():
@@ -19453,6 +19603,18 @@ def _doc_call_forms(name: str, doc: str) -> Optional[str]:
     return None
 
 
+def called_name(node: ast.Call) -> Optional[str]:
+    """The function a call names: attempt()'s is the one its first argument
+    spells (#694)."""
+    if not isinstance(node.func, ast.Name):
+        return None
+    if node.func.id == "attempt" and node.args and isinstance(
+            node.args[0], ast.Constant) and isinstance(
+            node.args[0].value, str):
+        return node.args[0].value
+    return node.func.id
+
+
 def unknown_calls(src: Any, known_funcs: Any = ()) -> List[str]:
     """The names a formula calls that are neither built-in functions (any
     mode, action builtins included) nor in `known_funcs` (the match's
@@ -19469,9 +19631,9 @@ def unknown_calls(src: Any, known_funcs: Any = ()) -> List[str]:
                | set(known_funcs or ()))
     out: List[str] = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
-                and node.func.id not in builtin and node.func.id not in out:
-            out.append(node.func.id)
+        name = called_name(node) if isinstance(node, ast.Call) else None
+        if name is not None and name not in builtin and name not in out:
+            out.append(name)
     return out
 
 
@@ -19812,6 +19974,8 @@ class _DocKeywords(ast.NodeTransformer):
     parameter (`atb_rate(eid='hero')` -> `eid_t=`), once, at compile."""
 
     def visit_Call(self, node: ast.Call) -> ast.AST:
+        # (An attempt()'s keywords are its function's: rewritten as it
+        # calls it, since the name may be computed.)
         self.generic_visit(node)
         if isinstance(node.func, ast.Name) and DOC_KEYWORDS:
             mp = DOC_KEYWORDS.get(node.func.id)
@@ -19835,13 +19999,32 @@ _ACTION_BUILTIN_DOCS: Dict[str, str] = {
             "passives read as `fail_reason`. `return fail` does the same "
             "without a message. In a body that ran after reactions, the word "
             "`refund` among the arguments takes the reactions back too.",
-    "choose": "choose(prompt, options): ask the player to pick one of the "
-              "list `options`; gives the pick. The prompt's {fields} read as "
-              "in say(). Typed ahead with "
-              "`answer=<pick>`.",
-    "choose_number": "choose_number(prompt, lo, hi): ask the player for a "
-                     "whole number from `lo` to `hi`; gives it. Typed ahead "
-                     "with `answer=<n>`.",
+    "choose": "choose(prompt, options, default=...): ask the player to pick "
+              "one of the list `options`; gives the pick. The prompt's "
+              "{fields} read as in say(). Typed ahead with `answer=<pick>`. "
+              "`default` is what it gives where nobody can be asked: an "
+              "action or a spawn a passive, a schedule or a watcher "
+              "started; without it, that action is refused.",
+    "choose_number": "choose_number(prompt, lo, hi, default=...): ask the "
+                     "player for a whole number from `lo` to `hi`; gives it. "
+                     "Typed ahead with `answer=<n>`. `default` as in "
+                     "choose().",
+    "choose_many": "choose_many(prompt, options, n, up_to=False, "
+                   "repeat=False, default=...): ask the player to pick `n` "
+                   "of the list `options` in one menu; gives the list of "
+                   "picks. up_to=True takes fewer too, none included; "
+                   "repeat=True lets an option be picked again (three "
+                   "missiles at one target). Typed ahead with "
+                   "`answer=a,b,c` (`answer=none` for no pick). `default` "
+                   "as in choose().",
+    "choose_split": "choose_split(prompt, options, total, each_max=None, "
+                    "exact=True, default=...): ask the player to share the "
+                    "number `total` out over `options` in one form; gives "
+                    "{option: amount} with the options that got some. "
+                    "each_max: the most one option takes, a number or "
+                    "{option: number}; exact=False may leave some over. "
+                    "Typed ahead with `answer=gob1:3,gob2:2`. `default` as "
+                    "in choose().",
     "incoming_of": "incoming_of(eid): in an action a reaction window opened "
                    "for, the unit's own copy of the action's prepared "
                    "values: `incoming_of(target).damage`.",

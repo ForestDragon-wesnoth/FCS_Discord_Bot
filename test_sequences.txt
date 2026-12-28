@@ -21091,7 +21091,7 @@ SCENARIO 738 — Tab completion: commands, subcommands, literal words and option
 ?tab "!ent rm h"
 ?? healer  hero
 ?tab "!template spawn guard 1 1 "
-?? candidates: count=  id=  layers=  map=  near=  set.
+?? candidates: answer=  count=  id=  layers=  map=  name=  near=  set.
 ?tab "!map pan "
 ?? up_left
 ?! as=
@@ -49752,7 +49752,7 @@ SCENARIO 1320 — Spawn args and on_spawn on an entity template: a 2x2 body with
 !template on_spawn orc
 ?? entity[self].max_hp = 10 * args.level
 ?tab "!template spawn orc 3 3 "
-?? candidates: clan=  count=  id=  layers=  level=  map=  near=  set.
+?? candidates: answer=  clan=  count=  id=  layers=  level=  map=  name=  near=  set.
 !template spawn orc 3 3 level=3 clan=red
 ?? ✨ Spawned `orc` from template `orc` at (3,3) with 1 body part(s) (its on_spawn ran).
 ?? Orc of red rises at level 3.
@@ -60721,7 +60721,7 @@ SCENARIO 1523 — Spawns in a zone (#502): `in=<zone>` on distinct random spots 
 ?tab "!template spawn rat in="
 ?? den
 ?tab "!template spawn rat "
-?? fit=  id=  in=  layers=  map=  near=  set.
+?? fit=  id=  in=  layers=  map=  name=  near=  set.
 Expected: `in=pen count=5` puts five rats on five random spots of the
 3×3 pen, from the match's dice: set back to the same seed and position,
 the same spots come again after an undo. With four spots left, five more
@@ -68417,7 +68417,7 @@ SCENARIO 1708 — A function name the engine doesn't have is answered with what 
 !help function randint
 ?? Write `random_int(lo, hi)`
 !help function choose
-?? `choose(prompt, options)` >> an action's own programs
+?? `choose(prompt, options, default=...)` >> an action's own programs
 !help function fail
 ?? fail_reason
 !eval --as ann "nearest_entity(self, 'hostile')"

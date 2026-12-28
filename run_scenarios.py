@@ -165,8 +165,7 @@ class _Ctx:
         self.out.append(question + " (" + " / ".join(
             f"`?pick {label}`" for label, _a in choices) + " / `?pick no`)")
 
-    async def offer_choice(self, m, prompt: str, options, lo, hi,
-                           name: str, args, private: bool,
+    async def offer_choice(self, m, need, name: str, args, private: bool,
                            approval=None) -> None:
         """#633: the choice menu Discord posts under a refusal asking for a
         choice; `?choose <option>` on a later line runs the command again
@@ -174,15 +173,14 @@ class _Ctx:
         request's menu (L130) is the requester's, posted in their channel;
         its pick runs without asking again."""
         asker = str((approval or {}).get("user") or self.user_id)
-        self.choice_offer = ("choice", name, list(args), options, lo, hi,
-                             approval, asker, getattr(m, "id", None))
-        what = (" / ".join(f"`{o}`" for o in options) if options is not None
-                else f"a number from {lo} to {hi}")
+        self.choice_offer = ("choice", name, list(args), approval, asker,
+                             getattr(m, "id", None))
+        what = need.asks("`", " / ")
         whose = (f" for {approval.get('user_name') or approval.get('user')}"
                  f" in `{approval.get('channel_key')}`"
                  if approval else "")
         self.out.append(f"🔽 menu{' (private)' if private else ''}{whose}: "
-                        f"{prompt}: {what} (`?choose <option>` / "
+                        f"{need.prompt}: {what} (`?choose <option>` / "
                         f"`?choose cancel`)")
 
     async def offer_actions(self, m, eid: str, names) -> None:
@@ -512,13 +510,13 @@ async def _run_cmds(cmds: List[str], workspaces) -> List[Tuple[str, List[str]]]:
             import vtt_commands
             mgr_ = workspaces.get(ctx.guild_key)
             mid = offer[-1]
-            approval = offer[6] if offer[0] == "choice" else None
+            approval = offer[3] if offer[0] == "choice" else None
             ma_token = vtt_commands.MENU_APPROVAL.set(
                 dict(approval, name=run[0], args=list(run[1]))
                 if approval else None)
             ab_token = (vtt_commands.APPROVED_BY.set(approval.get("by"))
                         if approval else None)
-            asker = offer[7] if offer[0] == "choice" else None
+            asker = offer[4] if offer[0] == "choice" else None
             m_ = mgr_.matches.get(mid) if mid else None
             try:
                 if asker is not None and asker != ctx.user_id and not (

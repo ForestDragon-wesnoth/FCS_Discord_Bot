@@ -56,6 +56,8 @@ _FREE_SLOTS = {
     "dice_or_list", "length", "cells:word",
     # The formula index's search (#203) and `!var rename` (#204).
     "query", "new_path",
+    # An answer typed ahead for a choose() (#726).
+    "pick",
     # A named selector's `!find` words (#151).
     "words",
 }
@@ -1470,6 +1472,41 @@ def picked_option(answer: str, options: List) -> object:
         return answer
     i = int(answer) - 1
     return options[i] if 0 <= i < len(options) else answer
+
+
+def answer_hint(need) -> str:
+    """What to type at a prompt for a choice (a ChoiceNeeded, or None for a
+    plain list)."""
+    kind = getattr(need, "kind", "one")
+    if kind == "many":
+        return (f"{need.how_many()}: values or numbers with commas "
+                f"between, `1,3`"
+                + (", or 'none'" if need.up_to else ""))
+    if kind == "split":
+        return (f"{need.how_many()}: `<value or number>:<amount>` with "
+                f"commas between, `1:3,2:2`"
+                + (", or 'none'" if need.up_to else ""))
+    return "type a value"
+
+
+def picked_answer(answer: str, options: List, need=None) -> object:
+    """A typed answer to choice `need` with the options it numbers spelled
+    out (`1,3`, `1:3,2:2`); picked_option for a choice of one."""
+    kind = getattr(need, "kind", "one")
+    if kind not in ("many", "split"):
+        return picked_option(answer, options)
+    try:
+        need.read(answer)
+        return answer
+    except ValueError:
+        pass
+    out = []
+    for piece in answer.split(","):
+        name, colon, n = (piece.rpartition(":") if kind == "split"
+                          else (piece, "", ""))
+        got = picked_option(name.strip(), options)
+        out.append(f"{got}{colon}{n.strip()}")
+    return ",".join(out)
 
 
 def apply_completion(text: str, mgr, ctx) -> Tuple[str, List[str]]:

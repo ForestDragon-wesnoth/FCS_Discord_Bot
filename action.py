@@ -258,32 +258,248 @@ class ActionValidationError(VTTError):
     pass
 
 
-class ChoiceNeeded(Exception):
-    """Raised by the choose() / choose_number() bindings when an action
-    body needs an interactive pick that hasn't been pre-supplied. The
-    TOP-LEVEL run_action catches it, rolls back the attempt, obtains an
-    answer (interactively, or fails cleanly if the surface can't prompt),
-    appends it to the answer queue, and re-runs the body from the top —
-    the replay model. Not an ActionFail (the action isn't aborting) and
-    not a FormulaError (the formula engine must let it pass through to the
-    runner — it's in eval_program's unwrapped-exception set).
-
-    `options` is the candidate list for choose(); None for choose_number(),
-    which carries an integer range in `lo`/`hi` instead."""
-    def __init__(self, prompt: str, options: Optional[List[Any]] = None, *,
-                 lo: Optional[int] = None, hi: Optional[int] = None):
-        super().__init__(prompt)
-        self.prompt = prompt
-        self.options = options
-        self.lo = lo
-        self.hi = hi
-
-
 # Answer tokens (any case) that mean "abort this action" at a prompt.
 CHOICE_CANCEL_TOKENS = frozenset({"cancel", "__cancel__"})
 
 # Sentinel for "the supplied answer matched no option".
 _CHOICE_MISS = object()
+# A choice function given no `default=`.
+_NO_DEFAULT = object()
+
+
+class ChoiceNeeded(Exception):
+    """A choice an action body asks for (choose() / choose_number() /
+    choose_many() / choose_split()), and how an answer to it reads.
+
+    Raised by those bindings when no answer was supplied. The TOP-LEVEL
+    run_action catches it, rolls back the attempt, obtains an answer
+    (interactively, or fails cleanly if the surface can't prompt), appends
+    it to the answer queue, and re-runs the body from the top: the replay
+    model. Not an ActionFail (the action isn't aborting) and not a
+    FormulaError (the formula engine must let it pass through to the
+    runner: it's in eval_program's unwrapped-exception set).
+
+    `kind`: "one" (an option of the list), "number" (`lo`..`hi`), "many"
+    (#692: `count` options of the list, `up_to` fewer, an option again with
+    `repeat`) or "split" (#719: `count` shared out over the options, all of
+    it unless `up_to`, `each_max` at most per option)."""
+
+    def __init__(self, prompt: str, options: Optional[List[Any]] = None, *,
+                 lo: Optional[int] = None, hi: Optional[int] = None,
+                 kind: Optional[str] = None, count: int = 0,
+                 up_to: bool = False, repeat: bool = False,
+                 each_max: Optional[List[Optional[int]]] = None):
+        super().__init__(prompt)
+        self.prompt = prompt
+        self.options = options
+        self.lo = lo
+        self.hi = hi
+        self.kind = kind or ("number" if options is None else "one")
+        self.count = count
+        self.up_to = up_to
+        self.repeat = repeat
+        # One entry per option (None: no limit of its own).
+        self.each_max = each_max
+        # Why the last answer typed at a prompt didn't do; the surface
+        # shows it as it asks again.
+        self.problem = ""
+
+    # -- how the question reads ----------------------------------------
+
+    def _names(self, mark: str = "") -> List[str]:
+        """The options as listed, a split's own limits beside them."""
+        out = []
+        for i, o in enumerate(self.options or []):
+            top = self.each_max[i] if self.each_max else None
+            out.append(f"{mark}{o}{mark}"
+                       + (f" (at most {top})" if top is not None else ""))
+        return out
+
+    def how_many(self) -> str:
+        """What a "many" or "split" choice takes, in words ("" for the
+        others)."""
+        if self.kind == "many":
+            return ((f"pick up to {self.count}" if self.up_to else
+                     f"pick {self.count}")
+                    + (", an option again if you like"
+                       if self.repeat else ""))
+        if self.kind == "split":
+            return (f"share out up to {self.count}" if self.up_to else
+                    f"share out {self.count}")
+        return ""
+
+    def asks(self, mark: str = "", sep: str = ", ") -> str:
+        """What may be answered, for a refusal or a printed menu."""
+        if self.kind == "number":
+            return f"a number from {self.lo} to {self.hi}"
+        names = sep.join(self._names(mark))
+        more = self.how_many()
+        return f"{more}: {names}" if more else names
+
+    def example(self) -> str:
+        """The `answer=` word's form."""
+        opts = [str(o) for o in self.options or []]
+        if self.kind == "many":
+            picks = (opts * max(1, self.count) if self.repeat
+                     else opts)[:max(1, min(self.count, 3))]
+            return "answer=" + ",".join(picks)
+        if self.kind == "split":
+            left, parts = self.count, []
+            for i, o in enumerate(opts[:3]):
+                top = self.each_max[i] if self.each_max else None
+                last = i == min(len(opts), 3) - 1
+                n = left if last else max(1, left // 2)
+                n = min(n, left, top if top is not None else n)
+                if n > 0:
+                    parts.append(f"{o}:{n}")
+                    left -= n
+            return "answer=" + ",".join(parts)
+        return "answer=<value>"
+
+    # -- reading an answer ---------------------------------------------
+
+    def _pieces(self, raw: str) -> List[Tuple[int, int]]:
+        """An `a,b,c` / `a:3,b:2` answer as (option index, amount) pairs.
+        The options' own texts are looked for, the longest first, so one
+        holding a comma or a colon reads as itself."""
+        opts = [str(o) for o in self.options or []]
+        order = sorted(range(len(opts)), key=lambda i: -len(opts[i]))
+        tail = (re.compile(r"\s*:\s*(\d+)\s*(?:,|$)")
+                if self.kind == "split" else re.compile(r"\s*(?:,|$)"))
+        out: List[Tuple[int, int]] = []
+        taken: Dict[int, int] = {}
+        pos = 0
+        while pos < len(raw):
+            if raw[pos].isspace():
+                pos += 1
+                continue
+            hit = None
+            for i in order:
+                if opts[i] and raw.startswith(opts[i], pos):
+                    mo = tail.match(raw, pos + len(opts[i]))
+                    if mo is not None and (hit is None or
+                                           (opts[i] == opts[hit[0]]
+                                            and taken.get(hit[0]))):
+                        # Of options that read alike, the next one not
+                        # taken yet.
+                        hit = (i, mo)
+            if hit is None:
+                word = raw[pos:].split(",", 1)[0].strip()
+                name, _, n = word.rpartition(":")
+                if self.kind == "split" and (
+                        word in opts or name.strip() in opts):
+                    raise ValueError(
+                        f"`{word}` needs a whole number after the colon "
+                        f"(`{(name.strip() if name.strip() in opts else word)}"
+                        f":2`)")
+                raise ValueError(f"`{word}` is no option")
+            i, mo = hit
+            taken[i] = taken.get(i, 0) + 1
+            out.append((i, int(mo.group(1)) if self.kind == "split" else 1))
+            pos = mo.end()
+        return out
+
+    def _read_many(self, raw: Any) -> List[Any]:
+        opts = self.options or []
+        if isinstance(raw, (list, tuple)):
+            pairs = []
+            left = list(range(len(opts)))
+            for v in raw:
+                hit = _match_option(v, opts)
+                if hit is _CHOICE_MISS:
+                    raise ValueError(f"`{v}` is no option")
+                same = [i for i in range(len(opts))
+                        if str(opts[i]) == str(hit)]
+                i = next((i for i in same if i in left), same[0])
+                if i in left:
+                    left.remove(i)
+                pairs.append((i, 1))
+        else:
+            pairs = self._pieces(str(raw))
+        if not self.repeat:
+            seen = set()
+            for i, _n in pairs:
+                if i in seen:
+                    raise ValueError(f"`{opts[i]}` is picked twice")
+                seen.add(i)
+        n = len(pairs)
+        if n > self.count or (n < self.count and not self.up_to):
+            raise ValueError(f"{n} picked; {self.how_many()}")
+        return [opts[i] for i, _n in pairs]
+
+    def _read_split(self, raw: Any) -> Dict[str, int]:
+        opts = self.options or []
+        if isinstance(raw, dict):
+            pairs = []
+            for k, v in raw.items():
+                i = next((i for i, o in enumerate(opts)
+                          if str(o) == str(k)), None)
+                if i is None:
+                    raise ValueError(f"`{k}` is no option")
+                if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+                    raise ValueError(f"`{k}` needs a whole number")
+                pairs.append((i, v))
+        else:
+            pairs = self._pieces(str(raw))
+        out: Dict[str, int] = {}
+        for i, n in pairs:
+            top = self.each_max[i] if self.each_max else None
+            name = str(opts[i])
+            if name in out:
+                raise ValueError(f"`{name}` is named twice")
+            if top is not None and n > top:
+                raise ValueError(f"`{name}` takes at most {top}, got {n}")
+            out[name] = n
+        total = sum(out.values())
+        if total > self.count or (total < self.count and not self.up_to):
+            raise ValueError(f"the amounts come to {total}; "
+                             f"{self.how_many()}")
+        return {k: n for k, n in out.items() if n}
+
+    def read_amounts(self, nums: List[int]) -> Any:
+        """The value a form with a number per option gives: a "split"'s
+        amounts, or how often each option is picked where one may be
+        picked again."""
+        pairs = [(str(o), n) for o, n in zip(self.options or [], nums) if n]
+        if self.kind == "split":
+            return self._read_split(dict(pairs))
+        if sum(n for _o, n in pairs) > self.count:
+            raise ValueError(f"{sum(n for _o, n in pairs)} picked; "
+                             f"{self.how_many()}")
+        return self._read_many([o for o, n in zip(self.options or [], nums)
+                                for _ in range(n)])
+
+    def read(self, raw: Any) -> Any:
+        """The value answer `raw` gives the body. ValueError says why it
+        doesn't do."""
+        if self.kind == "number":
+            try:
+                n = int(raw)
+            except (TypeError, ValueError):
+                raise ValueError(f"`{raw}` is no whole number")
+            if not (self.lo <= n <= self.hi):
+                raise ValueError(f"{n} is out of range "
+                                 f"[{self.lo},{self.hi}]")
+            return n
+        if self.kind == "one":
+            got = _match_option(raw, self.options)
+            if got is _CHOICE_MISS:
+                raise ValueError(f"`{raw}` is no option")
+            return got
+        if isinstance(raw, str) and raw.strip().lower() in ("", "none") \
+                and _match_option(raw.strip(), self.options) is _CHOICE_MISS:
+            raw = [] if self.kind == "many" else {}
+        return self._read_many(raw) if self.kind == "many" \
+            else self._read_split(raw)
+
+    def text(self, value: Any) -> str:
+        """A picked value as the answer word that gives it again."""
+        if self.kind == "many":
+            return ",".join(str(v) for v in value) if value else "none"
+        if self.kind == "split":
+            return (",".join(f"{k}:{n}" for k, n in value.items())
+                    if value else "none")
+        return str(value)
 
 
 def _match_option(raw: Any, options: List[Any]) -> Any:
@@ -341,14 +557,25 @@ INTERACTIVE_ANSWERS: "contextvars.ContextVar[Optional[list]]" = \
     contextvars.ContextVar("vtt_interactive_answers", default=None)
 
 
+def choice_unasked_text(nc: "ChoiceNeeded", private: bool = False) -> str:
+    """The refusal of a choice nobody could be asked: what it asks and the
+    word that answers it. L121: the options are listed, so the first try
+    names them; a private choice's stay out of what others read."""
+    what = (f"'{nc.prompt}'" if private
+            else f"'{nc.prompt}': {nc.asks()}")
+    how = "answer=<value>" if private else nc.example()
+    return (f"it needs a choice ({what}) but no answer was supplied — pass "
+            f"it as an `{how}` token, or run on a surface that can prompt.")
+
+
 async def _obtain_answer(ctx: Any, nc: "ChoiceNeeded") -> Any:
-    """Get one interactive answer for a ChoiceNeeded. Uses the surface's
-    `prompt_choice(prompt, options, lo, hi)` coroutine if it has one (the
-    CLI); otherwise there's no way to ask, so raise ActionFail telling the
-    GM to pre-supply `answer=` tokens (the harness / a menu-less surface
-    path). Re-prompts on an invalid pick; a None / "cancel" reply aborts
-    the action (ActionFail). Returns a value choose()/choose_number() will
-    accept on replay."""
+    """Get one interactive answer for a ChoiceNeeded, as the text an
+    `answer=` word would hold. Uses the surface's `prompt_choice(prompt,
+    options, lo, hi, need)` coroutine if it has one (the CLI, the GUI);
+    otherwise there's no way to ask, so raise ActionFail telling the GM to
+    pre-supply `answer=` tokens (the harness / a menu-less surface path).
+    Asks again on an answer that doesn't do, `nc.problem` saying why; a
+    None / "cancel" reply aborts the action (ActionFail)."""
     prompter = getattr(ctx, "prompt_choice", None)
     if not callable(prompter):
         # #633: the command layer offers a menu for it where the surface
@@ -357,35 +584,17 @@ async def _obtain_answer(ctx: Any, nc: "ChoiceNeeded") -> Any:
             ctx.choice_needed = nc
         except Exception:
             pass
-        # L121: the options are listed, so the first try names them.
-        if nc.options is not None:
-            what = (f"'{nc.prompt}': "
-                    + ", ".join(str(o) for o in nc.options))
-        elif nc.lo is not None or nc.hi is not None:
-            what = f"'{nc.prompt}': a number from {nc.lo} to {nc.hi}"
-        else:
-            what = f"'{nc.prompt}'"
-        raise ActionFail(
-            f"this action needs a choice ({what}) but no answer was "
-            f"supplied — pass it as an `answer=<value>` token, or run on a "
-            f"surface that can prompt.",
-            reason="needs_choice",
-        )
+        raise ActionFail(choice_unasked_text(nc), reason="needs_choice")
     while True:
-        raw = await prompter(nc.prompt, nc.options, nc.lo, nc.hi)
+        raw = await prompter(nc.prompt, nc.options, nc.lo, nc.hi, nc)
         if raw is None or _cancels(raw, nc.options):
             raise ActionFail("choice cancelled.", reason="cancelled")
-        if nc.options is not None:
-            if _match_option(raw, nc.options) is not _CHOICE_MISS:
-                return raw
-        else:
-            try:
-                n = int(raw)
-            except (TypeError, ValueError):
-                continue
-            if nc.lo <= n <= nc.hi:
-                return n
-        # invalid -> loop and ask again
+        try:
+            got = nc.read(raw)
+        except ValueError as ex:
+            nc.problem = str(ex)        # ask again, saying why
+            continue
+        return nc.text(got)
 
 
 def fire_action_hook(fire: Callable[..., List[str]], **bindings: Any
@@ -2440,7 +2649,8 @@ def template_args_filled(match: Any, t: Any, args: Optional[Dict[str, Any]],
 
 async def template_give(match: Any, mgr: Any, ctx: Any, e: Any, name: str,
                         path: Optional[str], args: Dict[str, Any],
-                        giver: Optional[str] = None, add: bool = False
+                        giver: Optional[str] = None, add: bool = False,
+                        answers: Optional[List[Any]] = None
                         ) -> Tuple[bool, Optional[Any], List[str], str]:
     """Give partial `name` to unit `e` (user design): (ok, why, log, path).
     A template holding `on_give` hands the give to that program, run like
@@ -2450,7 +2660,8 @@ async def template_give(match: Any, mgr: Any, ctx: Any, e: Any, name: str,
     template_path, template_name); a give of the same template from
     inside its own code, and a template without one, builds it plainly
     (Match.give_partial). `add` lays it on the container there as a layer
-    (#673); the code reads it as `template_add`."""
+    (#673); the code reads it as `template_add`. `answers`: those typed
+    for the choices the code asks (#726)."""
     from logic import TEMPLATE_ON_GIVE_KEY
     if name in GIVING_TEMPLATES.get():
         # Its own code building the container: plainly, args unread.
@@ -2460,6 +2671,8 @@ async def template_give(match: Any, mgr: Any, ctx: Any, e: Any, name: str,
     t, path, filled = template_give_prepare(match, name, path, args,
                                             add=add)
     code = t.get(TEMPLATE_ON_GIVE_KEY) if isinstance(t, dict) else None
+    if answers and not code:
+        raise VTTError(_no_questions(name, "on_give"))
     if not code:
         return True, None, match.give_partial(e, path, name, add), path
     act = Action(name=f"{name}.on_give", body=code, description="",
@@ -2468,18 +2681,35 @@ async def template_give(match: Any, mgr: Any, ctx: Any, e: Any, name: str,
     token = GIVING_TEMPLATES.set(GIVING_TEMPLATES.get() | {name})
     gtoken = GIVE_GIVER.set(giver)
     htoken = _code_text_hidden(t)
+    tout: Dict[str, Any] = {}
     try:
         ok, why = await run_action(
             act, actor_id=e.id, target=None, args=filled, match=match,
             mgr=mgr, ctx=ctx, finish=False, skip_checks=True,
-            quiet_fail=True,
+            quiet_fail=True, answers=answers, target_out=tout,
             extra_bindings={"template_path": path, "template_name": name,
                             "template_add": add, "giver": giver})
     finally:
         _code_text_restore(htoken)
         GIVE_GIVER.reset(gtoken)
         GIVING_TEMPLATES.reset(token)
-    return ok, why, [], path
+    left = list(answers or [])[int(tout.get("answers_used", 0)):]
+    return ok, why, _unused_answers(name, left) if ok else [], path
+
+
+def _no_questions(name: str, key: str) -> str:
+    return (f"`{name}` asks no questions (it has no {key} code), so it "
+            f"takes no `answer=`.")
+
+
+def _unused_answers(name: str, left: List[Any]) -> List[str]:
+    """The warning about `answer=` words a template's code never asked for
+    (as an action's: a typo'd count, or a branch the caller didn't
+    expect)."""
+    if not left:
+        return []
+    return [f"⚠️ `{name}` asked for fewer answers; unused: "
+            + ", ".join(f"`{a}`" for a in left) + "."]
 
 
 def _code_text_hidden(tpl: Any) -> Any:
@@ -2501,8 +2731,9 @@ def _code_text_restore(token: Any) -> None:
 
 async def template_spawn(match: Any, mgr: Any, ctx: Any, name: str,
                          tpl: Dict[str, Any], args: Dict[str, Any],
-                         place: Any) -> Tuple[bool, Optional[Any], List[str],
-                                              List[str]]:
+                         place: Any, answers: Optional[List[Any]] = None
+                         ) -> Tuple[bool, Optional[Any], List[str],
+                                    List[str]]:
     """Spawn entity template `name` (#627): (ok, why, ids, log). The args
     are checked against the template's `args` first (undeclared,
     mistyped or missing refused, before anything spawns); `place()` makes
@@ -2510,13 +2741,19 @@ async def template_spawn(match: Any, mgr: Any, ctx: Any, name: str,
     holding `on_spawn` then runs it on each new unit in turn, like an
     action body (self = the unit; bindings args, template_name), all in
     one transaction with the spawn: a fail() or an error takes every unit
-    of the spawn back and the match is as it was. Without code, the spawn
-    is `place()` alone."""
+    of the spawn back and the match is as it was, its dice too when the
+    spawn is no part of an action. Without code, the spawn is `place()`
+    alone. The code may ask (#726, choose() and its family): each unit
+    in turn takes its answers from `answers`, then at a prompt; inside an
+    action the questions join the action's own."""
     from logic import TEMPLATE_ON_SPAWN_KEY
     filled = template_args_filled(match, tpl, args, name)
     code = tpl.get(TEMPLATE_ON_SPAWN_KEY) if isinstance(tpl, dict) else None
+    if answers and not code:
+        raise VTTError(_no_questions(name, "on_spawn"))
     pre = match.to_dict(include_history=False) if code else None
     hist = match.history.mark() if code else None
+    rng = _snapshot_rng(match) if code and match._action_depth == 0 else None
     # What the spawn's hooks surface (an on_entity_spawned passive's say())
     # goes to the command's sink or the action buffer at once; a spawn taken
     # back (its code refused it, or a copy didn't fit and the placement
@@ -2534,17 +2771,22 @@ async def template_spawn(match: Any, mgr: Any, ctx: Any, name: str,
     arrived: List[str] = []
     with held_arrivals(arrived):
         res = await _template_spawn_code(match, mgr, ctx, name, tpl, filled,
-                                         code, pre, hist, mark, place)
+                                         code, pre, hist, mark, place,
+                                         list(answers or []))
     if res[0]:
         res[3].extend(arrived)
+    elif rng is not None:
+        # L121, as an action's: the same command again draws the same.
+        _restore_rng(match, rng)
     return res
 
 
 async def _template_spawn_code(match: Any, mgr: Any, ctx: Any, name: str,
                                tpl: Dict[str, Any], filled: Dict[str, Any],
                                code: str, pre: Any, hist: Any, mark: Any,
-                               place: Any) -> Tuple[bool, Optional[Any],
-                                                    List[str], List[str]]:
+                               place: Any, answers: List[Any]
+                               ) -> Tuple[bool, Optional[Any], List[str],
+                                          List[str]]:
     """template_spawn's place() and on_spawn runs."""
     try:
         ids, log = place()
@@ -2558,11 +2800,13 @@ async def _template_spawn_code(match: Any, mgr: Any, ctx: Any, name: str,
         if eid not in match.entities:
             continue
         htoken = _code_text_hidden(tpl)
+        tout: Dict[str, Any] = {}
         try:
             ok, why = await run_action(
                 act, actor_id=eid, target=None, args=dict(filled),
                 match=match, mgr=mgr, ctx=ctx, finish=False,
-                skip_checks=True, quiet_fail=True,
+                skip_checks=True, quiet_fail=True, answers=answers,
+                target_out=tout,
                 extra_bindings={"template_name": name})
         except BaseException:
             _code_text_restore(htoken)
@@ -2580,7 +2824,8 @@ async def _template_spawn_code(match: Any, mgr: Any, ctx: Any, name: str,
             match.history.rewind(hist)
             match._take_surfaced(mark)
             return False, why, [], []
-    return True, None, ids, log
+        answers = answers[int(tout.get("answers_used", 0)):]
+    return True, None, ids, log + _unused_answers(name, answers)
 
 
 def _count_word(tok: str) -> bool:
@@ -3471,6 +3716,9 @@ async def _run_action_impl(
             raise ActionFail(f"cmd(): cannot parse `{line}`: {ex}")
         if not tokens:
             raise ActionFail("cmd(): line is empty after parsing.")
+        # `!ent hp ...`, as typed in chat, is the same line.
+        if tokens[0][:1] == "!" and len(tokens[0]) > 1:
+            tokens[0] = tokens[0][1:]
         name = tokens[0]
         if name not in cmd_allowlist:
             allowed = ", ".join(sorted(cmd_allowlist)) or "(none)"
@@ -3577,43 +3825,76 @@ async def _run_action_impl(
                 f"loop).")
         return cur, match._choice_answers
 
-    def _choose(prompt: Any, options: Any) -> Any:
-        """choose(prompt, options): present `options` (a list) and return
-        the chosen element. Consumes the next pre-supplied answer if any,
-        else raises ChoiceNeeded so the top-level runner prompts and
-        replays. A pre-supplied answer that matches no option (or the
-        reserved 'cancel' token) aborts the action."""
-        if not isinstance(options, (list, tuple)):
-            raise ActionFail(
-                "choose(prompt, options): options must be a list.",
-                reason="usage")
-        opts = list(options)
-        if not opts:
-            raise ActionFail(
-                f"choose('{prompt}', ...): the options list is empty.",
-                reason="usage")
+    def _answered(nc: "ChoiceNeeded", default: Any) -> Any:
+        """The value of choice `nc`: the next answer given so far, read
+        against it; with none left, `default` where nobody can be asked
+        (the action started from a hook, a schedule, a watcher or a typed
+        formula), else ChoiceNeeded, so the top-level runner prompts and
+        replays. An answer that doesn't do (or the reserved 'cancel'
+        token) aborts the action."""
         cur, ans = _next_choice()
-        if cur < len(ans):
-            raw = ans[cur]
+        if cur >= len(ans):
+            if default is _NO_DEFAULT or not match._choice_unasked:
+                raise nc
+            from logic import _own_value
+            ans.append(default)
             match._choice_cursor = cur + 1
-            if _cancels(raw, opts):
-                raise ActionFail("choice cancelled.", reason="cancelled")
-            picked = _match_option(raw, opts)
-            if picked is _CHOICE_MISS:
-                # A private choice's options stay out of the refusal, the
-                # failure hook and the log, which others read.
-                raise ActionFail(
-                    f"invalid choice for '{prompt}' (this action's options "
-                    f"are private)." if _private_choices() else
-                    f"invalid choice {raw!r} for '{prompt}' (options: "
-                    + ", ".join(f"`{o}`" for o in opts) + ").",
-                    reason="invalid_choice")
-            return picked
-        raise ChoiceNeeded(str(prompt), options=opts)
+            return _own_value(default)
+        raw = ans[cur]
+        match._choice_cursor = cur + 1
+        if _cancels(raw, nc.options):
+            raise ActionFail("choice cancelled.", reason="cancelled")
+        try:
+            return nc.read(raw)
+        except ValueError as ex:
+            # A private choice's options stay out of the refusal, the
+            # failure hook and the log, which others read.
+            if nc.kind == "number":
+                msg = (f"the number for '{nc.prompt}' is out of range or no "
+                       f"number (this action's choices are private)."
+                       if _private_choices() else
+                       f"{ex} for '{nc.prompt}'.")
+            elif _private_choices():
+                msg = (f"invalid choice for '{nc.prompt}' (this action's "
+                       f"options are private).")
+            elif nc.kind == "one":
+                msg = (f"invalid choice {raw!r} for '{nc.prompt}' (options: "
+                       + ", ".join(f"`{o}`" for o in nc.options) + ").")
+            else:
+                msg = (f"invalid choice {raw!r} for '{nc.prompt}': {ex} "
+                       f"(options: {', '.join(nc._names('`'))}; "
+                       f"`{nc.example()}`).")
+            raise ActionFail(msg, reason="invalid_choice")
 
-    def _choose_number(prompt: Any, lo: Any, hi: Any) -> int:
-        """choose_number(prompt, lo, hi): return a chosen integer in
-        [lo, hi]. Same answer/replay model as choose()."""
+    def _option_list(fn: str, prompt: Any, options: Any,
+                     may_be_empty: bool = False) -> List[Any]:
+        if not isinstance(options, (list, tuple)):
+            raise ActionFail(f"{fn}: options must be a list.",
+                             reason="usage")
+        opts = list(options)
+        if not opts and not may_be_empty:
+            raise ActionFail(f"{fn.split('(')[0]}('{prompt}', ...): the "
+                             f"options list is empty.", reason="usage")
+        return opts
+
+    def _whole(fn: str, what: str, v: Any) -> int:
+        if isinstance(v, float) and v.is_integer():
+            v = int(v)
+        if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+            raise ActionFail(f"{fn}: {what} must be a whole number, 0 or "
+                             f"more.", reason="usage")
+        return v
+
+    def _choose(prompt: Any, options: Any, default: Any = _NO_DEFAULT) -> Any:
+        """choose(prompt, options, default=...): present `options` (a list)
+        and return the chosen element."""
+        opts = _option_list("choose(prompt, options)", prompt, options)
+        return _answered(ChoiceNeeded(str(prompt), options=opts), default)
+
+    def _choose_number(prompt: Any, lo: Any, hi: Any,
+                       default: Any = _NO_DEFAULT) -> int:
+        """choose_number(prompt, lo, hi, default=...): return a chosen
+        integer in [lo, hi]. Same answer/replay model as choose()."""
         try:
             lo_i = int(lo); hi_i = int(hi)
         except (TypeError, ValueError):
@@ -3624,27 +3905,74 @@ async def _run_action_impl(
             raise ActionFail(
                 f"choose_number('{prompt}', {lo_i}, {hi_i}): lo > hi.",
                 reason="usage")
-        cur, ans = _next_choice()
-        if cur < len(ans):
-            raw = ans[cur]
-            match._choice_cursor = cur + 1
-            if isinstance(raw, str) and raw.strip().lower() in CHOICE_CANCEL_TOKENS:
-                raise ActionFail("choice cancelled.", reason="cancelled")
-            try:
-                n = int(raw)
-            except (TypeError, ValueError):
+        return _answered(ChoiceNeeded(str(prompt), options=None, lo=lo_i,
+                                      hi=hi_i), default)
+
+    def _choose_many(prompt: Any, options: Any, n: Any, up_to: Any = False,
+                     repeat: Any = False,
+                     default: Any = _NO_DEFAULT) -> List[Any]:
+        """choose_many(prompt, options, n, up_to=False, repeat=False,
+        default=...): return a list of `n` chosen options (#692)."""
+        fn = "choose_many(prompt, options, n)"
+        opts = _option_list(fn, prompt, options, may_be_empty=True)
+        n = _whole(fn, "n", n)
+        if n == 0 or (not opts and up_to):
+            return []
+        if not opts:
+            raise ActionFail(f"choose_many('{prompt}', ...): the options "
+                             f"list is empty.", reason="usage")
+        if n > len(opts) and not repeat:
+            if not up_to:
                 raise ActionFail(
-                    f"invalid number {raw!r} for '{prompt}'.",
-                    reason="invalid_choice")
-            if not (lo_i <= n <= hi_i):
-                raise ActionFail(
-                    f"the number for '{prompt}' is out of range (this "
-                    f"action's choices are private)."
-                    if _private_choices() else
-                    f"{n} out of range [{lo_i},{hi_i}] for '{prompt}'.",
-                    reason="invalid_choice")
-            return n
-        raise ChoiceNeeded(str(prompt), options=None, lo=lo_i, hi=hi_i)
+                    f"choose_many('{prompt}', ...): {n} picks out of "
+                    f"{len(opts)} option(s); ask for min(n, length(options))"
+                    f", or pass up_to=True or repeat=True.", reason="usage")
+            n = len(opts)
+        return _answered(ChoiceNeeded(
+            str(prompt), options=opts, kind="many", count=n,
+            up_to=bool(up_to), repeat=bool(repeat)), default)
+
+    def _choose_split(prompt: Any, options: Any, total: Any,
+                      each_max: Any = None, exact: Any = True,
+                      default: Any = _NO_DEFAULT) -> Dict[str, int]:
+        """choose_split(prompt, options, total, each_max=None, exact=True,
+        default=...): return {option: amount} sharing `total` out over the
+        options (#719)."""
+        fn = "choose_split(prompt, options, total)"
+        opts = _option_list(fn, prompt, options, may_be_empty=True)
+        total = _whole(fn, "total", total)
+        if total == 0 or (not opts and not exact):
+            return {}
+        if not opts:
+            raise ActionFail(f"choose_split('{prompt}', ...): the options "
+                             f"list is empty.", reason="usage")
+        names = [str(o) for o in opts]
+        twice = next((o for i, o in enumerate(names) if o in names[:i]),
+                     None)
+        if twice is not None:
+            raise ActionFail(f"choose_split('{prompt}', ...): the option "
+                             f"`{twice}` is listed twice.", reason="usage")
+        tops: Optional[List[Optional[int]]] = None
+        if isinstance(each_max, dict):
+            strange = [str(k) for k in each_max if str(k) not in names]
+            if strange:
+                raise ActionFail(f"choose_split('{prompt}', ...): each_max "
+                                 f"names `{strange[0]}`, which is no "
+                                 f"option.", reason="usage")
+            by = {str(k): _whole(fn, "each_max", v)
+                  for k, v in each_max.items()}
+            tops = [by.get(o) for o in names]
+        elif each_max is not None:
+            tops = [_whole(fn, "each_max", each_max)] * len(names)
+        if exact and tops is not None and None not in tops \
+                and sum(tops) < total:
+            raise ActionFail(
+                f"choose_split('{prompt}', ...): {total} can't be shared out "
+                f"over options that take {sum(tops)} together; pass a "
+                f"smaller total or exact=False.", reason="usage")
+        return _answered(ChoiceNeeded(
+            str(prompt), options=opts, kind="split", count=total,
+            up_to=not exact, each_max=tops), default)
 
     def _no_window(*_a: Any, **_k: Any) -> Any:
         raise ActionFail("incoming_of() / redirect() work only while an "
@@ -3658,6 +3986,8 @@ async def _run_action_impl(
         "fail": _fail,
         "choose": _choose,
         "choose_number": _choose_number,
+        "choose_many": _choose_many,
+        "choose_split": _choose_split,
         "refund": REFUND,
         "reaction_target": None,
         "reaction_args": ArgsProxy({}),
@@ -3836,6 +4166,9 @@ async def _run_action_impl(
         if is_top_level:
             match._choice_answers = list(answers or [])
             match._choice_private = bool(action.private_choice)
+            # Nobody typed what started this run (a hook, a schedule, a
+            # formula at the console): its choices take their `default=`.
+            match._choice_unasked = isinstance(ctx, _BufferCtx)
             rng_state = _snapshot_rng(match)
             # The run a resolving step started owns its react point counter
             # (#36); a later top-level run in the same step (a passive's
@@ -4055,6 +4388,7 @@ async def _run_action_impl(
             match._choice_answers = []
             match._choice_cursor = 0
             match._choice_private = False
+            match._choice_unasked = False
             # #649: deal_damage(hold=True) holds to the end of the
             # top-level action.
             if match._death_hold_targets and match._death_hold_all == 0:
@@ -5030,6 +5364,55 @@ def _snapshot_other_matches(mgr: Any, match: "Match") -> Dict[str, Any]:
             "active": dict(mgr.active_by_channel)}
 
 
+class Undoable:
+    """What a formula changes from here on, put back by `undo()` while the
+    program goes on (attempt(), #694): the match with its death holds, undo
+    history, surfaced lines and the damage group of the running action, and
+    the other matches once a call inside changes one (transfer_entity).
+    A `with` block: the guard for the other matches lasts as long."""
+
+    def __init__(self, match: "Match", mgr: Any) -> None:
+        import damage as _damage_mod
+        self.m, self.mgr = match, mgr
+        self.pre = match.to_dict(include_history=False)
+        self.holds, self.hist = match.hold_mark(), match.history.mark()
+        self.lines = match._surface_mark()
+        self.cross: Dict[str, Any] = {"snap": None}
+        self.group = _damage_mod.GROUP_FRAME.get()
+        self.kinds = None if self.group is None else {
+            k: dict(g, targets=copy.deepcopy(g["targets"]))
+            for k, g in self.group["kinds"].items()}
+
+    def _guard(self) -> None:
+        levels = [lvl for lvl in _CROSS_LEVELS.get() + (self.cross,)
+                  if lvl["snap"] is None]
+        if levels and self.mgr is not None:
+            snap = _snapshot_other_matches(self.mgr, self.m)
+            for lvl in levels:
+                lvl["snap"] = snap
+
+    def __enter__(self) -> "Undoable":
+        self._tokens = (CROSS_MATCH_GUARD.set(self._guard),
+                        _CROSS_LEVELS.set(_CROSS_LEVELS.get()
+                                          + (self.cross,)))
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        CROSS_MATCH_GUARD.reset(self._tokens[0])
+        _CROSS_LEVELS.reset(self._tokens[1])
+
+    def undo(self) -> None:
+        _rollback_match(self.m, self.mgr, self.pre)
+        self.m.hold_rewind(self.holds)
+        self.m.history.rewind(self.hist)
+        self.m._take_surfaced(self.lines)
+        if self.group is not None:
+            self.group["kinds"] = self.kinds
+        if self.cross["snap"] is not None:
+            _restore_other_matches(self.mgr, self.m, self.cross["snap"])
+            self.cross["snap"] = None
+
+
 def _restore_other_matches(mgr: Any, match: "Match",
                            snap: Dict[str, Any]) -> None:
     """Put the other matches back as `snap` (_snapshot_other_matches) holds
@@ -5113,6 +5496,7 @@ def _rollback_match(match: "Match", mgr: Any, pre_state: Dict[str, Any]) -> None
         # The mid-body choice queue + cursor must survive an action's
         # rollback-and-retry (the whole point of replay).
         "_choice_answers", "_choice_cursor", "_choice_private",
+        "_choice_unasked",
         # In-flight operation guards/state that span a nested rollback.
         "_summon_count", "_death_processing", "_death_check_suppressed_ids",
         "_dying_ids", "_death_recheck", "_death_depth", "_death_draining",
