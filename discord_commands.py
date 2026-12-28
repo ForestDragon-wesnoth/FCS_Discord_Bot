@@ -4,8 +4,11 @@
 from typing import Any, List, Dict, Optional, Tuple
 import asyncio
 import contextlib
+import types
 import discord
+from discord import app_commands
 from discord.ext import commands
+import completion
 from logic import MatchManager, Workspaces
 import sprite_files
 import vtt_commands
@@ -2503,6 +2506,111 @@ async def _retire_board(channel_key: str, entry: Dict[str, Any],
         pass
 
 
+# --- /vtt: Tab completion on Discord (#727) --------------------------------
+# Discord sends the bot nothing while a `!` message is being typed, but it
+# asks for offers while a slash command's box is: `/vtt` takes any command
+# line and offers what Tab offers in the GUI and the CLI (completion.py).
+SLASH_NAME = "vtt"
+SLASH_OFFERS = 25           # Discord's cap on the offers of one answer
+SLASH_OFFER_LENGTH = 100    # ... and on the length of one
+
+
+class _SlashCtx:
+    """A `/vtt` line as the context a typed message gives. The command's
+    replies are ordinary messages of the channel: a board or a menu among
+    them outlives the 15 minutes Discord lets a bot answer a slash
+    command."""
+
+    def __init__(self, interaction, line: str) -> None:
+        self.guild, self.channel = interaction.guild, interaction.channel
+        self.author = interaction.user
+        self.prefix, self.command = "!", None
+        self.message = types.SimpleNamespace(content="!" + line)
+        self.invoked_with = (line.split() or [""])[0]
+
+    async def send(self, content=None, **kwargs):
+        return await self.channel.send(content, **kwargs)
+
+
+def slash_line(typed: str) -> str:
+    """What was typed in `/vtt`'s box as a command line without its `!`."""
+    return typed.strip().removeprefix("!").lstrip()
+
+
+def slash_offers(typed: str, mgr: MatchManager, ctx) -> List[str]:
+    """The whole lines `/vtt` offers for what is typed so far. A line the
+    typed word already ends comes first, and so does the line as typed when
+    the next word hasn't been begun: Enter takes the first offer, so a
+    finished command is sent as it stands. One past Discord's length for an
+    offer is left out (the box still takes any line typed out)."""
+    typed = typed.lstrip().removeprefix("!").lstrip()
+    text = "!" + typed
+    start, names = completion.complete(text, mgr, ctx)
+    word = text[start:]
+    lines = [text[1:start] + name for name in sorted(
+        names, key=lambda n: n.lower() != word.lower())]
+    if not word and typed.strip():
+        lines.insert(0, typed.strip())
+    return [ln for ln in dict.fromkeys(ln.strip() for ln in lines)
+            if 0 < len(ln) <= SLASH_OFFER_LENGTH][:SLASH_OFFERS]
+
+
+def _wire_slash(bot, workspace, dispatch) -> None:
+    """Register `/vtt` (once per process Discord is told of it)."""
+    async def vtt(interaction: discord.Interaction, command: str) -> None:
+        line = slash_line(command)
+        ctx = _SlashCtx(interaction, line)
+        said = f"`!{line}`" if "`" not in line else f"!{line}"
+        if len(said) > 300:
+            said = said[:298] + "…" + "`" * said.startswith("`")
+        try:
+            # Discord takes an answer within 3 seconds, and the command may
+            # wait behind another: the typed line is the answer.
+            await interaction.response.send_message(said)
+        except discord.HTTPException as ex:
+            print(f"[discord] `/{SLASH_NAME}` came too late to answer, "
+                  f"nothing was run ({ex}).")
+            return
+        if not line:
+            return await _notice(ctx, None, f"❌ Usage: /{SLASH_NAME} "
+                                 f"<command>, the line you would type after "
+                                 f"the `!`")
+        await dispatch(ctx, ctx.invoked_with)
+
+    async def offers(interaction: discord.Interaction, current: str
+                     ) -> List[app_commands.Choice[str]]:
+        ctx = _SlashCtx(interaction, current)
+        mgr = workspace(ctx)
+        if mgr is None or vtt_commands._command_lock(mgr).locked():
+            return []       # a DM, or a command is changing the match
+        return [app_commands.Choice(name=ln, value=ln) for ln in
+                slash_offers(current, mgr, DiscordCtxWrapper(ctx, mgr))]
+
+    slash = app_commands.Command(
+        name=SLASH_NAME, callback=vtt,
+        description="Run any command of the bot, with completion")
+    slash.guild_only = True
+    app_commands.describe(
+        command="The command as after the !, e.g. ent move hero 2 right"
+        )(slash)
+    slash.autocomplete("command")(offers)
+    bot.tree.add_command(slash, override=True)
+    told = False
+
+    async def tell_discord():
+        nonlocal told
+        if told:
+            return              # on_ready comes again after a reconnect
+        try:
+            await bot.tree.sync()
+            told = True
+        except discord.HTTPException as ex:
+            print(f"⚠️ Discord didn't take the `/{SLASH_NAME}` command "
+                  f"({ex}); typed `!` commands work as before.")
+
+    bot.add_listener(tell_discord, "on_ready")
+
+
 def wire_commands(bot: commands.Bot, workspaces: Workspaces):
     """Register every registry root as a discord.py command. Each command
     runs against the workspace (MatchManager) of the server it came from;
@@ -2635,6 +2743,8 @@ def wire_commands(bot: commands.Bot, workspaces: Workspaces):
         if _boards or _roster_boards:
             await _refresh_boards(
                 mgr, mgr.get_active_for_channel(wrapper.channel_key))
+
+    _wire_slash(bot, _workspace, _dispatch)
 
     # Make sure discord.py’s default help is gone (your registry defines its own help)
     if bot.get_command("help"):

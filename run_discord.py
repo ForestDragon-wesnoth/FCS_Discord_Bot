@@ -78,6 +78,7 @@ REFUSED_POSTS = 0.15          # of the commands in a refusing scenario
 OVERLAPS = 0.3                # of the commands in an overlapping scenario
 CLICKS = 0.95                 # of the commands with something to click
 LATE_CLICKS = 0.05            # of the clicks
+SLASHED = 0.15                # of the commands: typed into /vtt
 DOUBLE_CLICKS = 0.1           # of the clicks
 MORE_BOARDS = 0.05            # of the commands: a board where they are typed
 TIMEOUTS = 0.02               # of the commands: some buttons run out
@@ -297,6 +298,22 @@ class FakeGuild:
         raise _too_late()
 
 
+class FakeTree:
+    """The bot's slash commands."""
+
+    def __init__(self) -> None:
+        self.commands: Dict[str, Any] = {}
+        self.allowed_contexts = discord.app_commands.AppCommandContext()
+        self.allowed_installs = discord.app_commands.AppInstallationType()
+
+    def add_command(self, command, *, override: bool = False) -> None:
+        self.commands[command.name] = command
+
+    async def sync(self) -> None:
+        for command in self.commands.values():
+            command.to_dict(self)
+
+
 class FakeBot:
     """What wire_commands asks of a discord.py Bot."""
 
@@ -305,6 +322,7 @@ class FakeBot:
         self.typed: Dict[str, Any] = {}
         self.ready: List[Any] = []
         self.heard: List[Any] = []
+        self.tree = FakeTree()
         self.on_error = None
 
     async def application_info(self):
@@ -403,6 +421,28 @@ class FakeClick:
         return msg
 
 
+class FakeSlash(FakeClick):
+    """One use of a slash command, or one request for its offers."""
+
+    def __init__(self, user, channel: FakeChannel, late: bool = False) -> None:
+        super().__init__(user, types.SimpleNamespace(channel=channel),
+                         late=late)
+        self.offers: Optional[List[Any]] = None
+        self.response.send_message = self._reply
+        self.response.autocomplete = self._offer
+
+    async def _reply(self, content=None, *, view=None, **_kw) -> None:
+        await self.response._answer()
+        # The answer stands in the channel for everyone.
+        said = FakeMessage(self.channel, content, view)
+        self.channel.messages.append(said)
+        await self.channel.guild.heard(said)
+
+    async def _offer(self, choices) -> None:
+        await self.response._answer()
+        self.offers = [c.to_dict() for c in choices]
+
+
 # --- A scenario played on it -----------------------------------------------
 
 def _short(line: str) -> str:
@@ -421,7 +461,7 @@ class Table:
         self.overlapping = self.rnd.random() < 0.5
         self.at = ""                      # what is being played, for reports
         self.found: List[Finding] = []
-        self.stats = {"commands": 0, "clicks": 0, "boards": 0}
+        self.stats = {"commands": 0, "clicks": 0, "boards": 0, "offers": 0}
         self.root = tempfile.mkdtemp(prefix="fcs_discord_")
         # The roles the scenario's players hold, on every server.
         self.roles = sorted({r for ln in cmds
@@ -497,6 +537,37 @@ class Table:
         else:
             await self.bot.on_error(ctx, commands.CommandNotFound())
 
+    async def slash(self, channel: FakeChannel, user, text: str) -> None:
+        """The same line sent through `/vtt` (with or without its `!`)."""
+        late = self.rnd.random() < LATE_CLICKS
+        before = self._matches_now() if late else None
+        slash = self.bot.tree.commands[adapter.SLASH_NAME]
+        use = FakeSlash(user, channel, late)
+        await slash.callback(use, self.rnd.choice([text, text[1:]]))
+        if late and self._matches_now() != before:
+            self.report("a /vtt Discord no longer took an answer for "
+                        "changed a match")
+        if late:        # typed again, as its user would
+            await self.say(channel, user, text)
+
+    async def _ask_offers(self, text: str) -> List[str]:
+        """What `/vtt` offers while its box holds the text."""
+        slash = self.bot.tree.commands[adapter.SLASH_NAME]
+        asked = FakeSlash(self.user, self.channel)
+        with self.reported("the offers of /vtt"):
+            await slash._invoke_autocomplete(
+                asked, "command", types.SimpleNamespace(
+                    command=self.rnd.choice([text, text[1:]])))
+        offers = asked.offers or []
+        self.stats["offers"] += len(offers)
+        if len(offers) > 25:
+            self.report(f"{len(offers)} offers of /vtt")
+        for offer in offers:
+            if not 1 <= len(offer["name"]) <= 100 \
+                    or not 1 <= len(offer["value"]) <= 100:
+                self.report(f"an offer Discord refuses: {offer['name']!r}")
+        return [offer["value"] for offer in offers]
+
     @contextlib.contextmanager
     def reported(self, what: str):
         """An exception out of the adapter is a finding; play goes on."""
@@ -525,6 +596,8 @@ class Table:
                 elif line.startswith("?save "):
                     await self._save(line[len("?save "):].replace("\\n",
                                                                   "\n"))
+                elif line.startswith("?tab "):
+                    await self._ask_offers(line[len("?tab "):].strip('"'))
                 elif re.match(r"!as\b", line):
                     await self._play_as(line.split()[1:])
                 elif line.startswith(("!", "?message ")):
@@ -567,8 +640,13 @@ class Table:
                       text)
         self.stats["commands"] += 1
         channel = self.channel
+        one_line = text.startswith("!") and "\n" not in text
+        if one_line and self.rnd.random() < SLASHED:
+            await self._ask_offers(text[:self.rnd.randint(1, len(text))])
         channel.refuses = self.refusing and self.rnd.random() < REFUSED_POSTS
-        typed = [self.say(channel, self.user, text)]
+        typed = [self.slash(channel, self.user, text)
+                 if one_line and self.rnd.random() < SLASHED
+                 else self.say(channel, self.user, text)]
         if self.overlapping and self.rnd.random() < OVERLAPS:
             typed.append(self.say(
                 self.guild.channel(11), self.host, self.rnd.choice(
@@ -965,7 +1043,8 @@ def main() -> int:
         print(f"[{num}] {at}\n      {what}")
     print(f"{len(scenarios)} scenario(s) on Discord, seed {args.seed}: "
           f"{stats.get('commands', 0)} commands, {stats.get('clicks', 0)} "
-          f"clicks, {stats.get('boards', 0)} boards compared, "
+          f"clicks, {stats.get('offers', 0)} offers, "
+          f"{stats.get('boards', 0)} boards compared, "
           f"{time.time() - start:.0f} s; {len(found)} finding(s).")
     return 1 if found else 0
 

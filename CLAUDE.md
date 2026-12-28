@@ -298,7 +298,8 @@ adapter and discord.py's own views (about a minute; needs `pip install
 discord.py`, connects to nothing): boards on every match compared with a
 fresh drawing after each command, random clicks (some too late, some
 double), buttons that run out, posts the channel refuses, commands from two
-channels at once. A finding comes back with `run_discord.py <number> --seed
+channels at once, lines sent through `/vtt` and its offers at a random
+point of a line. A finding comes back with `run_discord.py <number> --seed
 <seed>`; `--images` draws image boards (Pillow, slow). It checks no reply
 wording. `!as` lines and `?file` / `?pick` / `?choose` lines are played; a
 view (`!as view`) becomes the channel's binding. When a fix can't show in a
@@ -637,8 +638,8 @@ back, load the schema with `ToolSearch` before calling
   `!simulate`'s sandbox and reports the formulas that failed or never ran.
 - **`working.py`**: `!eval show`: notes the values a formula computes and
   prints it worked out step by step (§7.7).
-- **`completion.py`**: Tab completion for a typed line, shared by gui.py and
-  cli.py (readline). It walks the typed words through the command's usage
+- **`completion.py`**: Tab completion for a typed line, shared by gui.py,
+  cli.py (readline) and Discord's `/vtt`. It walks the typed words through the command's usage
   strings (`_usage_tails` / `_usage_tokens`, the stray-word check's
   tokenizer) and offers the literal words, `key=` options and names a
   placeholder takes (`_slot_names`: unit ids filtered by the channel's POV,
