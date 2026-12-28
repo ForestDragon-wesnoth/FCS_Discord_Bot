@@ -2,11 +2,12 @@
 
 The open idea list, kept in the repo so it survives between sessions. Numbers
 stay fixed so the user can pick by number; new ideas take the next free number
-(the highest so far is #714). #264-#615 come from review passes by
+(the highest so far is #733). #264-#615 come from review passes by
 another model; #264-#348 share their numbers with the GitHub issues filed for them. #656-#687 are new ideas the
 user picked from a list of 37; their "today" statements were tried or read in
 the code on `e160e4d`. #688-#714 are the user's picks from a second list of 30,
-their "today" statements tried or read on `5d21fcc`. Items marked (§8) come from CLAUDE.md's deferred
+their "today" statements tried or read on `5d21fcc`. #715-#733 are the user's picks
+from a third list of 32, tried or read on `ff1c595`. Items marked (§8) come from CLAUDE.md's deferred
 list. #200-#255 come from the audit fork's review of three tabletop combat
 systems built inside the bot (Solis Hunting Lodge 2, FCS1 and the New Combat
 System); their background, the rule terms they use and the limits and costs
@@ -30,6 +31,9 @@ capabilities `!server perms` and per-role `!host access ... role=`).
 - Proposed beside #656-#687 and left out by the user: letter coordinates (`C7`), team sketches on a board, practice copies of a match as one team sees it, emoji maps, matches across two Discord servers. The full army-list feature became #684's building blocks.
 - Rejected beside #688-#714: plain-language commands, a language model turning a typed sentence into commands (user: too expensive per use; the bot is developed with language models and has to run on a normal computer without one).
 - Left out beside #688-#714 (user): nightly copies of every match; charts of a var over the rounds or of `!simulate` results.
+- Left out beside #715-#733 (user): speech bubbles on the map; replying to a bot message as a command argument; long replies as pages with buttons (several messages are easier to copy); templates read from pasted stat blocks; a match exported as one web page (the bot is open source and has a local GUI); battles played to the end many times for win rates.
+- Covered by what shipped, from the same list: several turns a round (a global `on_turn_end` passive with a condition and `grant_turn` puts a dragon's further turns after chosen units, most statuses don't tick on them); gamerules changed for a while (what a GM's own formulas read is a match var a schedule takes back; an engine rule is changed by an administrator, since an action body never acts as one, and #295 / #511 stay the per-match and per-map layers); rule packs switched per match (a rule of one's own, #715, read in the conditions of the pack's passives, statuses and damage steps).
+- Left to formulas (user): a trade command. Any var could be traded, stats included, so the GM's action names what may change hands; the other player's yes comes with #530.
 - Merged into another entry: #563 (layer-aware status writes, into #625), #517 (non-stacking modifier groups, into #640's stack groups, user design W41).
 - Covered by what shipped: #251 (template values worked out at spawn: a `level` spawn arg and on_spawn code writing the stats from it, #627, scenario 1525), #129 (`!ent export` / `import`: `!template save` + `!template show` on one server, `!template import` + `!template spawn` on the other, scenario 1526), #6 (a map marker is a zone of a definition with a glyph, a legend, `expires_in` and a visibility condition), #462 (a one-shot passive is a condition on `this_passive` / `this_passive_unit` plus a formula setting it, scenario 1358), #23 (range, sight and relation are a `target_condition` reading the action's own data, scenario 1357), #287 (a list target's count limit is a `condition` on `len(target)`, scenario 1357), #247, #420, #421 (hp change lines, hp following max hp, spawn / despawn / mount / transform lines are global passives with `say()`, scenario 1358), #73 (a rest is a `!func` run by `!foreach`, scenario 1359), #35 (a preset is a parent system), #85 (`!history
   export` + `!history import` into a new match), #137 (a reach aura: a zone
@@ -346,6 +350,46 @@ capabilities `!server perms` and per-role `!host access ... role=`).
   - Proposed: the channel kept in bot_settings.json; the same crash again within an hour updates its line with a count. Failed disk saves count as crashes, as in the log.
 - **#700 README and generated reference.** The repo has no README, no list of required packages and no install steps; the reference exists only inside the bot's `!help`.
   - Proposed: a README for hosting the bot, a `requirements.txt`, and `tools/make_reference.py` writing pages for every command, gamerule and formula function from the texts `!help` prints. A check in the suite refuses pages that are out of date.
+- **#715 Your own gamerules.** A system declares a rule: a name, a type, a default, limits and a description, and the bot treats it like an engine rule.
+  - Today `!system set default storm_strength 5` is refused as an unknown setting, so a ruleset's numbers end up in match vars or in formula text.
+  - Proposed: `!system rule new <system> <name> <int|float|bool|text|formula> default=<v> [min=] [max=] [choices=] [desc="..."] | edit | rename | remove <system> <name>`. `!system set` / `unset`, `!help rule`, `!help find`, `!system rules` / `info` / `diff`, inheritance, export and `rule_get()` read it. A rename rewrites the formulas naming it (§7.25).
+  - The user's condition: a reader always sees which kind a rule is. Custom rules are a library of their own (`custom_rules`), listed under a heading of their own and marked "custom rule of `<system>`" in every reply that names one; an engine rule's name is refused at creation.
+  - A pack of rules (wounds, morale) switches on and off with a bool rule its passives, statuses and damage steps test in their conditions: a passive with `condition="rule_get(...)"` fires only while the rule is on (probe).
+  - Open: 1. an engine rule added later under the same name (rec: loading keeps both, warns, and `rule_get` reads the custom one until it is renamed); 2. who may declare one (rec: whoever may edit the system).
+- **#716 Rulebook data every match reads live.** A store on the system for what a rulebook prints as tables: damage type against armour, XP thresholds, prices.
+  - Today default match vars are copied into new matches only: one added in a probe read as missing in the running match.
+  - Proposed: `!system data set | unset | list | get <system> <path> [<value>]`, a merge store (a child system overrides single entries), `system_data(path, default=None)` in formulas, read live like the zone definitions and the vocabulary.
+  - Open: 1. writes from formulas (rec: none, every match on the system shares it); 2. a match's own override (rec: later, with #295).
+- **#717 Rules that do nothing here.** `!system lint` names changed rules another rule switches off: a `fog_glyph` with fog off on every map, an `atb_*` formula outside `turn_mode atb`, `team_turn_order` outside team turns.
+  - Today lint reads formulas only (probe: "all clean" with `fog_glyph` set and fog off).
+  - Proposed: a registry key `needs` (an expression over other rules) on the rules that have one, checked for existing names at import; `!help rule` prints it, and `!system set` adds one ℹ️ line when the rule just set has no effect yet.
+- **#718 Renaming from formulas.** `set_name(eid, name)`: spawn code drawing each goblin's name from a table, a title earned with the fifth kill.
+  - Today `entity[self].name = ...` is refused as a reserved path, only `!ent rename` renames, and `!template spawn` takes no `name=`.
+  - Proposed: the function calls what `!ent rename` calls (length limit, one line); `name=` on `!template spawn` and the `summon_template` family, with `{n}` for the number under `count=`.
+- **#719 Sharing out an amount.** `choose_split(prompt, options, total, each_max=None, exact=True)` returns `{option: amount}`: five missiles over three goblins, 20 healing over a party.
+  - Today: one `choose_number` per target, the remainder worked out by hand.
+  - Proposed: one Discord form (a form has five fields, more options go page by page), typed as `answer=gob1:3,gob2:2`, one answer for the replay and the journal, as #692's.
+- **#720 Combined shapes in commands.** `burst 5 5 3 minus burst 5 5 1` is a ring, `plus` joins, `and` keeps the overlap.
+  - Today formulas combine cell lists (`cells_minus`, `cells_union`, `cells_intersect`), and a command takes one shape (probe: "Unknown metric `minus`").
+  - Proposed: in the shape grammar (#594), so `!tile fill`, `!zone fill`, `!map preview` and `shape_cells()` take it, read left to right.
+- **#721 Reading the past.** `!at round 3 !list` runs a read-only command on the match as it stood then and changes nothing.
+  - Today an older board shows only after an undo, or as a difference in `!history diff`.
+  - Proposed: `!at <round <n>|turn <seq>|command <n>|save <name>> <command>`, the match built from the snapshot for that one command, only for commands the pause lets through (`READ_ONLY_SUBCOMMANDS`); the reply opens with the moment it shows.
+  - Open: who may use it (rec: hosts first; a team view of the past needs the fog of that time, which the snapshot holds).
+- **#722 Reasons on commands.** `!ent hp bob -5 # fell in a pit`: what follows ` # ` is a reason, kept with the command in the history, the undo preview, the journal and the event log.
+  - Today it is refused as stray words; `!history note` labels only the latest snapshot.
+  - Open: 1. commands whose last slot is free text or a formula, where `#` may be content (rec: no reason there); 2. showing it in a player's channel (rec: yes, the text was typed there).
+- **#723 Percent amounts.** `!ent hp bob 50%`, `!ent hp bob -25%`, `!ent damage gob 10%`, `!ent heal gob 10%`. Each is refused today ("must be a whole number").
+  - Open: 1. of the maximum or the current value (rec: the maximum); 2. rounding (rec: `damage_rounding` / `healing_rounding` there, `rounding_mode` for `!ent hp`).
+- **#724 Aligned text tables.** `columns(rows, headers=None, align=None)` returns a table in a code block for `say()` lines, cards and macros; a list of lists or of dicts.
+  - Today `fmt` pads to widths the GM works out.
+- **#725 A players' window in the GUI.** A second window with one team's view for a TV or a shared screen, while the main one shows everything.
+  - Today `gui.py` has one canvas, whose view the last `!map` set.
+  - Proposed: a toolbar entry listing the match's teams; the window draws that team's scene (fog, hidden layers, coordinates), follows the active map, has its own zoom and is redrawn after each command. No input line and no log, so nothing a host reads reaches it.
+- **#726 Questions while a template spawns.** `choose()` and the other choices work in on_spawn code: class, starting weapon, points to share (#719). Character creation as a few Discord menus.
+  - Today the spawn is refused with the advice to type `answer=<value>`, which `!template spawn` then refuses too (probe).
+  - Proposed: the choice replay of an action, around the spawn (a spawn already rolls back when its code fails); `answer=` on the command; in an action that summons, the questions join the action's own.
+  - Open: 1. `count=5` (rec: asked per unit, `answer=` words in order); 2. a spawn nobody typed, from a hook or a schedule (rec: a `default=` on the choice, else the spawn is refused as today).
 
 ## Medium (a subsystem slice)
 
@@ -578,7 +622,7 @@ capabilities `!server perms` and per-role `!host access ... role=`).
   - Scenarios: a disabled subcommand refused when typed, inside a batch, through an alias, through an action's `cmd()` and through an approved request; `server=` scoping with `!as server`; the switch surviving `!as restart`; enabling again.
   - Open questions: whether the bot owner bypasses it (recommended: no, the goal is to close the code path); whether `!match replay` runs an entry whose command is switched off (recommended: refuse it and report the entry); a twin for formula functions (`!owner disable function <name>`) for an exploit through `$()` or a formula, recommended as a follow-up.
 - **#529 Unit and cell choices.** `choose_unit(prompt, ids)` and `choose_cell(prompt, cells)` beside `choose()`, which takes any list and matches the typed answer as text. `choose_unit` shows each option by the name the asker's view may read and accepts an id or that name. `choose_cell` accepts `x,y`, and on surfaces that draw maps marks the options with the preview highlight and numbers them. Both validate the answer and replay through `answer=` like `choose()`.
-- **#530 Question windows.** A body asks other units' players a question and waits: `ask_units(prompt, units, options)`. Today `choose()` asks only the player who ran the action, and reaction windows, the one place other players answer, are tied to reactions. The exchange stack that runs reaction windows gets a second window kind: the body stops at the call, each named unit's player answers with `!answer <eid> <option>`, the picks stay hidden from other teams until all are in (or the window expires with a default), and the body resumes with a dict of unit → answer, following the react-point machinery (the step re-runs from its start with the recorded answers). Uses: "each target drops prone or takes the damage", sealed bids, a defender choosing which part takes the hit. Open question: the default when a window expires (the first option, a named `default=`, or failing the action); a required `default=` is recommended.
+- **#530 Question windows.** A body asks other units' players a question and waits: `ask_units(prompt, units, options)`. Today `choose()` asks only the player who ran the action, and reaction windows, the one place other players answer, are tied to reactions. The exchange stack that runs reaction windows gets a second window kind: the body stops at the call, each named unit's player answers with `!answer <eid> <option>`, the picks stay hidden from other teams until all are in (or the window expires with a default), and the body resumes with a dict of unit → answer, following the react-point machinery (the step re-runs from its start with the recorded answers). Uses: "each target drops prone or takes the damage", sealed bids, a trade the other player accepts (the action naming what may change hands), a defender choosing which part takes the hit. Open question: the default when a window expires (the first option, a named `default=`, or failing the action); a required `default=` is recommended.
 - **#531 Rectangular bodies that turn.** A 3×1 cart facing right becomes 1×3 when it faces up. Today a footprint is fixed vars; in a probe a 3×1 unit faced up and kept its 3×1 body, and only a prefab stamp's rotation swaps width and height. A per-unit var `__turns_with_facing` and a rule for the default (off): a facing change between a horizontal and a vertical direction swaps the two footprint vars through the normal fit check, pivoting on a rule-chosen cell (anchor or centre); a turn that doesn't fit is refused naming the blocking cell. Located parts keep their offsets rotated, riders and auras re-stamp. The rectangle-only slice of #39. Open question: the pivot; the centre is recommended, which keeps a long body in place.
 - **#564 Deep undo through the journal.** `!undo journal <n>` rewinds further back than the snapshots reach. Today command autosaves cover the last 10 turns (at most 500 commands); the journal usually holds far more, and the only use of it is an administrator replaying an exported file into a new match. The command rebuilds the state at journal entry n by replaying the current segment from its start up to that entry (the machinery `!match replay` has) and puts it in place as a restore does (rules from the system, bindings per `undo_channel_bindings_mode`, the queue carried). It asks for `confirm` with the entry's command and round, and snapshots the present first so the rewind itself can be undone. A divergence during the rebuild stops it and changes nothing.
 - **#566 Unit identity beyond ids.** Every unit gets a hidden permanent uid, and the engine's own links check it. Today an id is the only identity, so a link by id latches onto whoever holds the id later (§8: a suspended aura resumes around a different unit reusing its old anchor's id). The uid comes from a saved match counter (so replays agree), stays with the corpse and the revived unit, and is fresh for a clone, a copy or a new unit under a reused id. Aura anchors, status `__source`, queued extra turns, schedules and reaction records store the uid beside the id and treat a mismatch as "that unit is gone"; `uid(eid)` reads it for GM data wanting the same guarantee. The foundation #209's tracked references need.
@@ -716,6 +760,26 @@ capabilities `!server perms` and per-role `!host access ... role=`).
   - Today a newcomer starts from `!help`.
   - Lessons: a list of steps, each a text and a condition that moves on once it holds ("Move your knight next to the goblin"), with a hint after a few wrong tries. The bot ships one for the basics; a system library holds a GM's own, so a ruleset can teach itself. `!lesson start | next | stop` on a scratch match.
   - Setup: `!start` on Discord opens a form for a name, a map size, a system and teams, then makes the match and binds the channel.
+- **#727 Tab completion on Discord.** One slash command, `/vtt`, whose box offers what Tab offers in the CLI and the GUI: subcommands, unit ids, var paths, formula functions.
+  - Today the adapter has no slash command, and Discord sends the bot nothing while a `!` message is being typed.
+  - Proposed: `completion.py` answers Discord's autocomplete (at most 25 offers, each the whole line up to 100 characters) from the channel's match and view; the command then runs as the typed line would, through the lock, the gate and the journal. Takes the slash commands out of #42.
+  - Open: 1. an answer is due within 3 seconds while a long command holds the server (rec: offer nothing then); 2. lines past 100 characters, Discord's limit for an offer (rec: complete the last word only while the line fits).
+- **#728 Dice that effects can change.** A status, an item, a team or a rule changes the dice of rolls carrying a label: advantage on `attack`, ones rerolled, a minimum face, one die more, a d6 become a d8.
+  - Today `roll('1d20', 'attack')` takes a label for the dice line, and modifiers change totals only, so a blessing that gives advantage needs code in every attack.
+  - Proposed: records shaped like modifier records (`dice_changes: [{when: attack, op: advantage}]`) gathered from the places modifiers come from, folded once per roll in a fixed order; the dice line names what changed it (`1d20 [4, 17] → 17 (blessed)`); `roll_odds` / `roll_mean` read the changed dice.
+  - Open: 1. whose changes apply (rec: `self`'s, `by=` for another unit's; a target's "attacks against me have disadvantage" as `against=`); 2. advantage beside disadvantage (rec: a rule, `cancel` as in 5e or `count`); 3. labels as tag filters (rec: yes).
+- **#729 Routes** (user: may consider it). A named path on a map that units and zones follow: patrols, trains, escorts, a lava front.
+  - Today every mover keeps its own list of points, its place in it and the code to follow it.
+  - Proposed: `!route def <name> <x,y> ... [loop|bounce] | show | list | remove`, `route_step(who, name, n=1)` walking a unit or a zone toward the next point (the straight lines of a walk; #16's path once built) and keeping the place reached with the mover. `!map` draws a route for hosts.
+  - Would serve #630 (scripted behaviours) and #661 (zones that carry units).
+- **#730 Scrolling maps.** `!map shift left 1` and `map_shift(dx, dy, map=None, fill=None)` slide the ground under the units: chases, trains, rivers.
+  - Today zones shift one at a time (`zone_shift`), and nothing shifts a map's tiles.
+  - Proposed: tiles, zones, corpses, voids and fog memory move as one; the free edge is filled from a prefab (`fill=<prefab>`) or left as ground; units keep their cells, or move along when a filter names them (`carry='tag:scenery'`).
+  - Open: 1. what goes over the edge (rec: tiles and zone cells drop, a corpse too, with a line; a carried unit stops the shift unless a rule removes it); 2. enter hooks for units the new ground slides under (rec: as an arriving tile's, `arrival_fires_enter_hooks`). Shares its cell mapping with #628.
+- **#731 Friendly fire beyond on and off** (user, in place of temporary rules; design it together first). What decides that a unit may attack another becomes a condition.
+  - Today `friendlyfire` (off / on) is read in one place, `is_attackable(a, b)`, and through it by the `attackable` relation filter: off, any other team; on, everyone but oneself. No action, status or unit can differ from the match.
+  - Sketch: a rule `attackable_condition` (expression: `self` the attacker, `other` the target, `action_name` / `action_tags` inside an action), default `is_hostile(self, other)`; layers over it for a unit (a var), a status (a confused unit attacks anyone, a truce nobody) and an action (a fireball burns allies, an arrow spares them). A condition reading a match var makes a blood moon that ends by itself.
+  - Open: 1. one condition with overrides, or a word list of relations as #18 question 6 proposes (rec: the condition, with #18's stances readable in it); 2. should the engine act on it, an action field `target_relation: attackable` refusing or dropping the rest (rec: yes, opt-in per action); 3. a share of the damage for allies, half say (rec: a damage step testing `is_same_team`, which works today).
 
 ## Large (arcs of several PRs)
 
@@ -833,6 +897,13 @@ capabilities `!server perms` and per-role `!host access ... role=`).
   - Proposed: `battle_open(prefab, units, x=, y=, on_end=)` makes a linked match from a prefab, moves the units in with their statuses and items and marks their place on the world map. `declare_winner` there sends the survivors back, removes the dead and emits `battle_ended` in the campaign match (winner, survivors, rounds); the battle match goes to the trash or an archive (#299).
   - Builds on links and `transfer_entity`, #693 (events between linked matches) and #634 (channels following their team). #306 (encounter library) would hold what a battle starts from.
   - Open: 1. a linked match, or a map with its own turn order inside the match (rec: the linked match, whose parts exist); 2. the campaign going on while a battle runs (rec: yes, the units there are away); 3. undo across both (rec: each match its own steps, as transfers do).
+- **#732 Statuses on teams, maps, zones and the match** (user: could be useful later). A storm over a map for 3 rounds, a demoralised team, a burning door, with the levels, durations, ticks and hooks a unit's status has.
+  - Today `status_apply('team:red', ...)` finds no such unit; a GM keeps a var, a schedule and a global passive for it, or an unseen unit.
+  - Proposed: the same definitions on the stores container helpers already name (`team:`, `map:`, `zone:`, `match`), `self` bound to the store in ticks and hooks.
+  - Open: 1. do the units under it hold the status (rec: no, they get its modifiers, tags and granted statuses); 2. whose clock (rec: rounds, or a named unit's turns as zones have).
+- **#733 Separate turn orders in one match** (user: may consider it). The party splits up, and each map, or each group of units, runs its own order and rounds.
+  - Today every map of a match shares one order. #415 lets a map sleep, and #714 opens a second match.
+  - Open: 1. match-wide clocks and schedules (rec: a unit's durations follow its own order; match-wide ones a named main order); 2. what `!turn next` means in a channel (rec: the order of the map the channel shows); 3. two orders joining (rec: `!turn merge`, the newcomers placed by initiative).
 
 ## Suggested groupings
 
@@ -999,3 +1070,12 @@ From the user's picks out of 30 new ideas (#688-#714):
 - **Between matches:** #693 → #714
 - **For whoever hosts the bot:** #699, #700, #712
 - **To discuss first:** #691, #703, #707, #709, #711, #713
+
+From the user's picks out of a third list of 32 (#715-#733):
+
+- **Systems that carry their own rules:** #715, #716, #717; with #295
+- **Choices and dice:** #719, #726, #728; with #692
+- **Typing and reading:** #720, #721, #722, #723, #724, #718
+- **Surfaces:** #725, #727
+- **Maps in motion:** #730, #729; with #661 and #628
+- **To design first:** #731 (with #18), #732, #733
