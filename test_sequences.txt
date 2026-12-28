@@ -72509,3 +72509,80 @@ Held in a map var the rule map_effects_var names; images only.
 HARNESS-ALLOWS-ERRORS: effects that move or outline a picture, a setting's var with a path.
 
 Expected: the effects apply in the order of their priority while their conditions hold, each map has its own.
+
+SCENARIO 1815 — a camera that follows a unit, or whoever acts (#689)
+-------------------------------------------------------------------
+`!map follow <eid> | turn | off` keeps the channel's window on a unit:
+once its body comes within viewport_follow_margin cells (3) of the
+window's edge, that axis is centred on it again. The map goes with it
+unless `!map use` picked one. A pan ends it; a unit the view loses keeps
+the window where it was. HARNESS-ALLOWS-ERRORS.
+
+!system new cam
+!system set cam viewport_mode on
+!system set cam viewport_width 16
+!system set cam viewport_height 10
+!match new k K 60 10 cam
+!match use k
+!ent add hero Hero 10 2 5 9 team=red fog_vision_radius=5
+!ent add wagon Wagon 10 40 4 4 team=blue footprint_w=4 footprint_h=2
+!map follow
+?? follows no unit here
+!map follow hero
+?? The camera follows **Hero** (`hero`). >> viewport (1,1)–(16,10) of 60×10
+!ent tp hero 13 5
+!map
+?? viewport (1,1)–(16,10)
+!ent tp hero 14 5
+!map
+?? viewport (6,1)–(21,10)
+!undo
+!map
+?? viewport (6,1)–(21,10)
+!map pan right 2
+?? The camera no longer follows a unit >> viewport (8,1)–(23,10)
+!map follow
+?? follows no unit here
+!map follow turn
+?? follows whoever is acting.
+!turn next
+!turn next
+!map
+?? viewport (33,1)–(48,10)
+!map follow
+?? whoever is acting, now **Wagon** (`wagon`)
+!turn next
+!map
+?? viewport (6,1)–(21,10)
+!map follow nobody
+?? Entity 'nobody' not found.
+!map new cave 40 10
+!map follow hero
+!ent tp hero 30 5 cave
+!map
+?? map `cave` >> viewport (22,1)–(37,10)
+!map use main
+!map follow
+?? This channel stays on map `main`
+!map use clear
+!ent tp hero 20 5 main
+!map follow wagon
+?? viewport (33,1)–(48,10)
+!match bind k pov=red
+!match fog on map=all
+!ent tp wagon 2 9
+!map follow
+?? `wagon`, which this view doesn't see now
+!map
+?? viewport (33,1)–(48,10)
+!map follow wagon
+?? Could not find a unit named `wagon`
+!ent remove wagon
+!map follow
+?? follows no unit here
+
+Expected: at (13,5) the hero stands 3 cells from the window's edge and the
+window stays; at (14,5) it is centred on the hero, and an undo of the move
+leaves the window (the hero stands well inside it). The 4x2 wagon is centred
+by its body (columns 40-43). On another map the channel shows that map. The
+wagon that drove off in the fog leaves the window where it was.

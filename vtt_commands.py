@@ -2664,6 +2664,9 @@ async def persist_workspace(mgr: MatchManager, ctx: Optional[ReplyContext]) -> N
     once per top-level command, and show what the commit reports: autosaves
     cut to fit the storage limit, or the command undone because it didn't
     fit. A no-op when nothing persists."""
+    for m in mgr.matches.values():
+        if m.channel_follow:
+            m.step_cameras()
     st = storage_of(mgr)
     handled = getattr(mgr, "_journal_handled", None)
     mgr._journal_handled = None
@@ -17549,6 +17552,7 @@ def _rerun_live(before: Match, after: Match) -> None:
         if isinstance(views, dict)}
     after.channel_maps = {ck: mn for ck, mn in before.channel_maps.items()
                           if mn in after.maps}
+    after.channel_follow = dict(before.channel_follow)
     after.unit_focus = dict(before.unit_focus)
     # Earlier versions of its definitions (#734): kept as an undo keeps them.
     after.history.definitions = before.history.definitions
@@ -17559,7 +17563,8 @@ def _rerun_live(before: Match, after: Match) -> None:
 # way (its identity, its dice), or that the rerun carries itself.
 _RERUN_START_FREE = frozenset({
     "id", "name", "uid", "owner", "cohosts", "rng_seed", "rng_pos",
-    "bound_channels", "channel_views", "channel_maps", "unit_focus",
+    "bound_channels", "channel_views", "channel_maps", "channel_follow",
+    "unit_focus",
     "paused", "rules", "system_name", "system_backup"})
 
 
@@ -17815,6 +17820,7 @@ async def _match_trash_cmd(ctx: ReplyContext, args: List[str],
     m.bound_channels = {}
     m.channel_views = {}
     m.channel_maps = {}
+    m.channel_follow = {}
     if rec.get("journal"):
         j = Journal()
         j.segments = copy.deepcopy(rec["journal"])
@@ -27506,6 +27512,53 @@ def _coords_flag(args: List[str]) -> Optional[bool]:
     return None
 
 
+async def _camera_let_go(ctx: ReplyContext, m: "Match") -> None:
+    """A camera moved by hand stops following (#689), and says so."""
+    if m.channel_follow.pop(ctx.channel_key, None):
+        await ctx.send("🎥 The camera no longer follows a unit "
+                       "(`!map follow <eid> | turn` starts again).")
+
+
+async def _map_follow(ctx: ReplyContext, m: "Match", args: List[str]):
+    """`!map follow [<eid> | turn | off]` (#689): the channel's window, and
+    the map it shows while no `!map use` picked one, go with a unit."""
+    _check_tail(args, 2, (), "!map follow [<eid> | turn | off]")
+    ck, pov = ctx.channel_key, _view_pov(ctx, m, [])
+    word = args[1] if len(args) > 1 else ""
+    if word.lower() in ("off", "clear", "none"):
+        was = m.channel_follow.pop(ck, None)
+        return await ctx.send("🎥 The camera stays where it is now."
+                              if was else "The camera follows no unit here.")
+    if word:
+        # A unit of that id wins over the word (as `!ent focus`).
+        if word.lower() == "turn" and word not in m.entities:
+            m.channel_follow[ck] = "turn"
+        else:
+            m.channel_follow[ck] = f"unit:{_query_eid(ctx, m, word)}"
+    what = m.channel_follow.get(ck)
+    if not what:
+        return await ctx.send("The camera follows no unit here: `!map follow "
+                              "<eid>` a unit, `!map follow turn` whoever is "
+                              "acting.")
+    e = m.followed_unit(ck, pov)
+    line = "🎥 The camera follows " + (
+        "whoever is acting" + (
+            f", now {_unit_name_here(ctx, m, e.id)}" if e else "")
+        if what == "turn" else
+        _unit_name_here(ctx, m, e.id) if e else
+        f"`{what[len('unit:'):]}`, which this view doesn't see now") + "."
+    pinned = m.channel_maps.get(ck)
+    if pinned in m.maps:
+        line += (f" This channel stays on map `{pinned}` "
+                 f"(`!map use clear` lets it change maps too).")
+    if not word or e is None or not m.viewport_engaged(m.maps[e.map]) \
+            or not _viewport_enabled(ctx, m):
+        return await ctx.send(line)
+    await ctx.send(line)
+    return await ctx.send(_map_render_reply(
+        ctx, m, [], mp=m.channel_map(ck, pov)))
+
+
 def _map_render_reply(ctx: ReplyContext, m, args: List[str],
                       extra_hidden=None, mp=None) -> str:
     """Build the standard map reply for map `mp` (None = the channel's map
@@ -27516,7 +27569,7 @@ def _map_render_reply(ctx: ReplyContext, m, args: List[str],
     pov = _view_pov(ctx, m, args)
     hidden = (m.hidden_layers_of(mp) | extra_hidden) if extra_hidden else None
     viewport = m.resolve_viewport(
-        ctx.channel_key, enabled=_viewport_enabled(ctx, m), mp=mp)
+        ctx.channel_key, enabled=_viewport_enabled(ctx, m), mp=mp, pov=pov)
     legend = _legend_flag(m, args)
     coords = _coords_flag(args)
     title = m.map_heading(mp, pov)
@@ -28555,7 +28608,8 @@ async def _show_marked_map(ctx, m, pov, cells, head: str, who: str,
             reply = await hook(m, pov, highlights=highlights, mp=mp)
             return await ctx.send(reply) if reply else None
     viewport = m.resolve_viewport(ctx.channel_key,
-                                  enabled=_viewport_enabled(ctx, m), mp=mp)
+                                  enabled=_viewport_enabled(ctx, m), mp=mp,
+                                  pov=pov)
     colorize = (bool(getattr(ctx, "supports_color", False))
                 and getattr(m, "color_enabled", True))
     mglyph = str(m.rules.get("preview_glyph", "*") or "*")
@@ -28996,6 +29050,7 @@ for _sub, _usage in (
         ("pan", "!map pan <dir> [n] [map=<map>]"),
         ("center", "!map center <eid | <x> <y>> [map=<map>]"),
         ("view", "!map view <reset | <x> <y>> [map=<map>]"),
+        ("follow", "!map follow [<eid> | turn | off]"),
         ("new", "!map new <new_map> <w> <h> | !map new <new_map> "
                 "from=<prefab> [rotate=<deg>] [flip=<h|v>] [team=<team>] | "
                 "!map new <new_map> shape=<mask ...>"),
@@ -29882,6 +29937,8 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(
             f"Auto-legend {'ON' if m.map_legend_enabled else 'OFF'} for "
             f"**{m.name}**.")
+    if args and args[0].lower() == "follow":
+        return await _map_follow(ctx, m, args)
     if args and args[0].lower() == "pan":
         if not m.viewport_engaged(mp):
             return await ctx.send(
@@ -29899,6 +29956,7 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return await refuse(ctx, "❌ step count must be an integer.")
         dx, dy = DIRECTION_VECTORS[canon]
         m.pan_view(ctx.channel_key, dx * n, dy * n, mp)
+        await _camera_let_go(ctx, m)
         return await ctx.send(_map_render_reply(ctx, m, [], mp=mp))
     if args and args[0].lower() == "center":
         if not m.viewport_engaged(mp):
@@ -29921,10 +29979,12 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             m.center_view(ctx.channel_key, cx, cy, mp)
         else:
             return await refuse(ctx, "❌ Usage: `!map center <eid>` or `!map center <x> <y>`.")
+        await _camera_let_go(ctx, m)
         return await ctx.send(_map_render_reply(ctx, m, [], mp=mp))
     if args and args[0].lower() == "view":
         if len(args) >= 2 and args[1].lower() in ("reset", "clear"):
             m.clear_view(ctx.channel_key, mp)
+            await _camera_let_go(ctx, m)
             return await ctx.send(_map_render_reply(ctx, m, [], mp=mp))
         if len(args) >= 3:
             try:
@@ -29932,6 +29992,7 @@ async def map_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             except ValueError:
                 return await refuse(ctx, "❌ Usage: `!map view <x> <y>` | `!map view reset`.")
             m.set_view(ctx.channel_key, vx, vy, mp)
+            await _camera_let_go(ctx, m)
             return await ctx.send(_map_render_reply(ctx, m, [], mp=mp))
         return await refuse(ctx, "❌ Usage: `!map view <x> <y>` (top-left) | `!map view reset`.")
     # One-off `hide=zones,fog` arg: suppress extra layers for this render
@@ -33266,6 +33327,7 @@ def _restore_snapshot(mgr: MatchManager, mid: str, snapshot: Snapshot,
         for ck, views in old.channel_views.items() if isinstance(views, dict)}
     new_match.channel_maps = {ck: mn for ck, mn in old.channel_maps.items()
                               if mn in new_match.maps}
+    new_match.channel_follow = dict(old.channel_follow)
     # Each user's `!ent focus` (#400) is display state too.
     new_match.unit_focus = dict(old.unit_focus)
     # A snapshot `!history import`ed from ANOTHER match restores that board
@@ -44616,6 +44678,7 @@ _PAST_ELSEWHERE = frozenset({
 # Reads that set how the channel shows the live match.
 _PAST_DISPLAY = frozenset({("map", "pan"), ("map", "center"),
                            ("map", "view"), ("map", "use"),
+                           ("map", "follow"),
                            ("map", "autoupdate"), ("list", "autoupdate"),
                            ("state", "autoupdate"), ("ent", "focus")})
 
@@ -44707,6 +44770,7 @@ def _past_match(mgr: MatchManager, live: Match, snap: Snapshot) -> Match:
         if isinstance(views, dict)}
     past.channel_maps = {ck: mn for ck, mn in live.channel_maps.items()
                          if mn in past.maps}
+    past.channel_follow = dict(live.channel_follow)
     past.bound_channels = copy.deepcopy(live.bound_channels)
     past.unit_focus = dict(live.unit_focus)
     past.system_name, past.uid = live.system_name, live.uid

@@ -7817,6 +7817,16 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "exact n instead."
         ),
     },
+    "viewport_follow_margin": {
+        "default": 3,
+        "schema": {"type": "int", "min": 0},
+        "desc": (
+            "`!map follow <eid> | turn`: how near the followed unit's body "
+            "may come to the window's edge, in cells, before the window is "
+            "centred on it again (each axis on its own). 0 = only once it "
+            "leaves the window; half the window or more keeps it centred."
+        ),
+    },
     "reply_message_cap": {
         "default": 8,
         "schema": {"type": "int", "min": 1, "max": 50, "ceiling": True},
@@ -11225,6 +11235,7 @@ RESERVED_VAR_PATHS: Tuple[str, ...] = ("x", "y", "name", "map")
 MAP_RESERVED_NAMES = frozenset({
     "view", "all", "clear", "full", "none",
     "colors", "cell", "preview", "ent_sight", "background", "border", "mode",
+    "follow",
     "scene", "image", "color", "teamcolor", "resize", "layer", "autoupdate",
     "legend", "coords", "pan", "center", "new", "list", "delete", "rename",
     "remove", "del", "drop", "rm",
@@ -20769,6 +20780,10 @@ class Match:
     # command map hierarchy): channel_key -> map name. A channel without one
     # follows its board (followed_map). Serialized.
     channel_maps: Dict[str, str] = field(default_factory=dict)
+    # What each channel's camera follows (`!map follow`, #689): channel_key
+    # -> "turn" (whoever is acting) or "unit:<id>". Outside undo like the
+    # camera itself, journaled like `!map use` (channel_map reads it).
+    channel_follow: Dict[str, str] = field(default_factory=dict)
     # Who each team acted with last: team (str(team); "" = any team, the
     # omniscient view) -> [unit id, map name at that turn's start]. Written
     # at every turn start (_begin_turn); a board follows it (followed_map).
@@ -29575,9 +29590,13 @@ class Match:
                   f"stands at ({r.x},{r.y}).")
 
     def forget_unit_focus(self, eid: str) -> None:
-        """Drop every user's `!ent focus` naming unit `eid` (L72)."""
+        """Drop every user's `!ent focus` and every channel's `!map
+        follow` naming unit `eid` (L72)."""
         for user in [u for u, f in self.unit_focus.items() if f == eid]:
             del self.unit_focus[user]
+        for ck in [c for c, f in self.channel_follow.items()
+                   if f == f"unit:{eid}"]:
+            del self.channel_follow[ck]
 
     def forget_unit_history(self, eid: str) -> None:
         """A new unit takes id `eid` (not a revive): the action and
@@ -35138,11 +35157,67 @@ class Match:
     def channel_map(self, channel_key: Optional[str],
                     pov_team: Optional[str]) -> "Map":
         """Tier 4 of the map hierarchy: the map the channel set with `!map
-        use`, else the one its board follows."""
+        use`, else the one the unit its camera follows is on (`!map
+        follow`), else the one its board follows."""
         name = self.channel_maps.get(channel_key) if channel_key else None
         if name in self.maps:
             return self.maps[name]
+        e = self.followed_unit(channel_key, pov_team) if channel_key else None
+        if e is not None and e.map in self.maps and (
+                pov_team is None
+                or self.map_seen_by(self.maps[e.map], pov_team)):
+            return self.maps[e.map]
         return self.followed_map(pov_team)
+
+    # ---- a camera that follows a unit (#689) -------------------------------
+    def followed_unit(self, channel_key: str,
+                      pov_team: Optional[str]) -> Optional["Entity"]:
+        """The unit channel `channel_key`'s camera follows right now, None
+        when it follows none, or one its view can't see at the moment (the
+        window then stays where it is, so it gives nothing away)."""
+        what = self.channel_follow.get(channel_key)
+        if not what:
+            return None
+        eid = (self.current_entity_id() if self.turns_elapsed > 0 else None) \
+            if what == "turn" else what[len("unit:"):]
+        e = self.entities.get(eid or "")
+        if e is None or (
+                pov_team is not None and not self.own_team_unit(e, pov_team)
+                and not self.entity_visible_to(self.unglued_body(e).id,
+                                               pov_team)):
+            return None
+        return e
+
+    def step_camera(self, channel_key: str, pov_team: Optional[str],
+                    mp: Optional["Map"] = None) -> None:
+        """Move channel `channel_key`'s window after the unit it follows:
+        per axis, centred on the unit's body once that body comes within
+        viewport_follow_margin cells of the window's edge."""
+        e = self.followed_unit(channel_key, pov_team)
+        if e is None or e.map not in self.maps:
+            return
+        here = self.maps[e.map]
+        if (mp is not None and mp is not here) \
+                or not self.viewport_engaged(here):
+            return
+        margin = max(0, int(self.rules.get("viewport_follow_margin", 3)))
+        now = self._view_anchor(channel_key, here)
+        body = self.body_box(e)
+        at = list(now)
+        for i, size in enumerate(self._viewport_dims(here)):
+            low, high = body[i], body[i] + body[i + 2] - 1
+            if low - now[i] < margin or now[i] + size - 1 - high < margin:
+                at[i] = (low + high) // 2 - size // 2
+        vw, vh = self._viewport_dims(here)
+        if self._clamp_view(at[0], at[1], vw, vh, here) != now:
+            self.set_view(channel_key, at[0], at[1], here)
+
+    def step_cameras(self) -> None:
+        """step_camera for every bound channel that follows a unit (after a
+        command, before it is saved)."""
+        for ck in list(self.channel_follow):
+            if ck in self.bound_channels:
+                self.step_camera(ck, self.channel_pov(ck))
 
     # ---- Active Time Battle ------------------------------------------------
     @staticmethod
@@ -46691,6 +46766,7 @@ class Match:
                 for ck, views in self.channel_views.items()
                 if isinstance(views, dict)},
             "channel_maps": dict(self.channel_maps),
+            "channel_follow": dict(self.channel_follow),
             "last_actors": {k: list(v) for k, v in self.last_actors.items()},
             "map_legend_enabled": bool(self.map_legend_enabled),
             "map_coords": self.map_coords,
@@ -47098,6 +47174,11 @@ class Match:
         raw_cm = d.get("channel_maps", {})
         m.channel_maps = {str(k): str(v) for k, v in raw_cm.items()
                           if v in m.maps} if isinstance(raw_cm, dict) else {}
+        raw_cf = d.get("channel_follow")
+        m.channel_follow = {
+            str(k): v for k, v in raw_cf.items()
+            if isinstance(v, str) and (v == "turn" or v[:5] == "unit:")
+        } if isinstance(raw_cf, dict) else {}
         raw_la = d.get("last_actors", {})
         m.last_actors = {
             str(k): [str(v[0]), str(v[1])] for k, v in raw_la.items()
@@ -49057,21 +49138,29 @@ class Match:
         return x, y
 
     def resolve_viewport(self, channel_key: str, *, enabled: bool,
-                         mp: Optional["Map"] = None
+                         mp: Optional["Map"] = None,
+                         pov: Optional[str] = None
                          ) -> Optional[Tuple[int, int, int, int]]:
         """The (vx, vy, vw, vh) window to render for `channel_key`, or None
         for the whole grid. None when the viewport is disabled for this
         surface (enabled=False) or the grid fits both caps. The offset comes
-        from channel_views (default top-left), clamped to the grid."""
+        from channel_views (default top-left), clamped to the grid; a
+        camera that follows a unit catches up with it first, as far as
+        `pov`, the view drawn, sees it."""
         mp = mp or self.get_map()
         if not enabled or not self.viewport_engaged(mp):
             return None
-        vw, vh = self._viewport_dims(mp)
+        if channel_key in self.channel_follow:
+            self.step_camera(channel_key, pov, mp)
+        return self._view_anchor(channel_key, mp) + self._viewport_dims(mp)
+
+    def _view_anchor(self, channel_key: str,
+                     mp: "Map") -> Tuple[int, int]:
+        """The top-left cell of a channel's window on `mp`, on the grid."""
         off = (self.channel_views.get(channel_key) or {}).get(mp.name)
         ox, oy = (off[0], off[1]) if isinstance(off, (list, tuple)) and \
             len(off) == 2 else (1, 1)
-        vx, vy = self._clamp_view(ox, oy, vw, vh, mp)
-        return (vx, vy, vw, vh)
+        return self._clamp_view(ox, oy, *self._viewport_dims(mp), mp)
 
     def set_view(self, channel_key: str, x: int, y: int,
                  mp: Optional["Map"] = None) -> Tuple[int, int]:
@@ -49097,11 +49186,7 @@ class Match:
         """Shift a channel's viewport by (dx, dy) tiles from its current
         (clamped) anchor. Returns the new (clamped) anchor."""
         mp = mp or self.get_map()
-        vw, vh = self._viewport_dims(mp)
-        off = (self.channel_views.get(channel_key) or {}).get(mp.name)
-        ox, oy = (off[0], off[1]) if isinstance(off, (list, tuple)) and \
-            len(off) == 2 else (1, 1)
-        ox, oy = self._clamp_view(ox, oy, vw, vh, mp)
+        ox, oy = self._view_anchor(channel_key, mp)
         return self.set_view(channel_key, ox + int(dx), oy + int(dy), mp)
 
     def clear_view(self, channel_key: str,
@@ -54784,6 +54869,7 @@ class MatchManager:
         m.bound_channels = {}
         m.channel_views = {}
         m.channel_maps = {}
+        m.channel_follow = {}
         m.unit_focus = {}
         m.pending_requests = {}
         # A pause belongs to the table that paused it; the copy starts live.

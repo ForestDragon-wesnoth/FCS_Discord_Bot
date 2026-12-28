@@ -538,7 +538,8 @@ class DiscordCtxWrapper:
         mode = str(m.rules.get("viewport_mode", "auto"))
         enabled = mode != "off"
         mp = mp or m.channel_map(self.channel_key, pov)
-        viewport = m.resolve_viewport(self.channel_key, enabled=enabled, mp=mp)
+        viewport = m.resolve_viewport(self.channel_key, enabled=enabled,
+                                      mp=mp, pov=pov)
         try:
             import asyncio
             # Build the scene HERE (it reads the match) and only draw pixels
@@ -1857,7 +1858,8 @@ def _board_render(m, channel_key: str, kind: str = "map") -> Tuple[str, bool]:
     mode = str(m.rules.get("viewport_mode", "auto"))
     enabled = mode != "off"   # Discord is viewport_capable; auto => on
     mp = _board_map(m, channel_key, kind)
-    viewport = m.resolve_viewport(channel_key, enabled=enabled, mp=mp)
+    viewport = m.resolve_viewport(channel_key, enabled=enabled, mp=mp,
+                                  pov=pov)
     if m.map_blank_text(mp, pov) is not None:
         viewport = None             # a blank board has nothing to pan
     legend = bool(getattr(m, "map_legend_enabled", False))
@@ -1902,7 +1904,8 @@ async def _board_image(m, channel_key: str, mgr=None, kind: str = "map"):
     vmode = str(m.rules.get("viewport_mode", "auto"))
     enabled = vmode != "off"
     mp = _board_map(m, channel_key, kind)
-    viewport = m.resolve_viewport(channel_key, enabled=enabled, mp=mp)
+    viewport = m.resolve_viewport(channel_key, enabled=enabled, mp=mp,
+                                  pov=pov)
     if m.map_blank_text(mp, pov) is not None:
         viewport = None             # a blank board has nothing to pan
     # Scene on the event loop (reads the match), pixels in a worker thread.
@@ -2191,7 +2194,8 @@ class _BoardView(discord.ui.View):
             return
         # A click isn't a command, but it changes the camera like one: it
         # waits for the command running on this server and is saved after.
-        async with vtt_commands.holding_command_lock(self._mgr):
+        async with vtt_commands.holding_click_change(self._mgr):
+            m.channel_follow.pop(self.channel_key, None)
             vw, vh = m._viewport_dims(mp)
             m.pan_view(self.channel_key,
                        dx * _pan_step(m, vw), dy * _pan_step(m, vh), mp)
