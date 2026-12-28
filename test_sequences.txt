@@ -71828,3 +71828,202 @@ SCENARIO 1800 — Rules that do nothing here (#717)
 
 Expected: a rule another rule switches off says so when it is set, in its help and
 in lint; a system inheriting from it that uses the rule counts.
+
+SCENARIO 1801 — earlier versions of a match's definitions (#734)
+------------------------------------------------------------------------
+A command that changes or removes a function, status, table, macro, watcher,
+zone definition or tile template keeps the version it replaced: `history`
+lists them, `history <name> <n>` prints one beside the current text, `revert`
+brings one back (a removed one too), under its new name after a rename.
+HARNESS-ALLOWS-ERRORS: names without versions are refused.
+
+!match new versions Versions 6 6
+!match use versions
+!func def dmg a,b "a * b"
+!func history dmg
+?? No earlier version of function `dmg` is kept: it hasn't changed since it was made.
+!func def dmg a,b "a * b + 1" # playtest
+!func def dmg a,b,c=0 "a * b + 1 + c"
+!func history dmg
+?? 2 earlier version(s), newest first >> 1. `dmg(a, b)` → `a * b + 1` >> 2. `dmg(a, b)` → `a * b` >> # playtest)
+!func history dmg 2
+?? version 2** (until >> changed by >> a * b >> **Now:** >> a * b + 1 + c
+!func revert dmg 2
+?? Function `dmg` is version 2 again: `dmg(a, b)` → `a * b`; it was `dmg(a, b, c=0)`
+!eval "dmg(2, 3)"
+?? `6`
+!func history dmg
+?? 1. `dmg(a, b, c=0)` → `a * b + 1 + c`
+!func rename dmg hit
+!func remove hit confirm
+!func history hit
+?? it is removed now. >> 1. `hit(a, b)` → `a * b` >> removed by
+!func revert hit
+?? Brought back function `hit`, version 1
+!eval "hit(2, 3)"
+?? `6`
+!func revert hit 9
+?? Only 2 earlier version(s) of function `hit` are kept.
+!func revert hot
+?? No function `hot`, and no earlier version of one. Did you mean `hit`?
+!status def burn
+!status tick burn "entity[self].hp -= 1"
+!status tick burn "entity[self].hp -= 2"
+!status history burn
+?? 1. tick: 'entity[self].hp -= 1' → 'entity[self].hp -= 2'
+!status revert burn
+?? Status `burn` is version 1 again: tick: 'entity[self].hp -= 2' → 'entity[self].hp -= 1'
+!zone def new fire
+!zone def data fire dmg 3
+!zone def data fire dmg 4
+!zone def revert fire
+?? data: {'dmg': 4} → {'dmg': 3}
+!tile def new mud
+!tile def data mud cost 2
+!tile def data mud cost 3
+!tile def revert mud 2
+?? Tile template `mud` is version 2 again: data.cost: 3 → —
+!table def loot "gold:1, gem:1"
+!table def loot "rock:1"
+!table revert loot
+?? Table `loot` is version 1 again: `gold:1, gem:1`
+!macro set go "eval 1"
+!macro set go "eval 2"
+!macro revert go
+!macro run go
+?? `1`
+!watch add w "match.x > 5" "match.fired = 1"
+!watch add w "match.x > 9" "match.fired = 1"
+!watch revert w
+?? when `match.x > 5` do
+!match var set x 6
+!assert "match.fired == 1"
+
+Expected: every definition kind answers history and revert the same way.
+
+SCENARIO 1802 — earlier versions survive undo, a restart and a rerun (#734)
+------------------------------------------------------------------------
+An undo of an edit keeps the version it took back; the versions are saved
+beside the undo history, and a rerun match keeps them.
+
+!match new keep Keep 6 6
+!match use keep
+!func def f a "a"
+!func def f a "a + 1"
+!undo command 1
+!eval "f(1)"
+?? `1`
+!func history f
+?? 1 earlier version(s) >> `f(a)` → `a + 1`
+!func revert f
+!eval "f(1)"
+?? `2`
+!as restart
+!match use keep
+!func history f
+?? 1. `f(a)` → `a` (
+!func revert f 1
+!eval "f(1)"
+?? `1`
+!match rerun
+!func history f
+?? `f(a)` → `a + 1`
+!dry !func revert f
+?? none of this is kept >> Function `f` is version 1 again
+!eval "f(1)"
+?? `1`
+!func remove f confirm
+!as restart
+!match use keep
+!func revert f
+!eval "f(1)"
+?? `1`
+
+Expected: the version list outlives the undo steps it came from.
+
+SCENARIO 1803 — earlier versions of a system's definitions (#734)
+------------------------------------------------------------------------
+A system keeps its own list, follows its rename, and a revert reaches new
+matches and `!match sync` like any edit of the system. A child's list holds
+only what the child changed.
+
+!system new rules
+!system new child parent=rules
+!system func def rules f a "a"
+!system func def rules f a "a + 1"
+!system func history rules f
+?? 1 earlier version(s) >> 1. `f(a)` → `a` (
+!system func history rules f 1
+?? version 1** >> **Now:** >> a + 1 >> `!system func revert rules f 1` brings version 1 back
+!system func def child f a "a + 10"
+!system func history child f
+?? 1. `f(a)` → `a + 1` (
+!system func remove child f confirm
+!system func history child f
+?? removed by
+!match new live Live 6 6 rules
+!match use live
+!eval "f(1)"
+?? `2`
+!system func revert rules f
+?? Function `f` is version 1 again >> live ones with `!match sync`
+!eval "f(1)"
+?? `2`
+!match sync funcs f
+!eval "f(1)"
+?? `1`
+!func history f
+?? 1. `f(a)` → `a + 1`
+!system undo 1
+!system func history rules f
+?? 1. `f(a)` → `a` (
+!system rename rules core
+!system func history core f
+?? 1. `f(a)` → `a` (
+!system status def core burn
+!system status remove core burn confirm
+!as restart
+!system status revert core burn
+?? Brought back status `burn`, version 1
+!system table history core loot
+?? No table `loot`, and no earlier version of one.
+
+Expected: the parent's versions stand on the parent, the child's on the child.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1804 — how many earlier versions are kept, and who reads them (#734)
+------------------------------------------------------------------------
+definition_history_limit counts per definition, definition_history_total over
+all of them; 0 keeps none. A player's request waits for a host.
+HARNESS-ALLOWS-ERRORS
+
+!match new few Few 6 6
+!match use few
+!system set default definition_history_limit 2
+!func def f a "a"
+!func def f a "a + 1"
+!func def f a "a + 2"
+!func def f a "a + 3"
+!func history f
+?? 2 earlier version(s) >> 1. `f(a)` → `a + 2` >> 2. `f(a)` → `a + 1`
+!system set default definition_history_total 1
+!func def g a "a"
+!func def g a "a + 1"
+!func history f
+?? No earlier version of function `f` is kept
+!func history g
+?? 1 earlier version(s)
+!as player pat
+!func history g
+?? needs host approval
+!as host
+!approve r1
+?? 1. `g(a)` → `a` (
+!system set default definition_history_limit 0
+!func def g a "a + 2"
+!func history g
+?? the rule definition_history_limit is 0
+!system set default definition_history_limit 201
+?? 200
+
+Expected: the oldest versions go first.

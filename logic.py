@@ -2014,7 +2014,8 @@ class ReservedId(VTTError):
 # VTTError for HistoryError. logic and match_history have a circular
 # dependency, broken by importing match_history late here and importing
 # VTTError eagerly from match_history's side.
-from match_history import MatchHistory, _now_iso as _utc_now
+from match_history import (DefinitionLog, MatchHistory,
+                           _now_iso as _utc_now)
 
 # -------------------------
 # Data Models
@@ -8863,6 +8864,29 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "every autosave is a full copy. Applies to autosaves taken "
             "after the change."
         ),
+    },
+    "definition_history_limit": {
+        "default": 10,
+        "schema": {"type": "int", "min": 0, "max": 200, "ceiling": True},
+        "desc": (
+            "How many earlier versions of one definition are kept (#734): a "
+            "function, status, zone definition, table, macro, watcher or "
+            "tile template, on a match and on a system. `!func history "
+            "<name>` lists them, `!func revert <name> [<n>]` brings one "
+            "back; the same words follow `!status`, `!zone def`, `!table`, "
+            "`!macro`, `!watch` and `!tile def`, and `!system func` and the "
+            "others for a system's own. A command that changes or removes "
+            "one keeps the version it replaced (an undo too). 0 = keep "
+            "none; the ones kept go with the next change.")
+    },
+    "definition_history_total": {
+        "default": 500,
+        "schema": {"type": "int", "min": 0, "max": 10000, "ceiling": True},
+        "desc": (
+            "The most earlier versions a match, or a system, keeps over all "
+            "its definitions (definition_history_limit is the most of one); "
+            "past it the oldest go first. They count toward the server's "
+            "storage limit.")
     },
     "autosave_turn_retention_rounds": {
         "default": 10,
@@ -53386,9 +53410,14 @@ class MatchManager:
         # the command and when (record_system_step). Saved as
         # system_history.json; kept to the owner's system_undo_steps.
         self.system_history: List[Dict[str, Any]] = []
+        # Earlier versions of the systems' definitions (#734, `!system func
+        # history`). Saved as definition_history.json.
+        self.definition_log: DefinitionLog = DefinitionLog()
         # system_data_tree's trees, per system (runtime only).
         self._data_cache: Dict[str, Tuple[Any, ...]] = {}
         self._system_renames: List[List[str]] = []   # of this command
+        # The matches this command may change (vtt_commands._keep_definitions).
+        self._defs_watched: Set[str] = set()
         # `!server audit`: who changed what server-wide, oldest first
         # (record_audit). Saved as audit.json; kept to audit_log_entries.
         self.audit_log: List[Dict[str, Any]] = []

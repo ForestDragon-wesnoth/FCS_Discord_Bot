@@ -110,8 +110,10 @@ Everything persists to `data/` (`storage.DATA_DIR_DEFAULT`, git-ignored),
 one folder per server (`local` for the CLI / GUI):
 `workspace.json` (channel pointers, default system, per-channel defaults),
 `systems.json`, `system_history.json` (`!system undo` steps), `audit.json`
-(`!server audit`), `matches/<id>.json`, `matches/<id>/history/`
-(`index.json` + one `<sequence>.json` per undo snapshot),
+(`!server audit`), `definition_history.json` (earlier versions of the
+systems' definitions, §7.16), `matches/<id>.json`, `matches/<id>/history/`
+(`index.json` + one `<sequence>.json` per undo snapshot, and
+`definitions.json`, the match's earlier versions of definitions),
 `matches/<id>/journal/` (per segment `<n>.json` = its starting state and
 `<n>.jsonl` = its entries, appended to; `Storage.write_journals` after each
 commit, `_truncate_journal` on a rollback), `saves/`, `sprites/`, `templates/`

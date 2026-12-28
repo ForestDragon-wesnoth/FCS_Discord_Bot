@@ -25,6 +25,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 import logic
 import formula
 from logic import by_name
+from match_history import DEFINITION_KINDS
 from vtt_commands import (registry, _reason_cut, _usage_tokens, _split_top, _usage_tails,
                           _is_option_group, _is_variadic, _OPTION_WORD,
                           _alias_words, _FLAG_WORDS, _query_pov,
@@ -825,10 +826,29 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
     return _general_pool(mgr, ctx)
 
 
+def _history_names(root: str, sub: Optional[str], binds: Dict[str, str],
+                   mgr, m) -> Optional[List[str]]:
+    """`!func history <name>` and its twins (#734): the definitions with
+    earlier versions, removed ones too. None for another command."""
+    word = sub if root == "system" else root
+    lib = _SYSTEM_LIBS.get("zone" if word == "zone" else word) \
+        or ("watchers" if word == "watch" else None)
+    if lib not in DEFINITION_KINDS:
+        return None
+    if root == "system":
+        return mgr.definition_log.names(binds.get("system", ""), lib)
+    return m.history.definitions.names("", lib) if m is not None else []
+
+
 def _named_slot(slot: str, root: str, sub: Optional[str],
                 binds: Dict[str, str], mgr, ctx, m) -> Optional[List[str]]:
     """Placeholders that name one kind of thing (L151: they completed
     from the general name pool): their names, else None."""
+    if slot == "name" and (sub in ("history", "revert") if root != "system"
+                           else binds.get(_LAST_LIT) in ("history", "revert")) \
+            or slot == "name" and root in ("zone", "tile") and sub == "def" \
+            and binds.get(_LAST_LIT) in ("history", "revert"):
+        return _history_names(root, sub, binds, mgr, m)
     if slot == "status":
         if root == "system":
             s = mgr.systems.get(binds.get("system", ""))

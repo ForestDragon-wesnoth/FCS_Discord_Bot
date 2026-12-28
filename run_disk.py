@@ -226,6 +226,7 @@ def picture(mgr) -> Dict[Tuple[str, ...], str]:
     out[("default system",)] = _text(mgr.default_system_name)
     out[("role permissions",)] = _text(mgr.role_perms)
     out[("active matches",)] = _text(mgr.active_by_channel)
+    out[("earlier definitions of systems",)] = _text(mgr.definition_log)
     for lib in ("templates", "prefabs"):
         for name, data in getattr(mgr, lib).items():
             out[(lib[:-1], name)] = _text(data)
@@ -241,6 +242,7 @@ def picture(mgr) -> Dict[Tuple[str, ...], str]:
                 state = dict(snap.state)
                 state.pop("rules", None)
                 out[("undo step", mid, str(snap.sequence))] = _text(state)
+            out[("earlier definitions", mid)] = _text(m.history.definitions)
         for i, entry in enumerate(m.journal.entries() if m.journal else ()):
             out[("journal entry", mid, str(entry.get("n", f"?{i}")))] = \
                 _text(entry)
@@ -564,6 +566,11 @@ class Play:
             lambda: f"!prefab restore {fab()}",
             lambda: f"!ent set_var {unit} disk_v {n(0, 99)}",
             lambda: "!turn next",
+            lambda: f"!func def disk_f a \"a + {n(0, 9)}\"",
+            lambda: "!func revert disk_f",
+            lambda: "!func remove disk_f confirm",
+            lambda: f"!system table def {system} disk_t \"{n(1, 9)}:a\"",
+            lambda: f"!system table revert {system} disk_t",
             lambda: f"!undo command {n(1, 3)} confirm",
             lambda: "!undo turn 1 confirm",
             lambda: f"!history save disk{n(0, 2)}",

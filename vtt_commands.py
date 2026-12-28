@@ -19,7 +19,8 @@ from logic import Refusal, refuse, is_refusal, Lines, REFUSAL_PREFIXES
 from logic import by_name, name_key, PASSIVE_ERRORS_KEY, modifier_op_problems, typed_data, _FORMULA_RECORD_KEYS
 from logic import resolve_me, ME_USER, LOOKS_KEY, LOOK_FIELDS, check_looks, sprite_variants_problem, PASSIVE_DATA_ROOTS
 from logic import MatchManager, Match, Entity, VTTError, DidYouMean, OutOfBounds, Occupied, NotFound, DuplicateId, ReservedId, _coerce_rule_value, _parse_bool
-from match_history import MatchHistory, Snapshot, HistoryError, _now_iso
+from match_history import (DEFINITION_KINDS, DefinitionLog, MatchHistory,
+                           Snapshot, HistoryError, _now_iso)
 from storage import (storage_of, valid_id, fmt_bytes, server_label_file,
                      kept_copy_name)
 from prefab import capture_prefab, check_prefab, check_prefab_name, stamp_prefab, system_allows, Turn, PREFAB_KINDS, map_levels, carried_maps_lines
@@ -481,6 +482,7 @@ def _command_author() -> str:
 def _note_other_match(mgr: "MatchManager", mid: Optional[str]) -> None:
     """A line is about to run on match `mid`: keep its pre-state when it is
     not the command's own match and has none yet."""
+    _watch_definitions(mgr, mid)
     pre = _OTHER_MATCH_PRE.get()
     if pre is None or mid is None or mid in pre or mid not in mgr.matches:
         return
@@ -612,7 +614,8 @@ def _systems_capability(name: str, sub: str, args: List[str]) -> bool:
                    "data"):
             # !system alias <action> <sys> ...
             return len(args) < 2 or args[1].lower() not in (
-                "list", "info", "show") + (("get",) if sub == "data" else ())
+                "list", "info", "show", "history") + (
+                    ("get",) if sub == "data" else ())
         return True
     if name == "log":
         # `!log format <type> ...` sets/resets a template ON THE GAME SYSTEM
@@ -1479,6 +1482,9 @@ class CommandRegistry:
         srv_token = _SERVER_PRE_TEXT.set(pre_text) if outer else None
         pre_matches = ({mid: m.system_name for mid, m in mgr.matches.items()}
                        if outer else {})
+        if outer:
+            _watch_definitions(mgr, mgr.active_by_channel.get(
+                ctx.channel_key))
         if outer and not _DRY_ACTIVE.get():
             _journal_before(mgr)
             mgr._journal_label = [name] + list(args)
@@ -1499,6 +1505,7 @@ class CommandRegistry:
                           and _changes_match(name, args))
             finally:
                 if outer:
+                    _keep_definitions(mgr)
                     _record_server_changes(mgr, ctx, name, args, pre_text,
                                            pre_matches, _AUDIT_NOTES.get())
                     # After the journal's entries (a `systems` entry's hash
@@ -3377,10 +3384,14 @@ def _record_server_changes(mgr: MatchManager, ctx: ReplyContext, name: str,
     # restored systems.json copy is an ordinary step `!system undo` takes back.
     replacing = name.lower() in _SERVER_REPLACING_ROOTS and not (
         name.lower() == "server" and args and str(args[0]).lower() == "backups")
+    if changed and not replacing and not recovering:
+        _keep_system_definitions(mgr, json.loads(pre_text),
+                                 json.loads(post_text), renames)
     if changed:
         lines = _server_state_diff(json.loads(pre_text),
                                    json.loads(post_text))[:6] + lines
         if replacing:
+            mgr.definition_log = DefinitionLog()
             if mgr.system_history:
                 mgr.system_history = []
                 lines.append("system undo history cleared")
@@ -5726,14 +5737,15 @@ _HOST_READS: Dict[str, Optional[frozenset]] = {
     "assert": None, "pending": None,
     "ent": frozenset({"dump", "diff", "why"}),
     "clamp": frozenset({"why"}),
-    "status": frozenset({"view", "why", "resist"}),
-    "macro": frozenset({"show"}),
+    "status": frozenset({"view", "why", "resist", "history"}),
+    "macro": frozenset({"show", "history"}),
+    "func": frozenset({"history"}), "table": frozenset({"history"}),
     "part": frozenset({"info"}),
     "template": frozenset({"refs"}),
     "match": frozenset({"list", "info", "channels", "hosts", "outcome",
                         "journal", "links"}),
     "host": frozenset({"list"}),
-    "watch": frozenset({"show", "held"}),
+    "watch": frozenset({"show", "held", "history"}),
     "map": frozenset({"full"}),
     "list": frozenset({"full"}),
     "state": frozenset({"full"}),
@@ -5750,6 +5762,8 @@ def _host_read_form(name: str, args: List[str]) -> bool:
     if root in ("damage", "healing"):
         return len(words) >= 2 and words[0] == "step" \
             and words[1] in ("list", "info")
+    if root in ("zone", "tile", "system") and words[1:2] == ["history"]:
+        return root == "system" or words[0] == "def"
     if root == "macro":
         return len(words) == 3 and words[0] == "step" and words[2] == "status"
     return root == "match" and words == ["templates"]
@@ -8809,23 +8823,9 @@ async def match_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
                 (replaced if old is not None else added).append(n)
                 if preview:
                     changes.append(_sync_change(lib_name, n, old, new))
-                elif lib_name == "watchers":
-                    # Armed from now, as `!watch add` (its edge state
-                    # starts over).
-                    m.add_watcher(n, **watcher_add_args(new))
                 else:
-                    mine[n] = new
                     # The system's entry: an admin's, no player's record.
-                    if lib_name == "aliases":
-                        m.alias_authors.pop(n, None)
-                    elif lib_name == "formula_functions":
-                        m.func_authors.pop(n, None)
-                    elif lib_name == "macros":
-                        m.macro_authors.pop(n, None)
-                    elif lib_name == "status_definitions":
-                        # A lower max_level lowers live instances, as
-                        # `!status maxlevel` does.
-                        hook_log += m.recap_status(n)
+                    hook_log += _store_definition(m, lib_name, n, new)
             if not lib:
                 lines.append(f"{word}: system `{m.system_name}` has none.")
                 continue
@@ -17522,6 +17522,9 @@ def _rerun_live(before: Match, after: Match) -> None:
     after.channel_maps = {ck: mn for ck, mn in before.channel_maps.items()
                           if mn in after.maps}
     after.unit_focus = dict(before.unit_focus)
+    # Earlier versions of its definitions (#734): kept as an undo keeps them.
+    after.history.definitions = before.history.definitions
+    after.history._defs_seen = before.history._defs_seen
 
 
 # What a match just made may hold that differs from another made the same
@@ -19564,6 +19567,12 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if sub == "undo":
         return await _system_undo(ctx, args, mgr)
 
+    # ---- system <library> history|revert <system> <name> [<n>] ----------
+    if len(args) > 1 and args[1].lower() in _DEF_HISTORY \
+            and sub in _SYSTEM_DEF_LIBS:
+        return await _system_def_history(ctx, mgr, args,
+                                         _SYSTEM_DEF_LIBS[sub])
+
     # ---- system tile / func <action> <system> ... ----------------------
     # The system's tile template and formula function libraries, edited in
     # place with the grammar of `!tile def` / `!func`. Like aliases they
@@ -20223,6 +20232,337 @@ def _lint_undeclared_tags(mgr: MatchManager, s: Any,
                    + (f" (+{len(places) - 3} more)" if len(places) > 3
                       else ""))
     return out
+
+
+def _store_definition(m: Match, lib: str, name: str, new: Any,
+                      author: Optional[str] = None) -> List[str]:
+    """Put definition `new` (a library entry as the match holds one) in the
+    place of `name` in match `m`'s library `lib`, with the player who wrote
+    it (None: a host's). Returns the log of what it changed on the board."""
+    if lib == "watchers":
+        # Armed from now, as `!watch add` (its edge state starts over).
+        m.add_watcher(name, **watcher_add_args(new))
+        return []
+    getattr(m, lib)[name] = new
+    authors = {"aliases": m.alias_authors, "macros": m.macro_authors,
+               "formula_functions": m.func_authors}.get(lib)
+    if authors is not None:
+        authors.pop(name, None)
+        if author is not None:
+            authors[name] = author
+    # A lower max_level lowers live instances, as `!status maxlevel` does.
+    return m.recap_status(name) if lib == "status_definitions" else []
+
+
+# ---- earlier versions of definitions (#734) ---------------------------------
+def _match_definitions(m: Match) -> Dict[str, Dict[str, Any]]:
+    """Match `m`'s definitions of the kinds that keep earlier versions:
+    library -> name -> {"data", "author"}, the data as stored in a file."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for lib in DEFINITION_KINDS:
+        authors = {"macros": m.macro_authors,
+                   "formula_functions": m.func_authors}.get(lib) or {}
+        out[lib] = {
+            n: {"data": (watcher_definition(d) if lib == "watchers" else
+                         d.to_dict() if hasattr(d, "to_dict") else d),
+                "author": authors.get(n)}
+            for n, d in getattr(m, lib).items()}
+    return out
+
+
+def _watch_definitions(mgr: MatchManager, mid: Optional[str]) -> None:
+    """A command may change match `mid`: what it replaces among its
+    definitions is kept at the command's end (_keep_definitions)."""
+    m = mgr.matches.get(mid) if mid is not None else None
+    if m is None:
+        return
+    mgr._defs_watched.add(mid)
+    if m.history._defs_seen is None:
+        m.history._defs_seen = jcopy(_match_definitions(m))
+
+
+def _definition_meta() -> Dict[str, Any]:
+    why = COMMAND_REASON.get()
+    return {"by": COMMAND_USER.get() or "", "at": _now_iso(),
+            **({"why": why} if why else {})}
+
+
+def _keep_definitions(mgr: MatchManager) -> None:
+    """After a typed command: the definitions it replaced or removed on the
+    matches it ran on join their earlier versions (#734)."""
+    for mid in mgr._defs_watched:
+        m = mgr.matches.get(mid)
+        if m is None:
+            continue
+        h, now = m.history, _match_definitions(m)
+        if h._defs_seen is None:
+            h._defs_seen = jcopy(now)       # made or rebuilt just now
+        elif not same_value(h._defs_seen, now):
+            now = jcopy(now)
+            h.definitions.record(
+                h._defs_seen, now, _definition_meta(),
+                int(m.rules.get("definition_history_limit", 10)),
+                int(m.rules.get("definition_history_total", 500)))
+            h._defs_seen = now
+    mgr._defs_watched = set()
+
+
+def _state_definition(systems: Dict[str, Any], sname: str, lib: str,
+                      name: str) -> Any:
+    """Entry `name` of library `lib` as system `sname` of a server state
+    reads it (its own, or the nearest one it inherits); None without one."""
+    seen: Set[str] = set()
+    while sname in systems and sname not in seen:
+        seen.add(sname)
+        s = systems[sname]
+        if name in (s.get(lib) or {}):
+            return s[lib][name]
+        if name in ((s.get("removed") or {}).get(lib) or ()):
+            return None
+        sname = s.get("parent")
+    return None
+
+
+def _keep_system_definitions(mgr: MatchManager, pre: Dict[str, Any],
+                             post: Dict[str, Any],
+                             renames: List[List[str]]) -> None:
+    """_keep_definitions for the systems, from the server state before and
+    after a command. A system's own edits only: an inherited entry's
+    versions stand on the system it comes from."""
+    ps, qs = pre.get("systems") or {}, post.get("systems") or {}
+    log = mgr.definition_log
+    came_from = {}
+    for r in renames:
+        if len(r) == 2:
+            came_from[r[1]] = came_from.pop(r[0], r[0])
+            log.follow_home(r[0], r[1])
+    for sname in ps:
+        if sname not in qs and sname not in came_from.values():
+            log.follow_home(sname, None)
+    for sname, q in qs.items():
+        old = came_from.get(sname, sname)
+        p = ps.get(old)
+        if p is None or p == q or sname not in mgr.systems:
+            continue
+        was: Dict[str, Dict[str, Any]] = {}
+        now: Dict[str, Dict[str, Any]] = {}
+        for lib in DEFINITION_KINDS:
+            a, b = p.get(lib) or {}, q.get(lib) or {}
+            ra = set((p.get("removed") or {}).get(lib) or ())
+            rb = set((q.get("removed") or {}).get(lib) or ())
+            names = {n for n in set(a) | set(b)
+                     if not same_value(a.get(n), b.get(n))} | (ra ^ rb)
+            for n in names:
+                x = _state_definition(ps, old, lib, n)
+                y = _state_definition(qs, sname, lib, n)
+                if x is not None:
+                    was.setdefault(lib, {})[n] = {"data": x}
+                if y is not None:
+                    now.setdefault(lib, {})[n] = {"data": y}
+        if was:
+            s = mgr.systems[sname]
+            log.record(was, now, _definition_meta(),
+                       int(mgr.system_value(s, "definition_history_limit")),
+                       int(mgr.system_value(s, "definition_history_total")),
+                       home=sname)
+
+
+_DEF_HISTORY = ("history", "revert")
+
+
+def _fenced(text: str) -> str:
+    return f"```\n{text}\n```"
+
+
+# `!system <word> history`: the word -> the library.
+_SYSTEM_DEF_LIBS = {
+    "func": "formula_functions", "status": "status_definitions",
+    "zone": "zone_definitions", "table": "tables", "macro": "macros",
+    "watch": "watchers", "tile": "tile_templates"}
+
+
+def _definition_text(lib: str, data: Any) -> str:
+    """One version of a definition in full."""
+    if FORMULA_TEXT_HIDDEN.get():
+        return HIDDEN_FORMULA_TEXT
+    if lib == "formula_functions":
+        fn = FormulaFunction.from_dict(data)
+        return f"`{fn.signature()}`\n" + _fenced(fn.body)
+    if lib in ("tables", "macros"):
+        d = entry_description(data)
+        return _fenced(entry_body(data)) + (f"\n{d}" if d else "")
+    return _fenced(json.dumps(data, indent=1, ensure_ascii=False))
+
+
+_TEXT_DEFINITIONS = ("formula_functions", "tables", "macros", "watchers")
+
+
+def _definition_line(lib: str, name: str, data: Any, now: Any = None) -> str:
+    """Definition `data` on one line: a text kind's text; another kind's
+    fields that differ from `now` (value then → value now), or, without a
+    `now`, the fields it fills."""
+    if FORMULA_TEXT_HIDDEN.get():
+        return HIDDEN_FORMULA_TEXT
+    if lib == "formula_functions":
+        fn = FormulaFunction.from_dict(data)
+        return f"`{fn.signature()}` → `{_clip(_one_line(fn.body), 80)}`"
+    if lib in _TEXT_DEFINITIONS or now is not None:
+        text = _sync_change(lib, name, None if lib in _TEXT_DEFINITIONS
+                            else data, _definition_object(
+                                lib, data if lib in _TEXT_DEFINITIONS
+                                else now))
+        return re.sub(r"^\s*`[^`]*`: ", "", text)
+    return "`" + _clip(json.dumps({k: v for k, v in data.items()
+                                   if v not in (None, "", [], {}, 0, False)},
+                                  ensure_ascii=False), 120) + "`"
+
+
+def _one_line(text: str) -> str:
+    return " ⏎ ".join(str(text).split("\n"))
+
+
+def _definition_object(lib: str, data: Any) -> Any:
+    """A definition's stored data as the match's library holds it."""
+    if lib == "formula_functions":
+        return FormulaFunction.from_dict(data)
+    if lib == "tile_templates":
+        return SpecialTileTemplate.from_dict(data)
+    if lib == "zone_definitions":
+        return normalize_zone_def(data)
+    if lib == "watchers":
+        return watcher_definition(data)
+    return jcopy(data)
+
+
+def _definition_version(log: DefinitionLog, home: str, lib: str, name: str,
+                        now: Dict[str, Any], words: List[str], limit: int,
+                        usage: str) -> Tuple[List[Dict[str, Any]], int]:
+    """(the kept versions of `name`, newest first; the number typed or 0)."""
+    _check_tail(words, 1, (), usage)
+    kind = DEFINITION_KINDS[lib]
+    found = log.versions(home, lib, name)
+    n = _parse_count(words[0], usage) if words else 0
+    if not found:
+        known = log.names(home, lib)
+        near = near_names(name, known + list(now), 60)
+        if name not in now:
+            raise NotFound(
+                f"No {kind} `{name}`, and no earlier version of one."
+                + (" Did you mean " + ", ".join(f"`{x}`" for x in near[:3])
+                   + "?" if near else ""))
+        raise NotFound(
+            f"No earlier version of {kind} `{name}` is kept"
+            + (" (the rule definition_history_limit is 0)." if limit <= 0
+               else ": it hasn't changed since it was made."))
+    if n > len(found):
+        raise NotFound(f"Only {len(found)} earlier version(s) of {kind} "
+                       f"`{name}` are kept.")
+    return found, n
+
+
+def _definition_history_text(log: DefinitionLog, home: str, lib: str,
+                             name: str, now: Dict[str, Any],
+                             words: List[str], limit: int, cmd: str) -> str:
+    """`<cmd> history <name> [<n>]`: the versions, or one beside the
+    definition as it stands. `now`: name -> data of the library."""
+    kind = DEFINITION_KINDS[lib]
+    found, n = _definition_version(log, home, lib, name, now, words, limit,
+                                   f"{cmd} history <name> [<n>]")
+    where = f"{home} {name}" if home else name
+    text = lib in _TEXT_DEFINITIONS
+
+    def when(e: Dict[str, Any]) -> str:
+        return (f"until {e['at']}, {e.get('how', 'changed')}"
+                + (f" by {e['by']}" if e.get("by") else "")
+                + (f" # {e['why']}" if e.get("why") else ""))
+    if n:
+        e = found[n - 1]
+        if name not in now:
+            than = f"**Now:** {kind} `{name}` is removed."
+        elif text:
+            than = "**Now:**\n" + _definition_text(lib, now[name])
+        else:
+            than = ("**Then → now:** "
+                    + _definition_line(lib, name, e["data"], now[name]))
+        return "\n".join([
+            f"**{kind} `{name}`, version {n}** ({when(e)}):",
+            _definition_text(lib, e["data"]), than,
+            f"`{cmd} revert {where} {n}` brings version {n} back."])
+    lines = [f"**{kind} `{name}`**: {len(found)} earlier version(s), newest "
+             f"first" + ("; it is removed now." if name not in now else
+                         "." if text else
+                         ", each with what differs (then → now).")]
+    lines += [f"{i}. {_definition_line(lib, name, e['data'], now.get(name))}"
+              f" ({when(e)})" for i, e in enumerate(found, 1)]
+    lines.append(f"`{cmd} history {where} <n>` prints one in full, "
+                 f"`{cmd} revert {where} [<n>]` brings one back.")
+    return "\n".join(lines)
+
+
+async def _match_def_history(ctx: ReplyContext, m: Match, args: List[str],
+                             lib: str, cmd: str) -> Any:
+    """`!func history|revert <name> [<n>]` and its twins on a match."""
+    action = args[0].lower()
+    if len(args) < 2:
+        raise VTTError(f"Usage: `{cmd} {action} <name> [<n>]`.")
+    name, words = args[1], args[2:]
+    now = {n: r["data"] for n, r in _match_definitions(m)[lib].items()}
+    log = m.history.definitions
+    limit = int(m.rules.get("definition_history_limit", 10))
+    if action == "history":
+        return await ctx.send(_definition_history_text(
+            log, "", lib, name, now, words, limit, cmd))
+    kind = {"macros": "macro", "formula_functions": "func"}.get(lib)
+    if kind is not None:
+        _check_owner(m, kind, name, ctx)
+    found, n = _definition_version(log, "", lib, name, now, words, limit,
+                                   f"{cmd} revert <name> [<n>]")
+    e = found[(n or 1) - 1]
+    if (jstate := _JOURNAL_AS_STATE.get()) is not None:
+        jstate[0] = True    # a replay keeps no versions from before it
+    hook_log = _store_definition(m, lib, name,
+                                 _definition_object(lib, e["data"]),
+                                 e.get("author"))
+    return await ctx.send("\n".join(
+        [_reverted_line(lib, name, e, n or 1, now.get(name))] + hook_log))
+
+
+def _reverted_line(lib: str, name: str, e: Dict[str, Any], n: int,
+                   was: Any) -> str:
+    kind = DEFINITION_KINDS[lib]
+    if was is None:
+        return (f"↩️ Brought back {kind} `{name}`, version {n}: "
+                + _definition_line(lib, name, e["data"]))
+    return (f"↩️ {kind.capitalize()} `{name}` is version {n} again: "
+            + (f"{_definition_line(lib, name, e['data'])}; it was "
+               f"{_definition_line(lib, name, was)}"
+               if lib in _TEXT_DEFINITIONS else
+               _definition_line(lib, name, was, e["data"])) + ".")
+
+
+async def _system_def_history(ctx: ReplyContext, mgr: MatchManager,
+                              args: List[str], lib: str) -> Any:
+    """`!system <func|status|...> history|revert <system> <name> [<n>]`."""
+    sub, action = args[0].lower(), args[1].lower()
+    if len(args) < 4:
+        raise VTTError(f"Usage: `!system {sub} {action} <system> <name> "
+                       f"[<n>]`.")
+    s, name, words = mgr.get_system(args[2]), args[3], args[4:]
+    now = mgr.system_library(s, lib)
+    cmd = f"!system {sub}"
+    limit = int(mgr.system_value(s, "definition_history_limit"))
+    if action == "history":
+        return await ctx.send(_definition_history_text(
+            mgr.definition_log, s.name, lib, name, now, words, limit, cmd))
+    found, n = _definition_version(
+        mgr.definition_log, s.name, lib, name, now, words, limit,
+        f"{cmd} revert <system> <name> [<n>]")
+    e, was = found[(n or 1) - 1], jcopy(now.get(name))
+    now[name] = jcopy(e["data"])
+    mgr.system_library_write(s, lib, now)
+    return await ctx.send(
+        _reverted_line(lib, name, e, n or 1, was)
+        + f"\nNew matches of `{s.name}` get it; live ones with `!match sync`.")
 
 
 def _sync_change(lib_name: str, name: str, old: Any, new: Any) -> str:
@@ -22228,6 +22568,7 @@ registry.annotate_sub(
     "system", "tile",
     usage=(
         "!system tile <list <system> | info <system> <name> | "
+        "history <system> <name> [<n>] | revert <system> <name> [<n>] | "
         "new <system> <name> | data <system> <name> <path> <value> | "
         + "".join(f"{k} <system> <name> {u} | "
                   for k, u in _TILE_DEF_SHORT_USAGE.items()) +
@@ -22261,6 +22602,7 @@ registry.annotate_sub(
     "system", "func",
     usage=(
         "!system func <list <system> | info <system> <name> | "
+        "history <system> <name> [<n>] | revert <system> <name> [<n>] | "
         "def <system> <name> <params> <body ...> | "
         "describe <system> <name> [<text ...> | -] | "
         "remove <system> <name> [confirm] | "
@@ -22282,6 +22624,7 @@ registry.annotate_sub(
     "system", "zone",
     usage=(
         "!system zone <list <system> | info <system> <name> | "
+        "history <system> <name> [<n>] | revert <system> <name> [<n>] | "
         "new <system> <name> | data <system> <name> <path> <value> | "
         "describe <system> <name> [<text ...> | -] | "
         "unset_data <system> <name> <path> | "
@@ -22334,6 +22677,7 @@ registry.annotate_sub(
     "system", "status",
     usage=(
         "!system status <list <system> | info <system> <name> | "
+        "history <system> <name> [<n>] | revert <system> <name> [<n>] | "
         "def <system> <name> | "
         "rename <system> <name> <new_name> [templates=yes] | "
         "copy <system> <name> <new_name> | "
@@ -22417,7 +22761,9 @@ registry.annotate_sub(
 registry.annotate_sub(
     "system", "watch",
     usage=("!system watch <list <system> | show <system> <name> | "
-           "info <system> <name> | add <system> <name> <condition> <effect> "
+           "info <system> <name> | history <system> <name> [<n>] | "
+           "revert <system> <name> [<n>] | "
+           "add <system> <name> <condition> <effect> "
            "[once | once_each] [each] [tag=<filter>] | "
            "describe <system> <name> [<text ...> | -] | "
            "remove <system> <name> [confirm] | "
@@ -22441,7 +22787,11 @@ for _sub, _write, _what, _gram in (
         "system", _sub,
         usage=(
             f"!system {_sub} <list <system> | info <system> <name> | "
-            f"show <system> <name> | {_write} | "
+            f"show <system> <name> | "
+            + ("history <system> <name> [<n>] | "
+               "revert <system> <name> [<n>] | " if _sub != "selector"
+               else "") +
+            f"{_write} | "
             f"describe <system> <name> [<text ...> | -] | "
             f"rename <system> <name> <new_name> [templates=yes] | "
             f"copy <system> <name> <new_name> | "
@@ -37111,6 +37461,9 @@ async def tile_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             title, body = registry.help_for(["tile", "def"])
             return await ctx.send(f"**{title}**\n{body}")
         dsub = args[1].lower()
+        if dsub in _DEF_HISTORY:
+            return await _match_def_history(ctx, m, args[1:],
+                                            "tile_templates", "!tile def")
 
         if dsub in _GRANT_SUBS:
             # !tile def grant <name> <status> ... (#290)
@@ -38003,6 +38356,7 @@ registry.annotate_sub(
         "!tile def info <name> | "
         "!tile def copy <name> <new_name> | "
         "!tile def rename <name> <new_name> [templates=yes] | "
+        "!tile def history <name> [<n>] | !tile def revert <name> [<n>] | "
         "!tile def tags <name> <tag ...> | "
         "!tile def looks <name> [<json> | -] | "
         "!tile def variants <name> [<sprite ...> | -] | "
@@ -39933,6 +40287,9 @@ async def _zone_def_cmd(ctx: ReplyContext, args: List[str], m: Match):
         title, body = registry.help_for(["zone", "def"])
         return await ctx.send(f"**{title}**\n{body}")
     dsub = args[1].lower()
+    if dsub in _DEF_HISTORY:
+        return await _match_def_history(ctx, m, args[1:],
+                                        "zone_definitions", "!zone def")
     if dsub == "list":
         _check_tail(args, 2, (), "!zone def list")
         if not m.zone_definitions:
@@ -41789,6 +42146,9 @@ async def status_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"**{title}**\n{body}")
     m = active_match(mgr, ctx)
     sub = args[0].lower()
+    if sub in _DEF_HISTORY:
+        return await _match_def_history(ctx, m, args, "status_definitions",
+                                        "!status")
 
     reply = await _status_def_sub(ctx, args, m, "!status {sub}",
                                   _match_program_check(m))
@@ -42719,6 +43079,9 @@ async def func_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"**{title}**\n{body}")
     m = active_match(mgr, ctx)
     sub = args[0].lower()
+    if sub in _DEF_HISTORY:
+        return await _match_def_history(ctx, m, args, "formula_functions",
+                                        "!func")
 
     # ---- def <name> <params> <body> ----
     # params is one token: comma-separated identifiers, or one of
@@ -43011,6 +43374,7 @@ _ZONE_DEF_USAGE = (
     "!zone def grant_condition <name> [<formula ...>] | "
     "!zone def grant_bodies <name> <root|all|-> | "
     "!zone def rename <name> <new_name> [templates=yes] | "
+    "!zone def history <name> [<n>] | !zone def revert <name> [<n>] | "
     "!zone def copy <name> <new_name> | "
     "!zone def remove <name> [confirm] | "
     "!zone def list | !zone def info <name>"
@@ -46211,6 +46575,8 @@ async def macro_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"**{title}**\n{body}")
     m = active_match(mgr, ctx)
     sub = args[0].lower()
+    if sub in _DEF_HISTORY:
+        return await _match_def_history(ctx, m, args, "macros", "!macro")
 
     if sub in ("rename", "copy"):
         if await return_help_if_not_enough_args(ctx, args, 3, "macro", sub):
@@ -46692,6 +47058,8 @@ async def table_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"**{title}**\n{body}")
     m = active_match(mgr, ctx)
     sub = args[0].lower()
+    if sub in _DEF_HISTORY:
+        return await _match_def_history(ctx, m, args, "tables", "!table")
 
     if sub == "rename":
         if await return_help_if_not_enough_args(ctx, args, 3, "table", "rename"):
@@ -46866,6 +47234,26 @@ for _subs, _usage in (
     registry.annotate_sub('watch', *_subs, usage=_usage)
 
 
+# Earlier versions of definitions (#734), on every library that keeps them.
+for _root, _what in (("func", "formula function"), ("status", "status"),
+                     ("table", "table"), ("macro", "macro"),
+                     ("watch", "watcher")):
+    registry.annotate_sub(
+        _root, "history", usage=f"!{_root} history <name> [<n>]",
+        desc=(f"The earlier versions of a {_what}, newest first, each with "
+              f"the edit that replaced it, who made it and when; with a "
+              f"number, that version in full beside the definition as it "
+              f"stands. A command that changes or removes one keeps the "
+              f"version it replaced (an undo too), up to "
+              f"definition_history_limit."))
+    registry.annotate_sub(
+        _root, "revert", usage=f"!{_root} revert <name> [<n>]",
+        desc=(f"Bring back an earlier version of a {_what} (`!{_root} "
+              f"history <name>` numbers them; the newest one without a "
+              f"number), a removed one too. The version it replaces is kept "
+              f"in its place; an undo step."))
+
+
 def _watch_options(words: List[str]) -> Tuple[Dict[str, Any], Optional[str]]:
     """The options after a watcher's condition and effect (`!watch add`,
     `!system watch add`): once / once_each / each / tag=<filter>. Returns
@@ -46964,6 +47352,8 @@ async def watch_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         return await ctx.send(f"**{title}**\n{body}")
     m = active_match(mgr, ctx)
     sub = args[0].lower()
+    if sub in _DEF_HISTORY:
+        return await _match_def_history(ctx, m, args, "watchers", "!watch")
 
     if sub == "add":
         if await return_help_if_not_enough_args(ctx, args, 4, "watch", "add"):

@@ -620,6 +620,137 @@ def _state_active_id(state: Dict[str, Any], match: "Match") -> Optional[str]:
     return None
 
 
+# The libraries a match and a system keep earlier versions of (#734,
+# `!func history`): the attribute both hold them in -> what one is called.
+DEFINITION_KINDS: Dict[str, str] = {
+    "formula_functions": "function", "status_definitions": "status",
+    "zone_definitions": "zone definition", "tables": "table",
+    "macros": "macro", "watchers": "watcher",
+    "tile_templates": "tile template"}
+
+
+class DefinitionLog(list):
+    """Earlier versions of definitions, oldest first (#734): one entry is a
+    version another replaced, {"kind", "name", "data" (as the library stores
+    it), "by" and "at" (who replaced it, when), "how" (changed | removed),
+    "why" (a typed reason), "author" (the player who wrote it), "home" (the
+    system it was on, none on a match)}. An entry is never changed in place."""
+
+    _text: Optional[str] = None
+
+    def text(self) -> str:
+        """The list as storage writes it (built again after a change)."""
+        if self._text is None:
+            self._text = json.dumps(list(self), ensure_ascii=False)
+        return self._text
+
+    def _put(self, entries: List[Dict[str, Any]]) -> None:
+        self[:] = entries
+        self._text = None
+
+    def versions(self, home: str, kind: str, name: str
+                 ) -> List[Dict[str, Any]]:
+        """The kept versions of one definition, newest first."""
+        return [e for e in reversed(self) if e.get("name") == name
+                and e.get("kind") == kind and e.get("home", "") == home]
+
+    def names(self, home: str, kind: str) -> List[str]:
+        return list(dict.fromkeys(
+            e["name"] for e in reversed(self)
+            if e.get("kind") == kind and e.get("home", "") == home))
+
+    def follow_home(self, old: str, new: Optional[str]) -> None:
+        """A system was renamed (`new`), or is gone (None)."""
+        if any(e.get("home", "") == old for e in self):
+            self._put([{**e, "home": new} if e.get("home", "") == old else e
+                       for e in self
+                       if new is not None or e.get("home", "") != old])
+
+    def record(self, was: Dict[str, Dict[str, Any]],
+               now: Dict[str, Dict[str, Any]], meta: Dict[str, Any],
+               limit: int, total: int, home: str = "") -> None:
+        """Keep what a command replaced or removed: `was` and `now` are kind
+        -> name -> {"data", "author"} before and after it. A name gone beside
+        one come with the same definition (its own name in it aside) was
+        renamed: its versions go along. At most `limit` versions of one
+        definition stay and `total` in all, the newest; one that equals the
+        definition as it stands isn't kept."""
+        entries, touched = list(self), set()
+        if limit <= 0 or total <= 0:
+            left = [e for e in entries if e.get("home", "") != home]
+            if len(left) != len(entries):
+                self._put(left)
+            return
+        for kind, old in was.items():
+            new = now.get(kind) or {}
+            moved = _renamed_definitions(old, new)
+            if moved:
+                entries = [{**e, "name": moved[e["name"]]}
+                           if e.get("kind") == kind and e["name"] in moved
+                           and e.get("home", "") == home else e
+                           for e in entries]
+                touched |= {(kind, b) for b in moved.values()}
+            # One made again may equal a version kept of it.
+            touched |= {(kind, n) for n in new if n not in old}
+            for name, rec in old.items():
+                if name in moved or (name in new and _logic.same_value(
+                        rec["data"], new[name]["data"])):
+                    continue
+                entries.append({
+                    "kind": kind, "name": name, "data": rec["data"],
+                    "how": "changed" if name in new else "removed", **meta,
+                    **({"author": rec["author"]} if rec.get("author")
+                       else {}), **({"home": home} if home else {})})
+                touched.add((kind, name))
+        if not touched:
+            return
+        kept: List[Dict[str, Any]] = []
+        seen: Dict[Tuple[str, str], List[Any]] = {}
+        for e in reversed(entries):
+            at = (e.get("kind"), e.get("name"))
+            if e.get("home", "") == home and at in touched:
+                had = seen.setdefault(at, [])
+                cur = (now.get(at[0]) or {}).get(at[1])
+                if len(had) >= limit or any(
+                        _logic.same_value(e["data"], x) for x in had
+                        + ([cur["data"]] if cur is not None else [])):
+                    continue
+                had.append(e["data"])
+            kept.append(e)
+        kept.reverse()
+        spare = sum(1 for e in kept if e.get("home", "") == home) - total
+        if spare > 0:
+            rest = []
+            for e in kept:
+                if spare > 0 and e.get("home", "") == home:
+                    spare -= 1
+                    continue
+                rest.append(e)
+            kept = rest
+        self._put(kept)
+
+
+def _renamed_definitions(old: Dict[str, Any], new: Dict[str, Any]
+                         ) -> Dict[str, str]:
+    """Old name -> new name of the definitions one step renamed."""
+    gone = [n for n in old if n not in new]
+    come = [n for n in new if n not in old]
+    if not gone or not come or len(gone) * len(come) > 400:
+        return {}
+    texts = {b: json.dumps(new[b]["data"], sort_keys=True, default=str)
+             for b in come}
+    out: Dict[str, str] = {}
+    for a in gone:
+        text = json.dumps(old[a]["data"], sort_keys=True, default=str)
+        word = re.compile(rf"(?<![\w-]){re.escape(a)}(?![\w-])")
+        for b in come:
+            if b not in out.values() and \
+                    word.sub(lambda _m, b=b: b, text) == texts[b]:
+                out[a] = b
+                break
+    return out
+
+
 @dataclass
 class MatchHistory:
     """The save store for one match.
@@ -662,6 +793,15 @@ class MatchHistory:
     # build on (the oldest of a chain): kept, unlisted, until no diff needs
     # them, so a prune at the head of a chain writes no new full state.
     hidden_bases: List[Snapshot] = field(default_factory=list)
+
+    # Earlier versions of the match's definitions (#734). An undo adds to
+    # them (the version it took back), so they stand beside the snapshots.
+    definitions: "DefinitionLog" = field(
+        default_factory=lambda: DefinitionLog())
+    # The definitions as the last command left them (note_definitions), what
+    # the next one's are compared with. Runtime-only.
+    _defs_seen: Optional[Dict[str, Dict[str, Any]]] = field(
+        default=None, repr=False, compare=False)
 
     # The newest autosave's state, (sequence, state), kept in memory so the
     # next autosave's diff needs no read back (runtime-only).
@@ -1251,6 +1391,8 @@ class MatchHistory:
             "manual_saves": {n: s.to_dict() for n, s in self.manual_saves.items()},
             "_seq": self._seq,
             "_turn_index": self._turn_index,
+            **({"definitions": list(self.definitions)}
+               if self.definitions else {}),
         }
 
     @staticmethod
@@ -1266,4 +1408,5 @@ class MatchHistory:
             h._adopt(x)
         h._seq = int(d.get("_seq", 0))
         h._turn_index = int(d.get("_turn_index", 0))
+        h.definitions = DefinitionLog(d.get("definitions") or [])
         return h

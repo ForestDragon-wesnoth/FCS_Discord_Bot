@@ -15,9 +15,15 @@ Layout under the data root (default `data/` next to the code):
         workspace.json          channel pointers, default system, per-channel
                                 system defaults
         systems.json            the server's game systems
+        system_history.json, audit.json, definition_history.json
+                                the `!system undo` steps, the `!server audit`
+                                log, earlier versions of the systems'
+                                definitions (`!system func history`, ...)
         matches/<id>.json       one per match (Match.to_dict without history)
         matches/<id>/history/   that match's undo history: index.json (the
-                                snapshots' metadata) + <sequence>.json each
+                                snapshots' metadata) + <sequence>.json each,
+                                and definitions.json (earlier versions of its
+                                definitions, `!func history`, ...)
         saves/                  `!store save`, `!history export`, `!run` files
         sprites/                the server's own sprites (searched before the
                                 shared sprites/ folder)
@@ -67,7 +73,8 @@ from logic import (GameSystem, is_file_id, Match, MatchManager,
                    check_role_perms, state_text, LOCAL_WORKSPACE,
                    check_library_folder, folder_ancestors,
                    LIBRARY_FOLDER_DEPTH, STRAY_TEMP_FILES)
-from match_history import MatchHistory, HistoryError, _now_iso
+from match_history import (DefinitionLog, MatchHistory, HistoryError,
+                           _now_iso)
 from journal import start_header
 
 MB = 1024 * 1024
@@ -108,7 +115,18 @@ BACKED_UP_LOGS = ("system_history.json", "audit.json")
 SERVER_LOGS: Dict[str, Tuple[str, str]] = {
     "syshist": ("system_history.json", "system_history"),
     "audit": ("audit.json", "audit_log"),
+    "defs": ("definition_history.json", "definition_log"),
 }
+
+
+def _log_text(log: Any) -> str:
+    """A server log as its file holds it."""
+    return log.text() if isinstance(log, DefinitionLog) else _dump(log)
+
+
+def _set_log(mgr: MatchManager, attr: str, entries: List[Any]) -> None:
+    setattr(mgr, attr, DefinitionLog(entries) if attr == "definition_log"
+            else entries)
 
 
 # A text file at the top of each Discord server's folder naming the server
@@ -951,6 +969,8 @@ class Storage:
             os.path.join(sdir, SERVER_LOGS["syshist"][0]))
         out["audit log"] = _file_size(os.path.join(sdir,
                                                    SERVER_LOGS["audit"][0]))
+        out["earlier definitions of systems"] = _file_size(
+            os.path.join(sdir, SERVER_LOGS["defs"][0]))
         return sorted(((k, v) for k, v in out.items() if v > 0),
                       key=lambda kv: (-kv[1], kv[0]))
 
@@ -1166,6 +1186,9 @@ class Storage:
                 hnote = self._load_history(mgr, m)
                 if hnote:
                     notes.append(hnote)
+                dnote = self._load_definitions(mgr, m)
+                if dnote:
+                    notes.append(dnote)
                 jnote = self._load_journal(mgr, m)
                 if jnote:
                     notes.append(jnote)
@@ -1174,7 +1197,7 @@ class Storage:
                                  if mid in mgr.matches}
         # The `!system undo` steps and the `!server audit` log.
         for _k, (fname, attr) in SERVER_LOGS.items():
-            setattr(mgr, attr, [])
+            _set_log(mgr, attr, [])
             path = os.path.join(sdir, fname)
             if os.path.exists(path):
                 try:
@@ -1182,7 +1205,7 @@ class Storage:
                     if not isinstance(raw, list) or not all(
                             isinstance(e, dict) for e in raw):
                         raise ValueError("not a list of entries")
-                    setattr(mgr, attr, raw)
+                    _set_log(mgr, attr, raw)
                 except Exception as ex:  # noqa: BLE001
                     notes.append(self._quarantine(key, path,
                                                   type(ex).__name__))
@@ -1351,6 +1374,27 @@ class Storage:
                 print(f"[storage] {mgr.guild_key}/{m.id}: {note}")
         return m, backup
 
+    def _defs_file(self, key: str, mid: str) -> str:
+        return os.path.join(self._history_dir(key, mid), "definitions.json")
+
+    def _load_definitions(self, mgr: MatchManager, m: Match
+                          ) -> Optional[str]:
+        """The earlier versions of `m`'s definitions (#734), beside its
+        undo history."""
+        path = self._defs_file(mgr.guild_key, m.id)
+        if not os.path.exists(path):
+            return None
+        try:
+            raw = self._read_json(path)
+            if not isinstance(raw, list) or not all(
+                    isinstance(e, dict) and {"kind", "name", "data"} <= set(e)
+                    for e in raw):
+                raise ValueError("not a list of versions")
+            m.history.definitions = DefinitionLog(raw)
+        except Exception as ex:  # noqa: BLE001
+            return self._quarantine(mgr.guild_key, path, type(ex).__name__)
+        return None
+
     def _load_history(self, mgr: MatchManager, m: Match) -> Optional[str]:
         key = mgr.guild_key
         hdir = self._history_dir(key, m.id)
@@ -1389,7 +1433,7 @@ class Storage:
     def _blank_written() -> Dict[str, Any]:
         return {"workspace": None, "systems": None, "matches": {},
                 "index": {}, "seqs": {}, "hist": {},
-                "syshist": None, "audit": None}
+                "defs_of": {}, "syshist": None, "audit": None, "defs": None}
 
     @staticmethod
     def _workspace_dict(mgr: MatchManager) -> Dict[str, Any]:
@@ -1413,7 +1457,7 @@ class Storage:
         sdir = self.server_dir(mgr.guild_key)
 
         def there(fname: str, value: Any) -> Optional[str]:
-            return _dump(value) if os.path.exists(
+            return _log_text(value) if os.path.exists(
                 os.path.join(sdir, fname)) else None
         w["workspace"] = there("workspace.json", self._workspace_dict(mgr))
         w["systems"] = there("systems.json", self._systems_dict(mgr))
@@ -1424,6 +1468,10 @@ class Storage:
         w["index"] = {}
         w["seqs"] = {}
         w["hist"] = {}
+        w["defs_of"] = {
+            mid: m.history.definitions.text()
+            for mid, m in mgr.matches.items() if os.path.exists(
+                self._defs_file(mgr.guild_key, mid))}
         self._trim_before[mgr.guild_key] = {
             mid: bool(m.rules.get("storage_trim_autosaves", True))
             for mid, m in mgr.matches.items()}
@@ -1453,11 +1501,12 @@ class Storage:
         after = {"workspace": w["workspace"], "systems": w["systems"],
                  "matches": dict(w["matches"]), "index": dict(w["index"]),
                  "seqs": {k: dict(v) for k, v in w["seqs"].items()},
-                 "hist": dict(w["hist"])}
+                 "hist": dict(w["hist"]),
+                 "defs_of": dict(w.get("defs_of") or {})}
         unsure = self._unsure.get(key) or set()
         for k, (fname, attr) in SERVER_LOGS.items():
             after[k] = w.get(k)
-            text = _dump(getattr(mgr, attr))
+            text = _log_text(getattr(mgr, attr))
             path = os.path.join(sdir, fname)
             if text != w.get(k) or path in unsure:
                 plan[path] = text
@@ -1519,6 +1568,16 @@ class Storage:
                     plan[path] = itext
                     after["index"][mid] = itext
                 after["seqs"][mid] = seqs
+                # Earlier versions of its definitions (#734).
+                path = self._defs_file(key, mid)
+                dtext = (h.definitions.text() if h.definitions else None)
+                if dtext != after["defs_of"].get(mid) or (
+                        path in unsure and dtext is not None):
+                    plan[path] = dtext
+                    if dtext is None:
+                        after["defs_of"].pop(mid, None)
+                    else:
+                        after["defs_of"][mid] = dtext
             elif mid in w["index"]:
                 # persist_undo_history was switched off: drop the files, after
                 # reading back the states they hold (a persisted snapshot
@@ -1537,11 +1596,12 @@ class Storage:
                 plan[self._history_dir(key, mid)] = None
                 after["index"].pop(mid, None)
                 after["seqs"].pop(mid, None)
+                after["defs_of"].pop(mid, None)
         for mid in list(w["matches"]):
             if mid not in mgr.matches:
                 plan[self._match_file(key, mid)] = None
                 plan[os.path.join(sdir, "matches", mid)] = None
-                for d in ("matches", "index", "seqs", "hist"):
+                for d in ("matches", "index", "seqs", "hist", "defs_of"):
                     after[d].pop(mid, None)
         # A match only a failed commit wrote, gone since (rolled back).
         for path in unsure:
@@ -1938,7 +1998,7 @@ class Storage:
                            for n, d in json.loads(w["systems"]).items()}
         for k, (_f, attr) in SERVER_LOGS.items():
             if w.get(k) is not None:
-                setattr(mgr, attr, json.loads(w[k]))
+                _set_log(mgr, attr, json.loads(w[k]))
         if w["workspace"] is not None:
             ws = json.loads(w["workspace"])
             mgr.active_by_channel = dict(ws.get("active_by_channel") or {})
@@ -1964,6 +2024,8 @@ class Storage:
                 m.history = MatchHistory.from_index(
                     json.loads(itext),
                     lambda seq, k=key, i=mid: self._snap_file(k, i, seq))
+                m.history.definitions = DefinitionLog(json.loads(
+                    (w.get("defs_of") or {}).get(mid) or "[]"))
             elif mid in w["hist"]:
                 seq, turn = w["hist"][mid]
                 h = m.history
@@ -1973,6 +2035,7 @@ class Storage:
                              if s.sequence > seq]:
                     del h.manual_saves[name]
                 h._seq, h._turn_index = seq, turn
+                h._defs_seen = None     # as they are now, not as refused
 
     # ---- command journals (journal.py) -----------------------------------
     def _truncate_journal(self, mgr: MatchManager, m: Match) -> None:
