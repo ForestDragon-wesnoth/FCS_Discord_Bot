@@ -74830,3 +74830,223 @@ its turn start running twice. The reply leaves out where a hidden unit
 stands. A charm comes back with its team only while its source is here;
 what a zone holds follows where the unit stands.
 HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1864 — What a unit walked this turn (#397): a 2x2 horse's charge deals more per cell, a push and a teleport stay apart, its rider was carried, undo and a restart keep the count, a wrong kind is refused
+--------------------------------------------------------------------------------
+!match new sc1864 Charge 20 10
+!match use sc1864
+!ent add horse Horse 30 2 4 9 footprint_w=2 footprint_h=2 team=blue
+!ent set_var horse slots.saddle {"capacity": 1, "region": "front"}
+!ent add ann Ann 10 1 1 5 team=blue
+!mount ann horse saddle
+!ent add orc Orc 40 10 4 1 team=red
+!ent set_var horse actions.charge.target entity
+!ent set_var horse actions.charge.body "deal_damage(target, 5 + min(5, cells_moved(self)))"
+!turn next
+!assert "cells_moved('horse') == 0 and turn_start_cell('horse') == [2, 4]"
+!ent move horse 4 right
+!assert "cells_moved('horse') == 4 and distance(turn_start_cell('horse'), 'horse') == 4"
+!action horse charge orc
+?? takes 9 damage
+!ent push horse left 1
+!assert "cells_moved('horse') == 4 and cells_moved('horse', 'push') == 1 and cells_moved('horse', 'all') == 5"
+!assert "cells_moved('ann') == 0 and cells_moved('ann', 'carried') == 5 and cells_moved('ann', ['walk', 'carried']) == 5"
+!ent tp horse 2 4
+!assert "cells_moved('horse', 'tp') == 3 and distance(turn_start_cell('horse'), 'horse') == 0"
+!undo command 2
+!assert "cells_moved('horse') == 4 and cells_moved('horse', 'all') == 4"
+!as restart
+!assert "cells_moved('horse') == 4 and turn_start_cell('horse') == [2, 4]"
+!eval cells_moved('horse', 'jump')
+?? 'jump' is no move kind; they are walk, push, pull, tp, swap, map, mount, dismount, carried, or all
+!ent set_var orc note $(cells_moved('horse'))
+!assert "entity[orc].note == 4"
+!turn next
+!assert "cells_moved('horse') == 4"
+!turn next
+!turn next
+!turn next
+
+Expected: `cells_moved(eid)` counts the cells a unit walked since its own
+latest turn began, `turn_start_cell(eid)` is where it stood then. A push,
+a teleport and riding count only when `kinds=` names them.
+
+SCENARIO 1865 — A unit moved to another map: its hooks read move_kind `map` and the count starts there; riders in a howdah on the beast's back meet the zones it walks into
+--------------------------------------------------------------------------------
+!match new sc1865 Beast 16 8
+!match use sc1865
+!ent add beast Beast 60 2 3 9 footprint_w=3 footprint_h=3
+!part add beast howdah Howdah 10 10
+!ent set_var howdah slots.seat {"capacity": 1, "region": [0, 0, 1, 1]}
+!ent add bob Bob 10 1 1 1
+!mount bob howdah seat
+!zone new fire rect 7 1 16 8
+!zone hook fire on_enter "say(self + ' enters by ' + move_kind)"
+!zone hook fire on_stop "say(self + ' stops')"
+!turn next
+!ent move beast 5 right
+?? beast enters by walk
+?? bob enters by carried
+?? bob stops
+!assert "cells_moved('bob', 'carried') == 5 and cells_moved('howdah') == 5"
+!passive add beast told on_entity_moved "say('moved by ' + move_kind)"
+!map add cave 10 8
+!ent tp beast 2 2 map=cave
+?? moved by map
+!assert "cells_moved('beast', 'map') == 1 and cells_moved('beast', 'tp') == 0"
+!assert "turn_start_cell('beast') == [2, 3, 'main']"
+
+Expected: a rider seated on a body part stands on the ground the body
+walks over and gets its zones' hooks, as a rider in the body's own seat
+does.
+
+SCENARIO 1866 — The event log in formulas (#663): first blood and a kill count read in the hooks of the death itself, teams at that moment, damage summed, a list of types and units, a body part's own events
+--------------------------------------------------------------------------------
+!match new sc1866 Ledger 14 8
+!match use sc1866
+!system set default event_log_events "death,damage,healing,hp_change,action_used,part_destroyed,status_added,spawn"
+!ent add hero Hero 40 1 1 9 team=blue
+!ent add orc Orc 10 5 5 5 team=red
+!ent add imp Imp 6 6 5 4 team=red
+!ent add ogre Ogre 40 8 3 3 team=red footprint_w=2 footprint_h=2
+!part add ogre arm Arm 6 6
+!gpassive add blood on_death "if event_count('death', 'ever') == 1: say(fmt('First blood: {v}', v=self))"
+!passive add hero streak on_kill "say(fmt('{n} kills this turn', n=event_count('death', 'own_turn', by=self)))"
+!ent set_var hero actions.sweep.target none
+!ent set_var hero actions.sweep.body "for t in each(['orc', 'imp']):\n    deal_damage(t, 8)"
+!turn next
+!action hero sweep
+?? Imp** (`imp`) died (Hero's sweep)
+?? First blood: imp
+?? 1 kills this turn
+!eval "deal_damage('orc', 8, attacker='hero')"
+?! First blood
+?? 2 kills this turn
+!log 1
+?? Orc (`orc`) died at (5,5), killed by Hero.
+!assert "event_count('death', 'round', team='red') == 2 and event_count('death', 'round', team='blue') == 0 and event_count('death', by_team='blue') == 2"
+!eval "sum(map_with(events('damage', 'turn', by='hero'), lambda e: e['amount']))"
+?? = `16`
+!assert "events('damage', 'ever', unit='imp')[0]['surplus'] == 2 and events('death', 'ever')[-1]['by_name'] == 'Hero'"
+!ent set_var ogre team blue
+!assert "event_count('spawn', 'ever', team='red') == 4 and event_count('spawn', 'ever', team='blue') == 1"
+!eval "deal_damage('arm', 6, attacker='hero')"
+!assert "event_count('part_destroyed', 'turn', unit='arm', by='hero') == 1 and event_count(['damage', 'death'], 'ever', unit=['ogre', 'arm']) == 1"
+!assert "event_count('action_used', 'own_turn', by='hero') == 1"
+!turn next
+!assert "event_count('death', 'turn') == 0 and event_count('death') == 2 and event_count('death', turns_elapsed() - 1) == 2"
+!undo command 4
+!assert "event_count('part_destroyed', 'ever') == 0"
+
+Expected: `events()` lists what the log recorded and `event_count()`
+counts it; a death is in the log before its own hooks run, with who
+killed it, and each entry keeps the teams of that moment.
+
+SCENARIO 1867 — What the event log can't answer (#663): a type the rules switched off, an unknown one, `round` under ATB, entries the cap dropped, a player's `$()` where `!log` is refused
+--------------------------------------------------------------------------------
+!match new sc1867 Gaps 8 8
+!match use sc1867
+!ent add ann Ann 20 1 1 9 team=blue
+!ent add bob Bob 20 5 5 5 team=red
+!eval event_count('deaths')
+?? 'deaths' is no event type; they are death, revive, spawn
+!eval event_count('part_destroyed')
+?? this match doesn't record `part_destroyed` events; add `part_destroyed` to the event_log_events rule
+!eval event_count('death', 'week')
+?? one of own_turn, turn, round, ever, or a turn number
+!eval event_count('death', 'own_turn')
+?? no unit is `self` here; name one with unit= or by=
+!system set default event_log_retention 3
+!ent hp ann -1
+!ent hp ann -1
+!eval event_count('hp_change', 'ever')
+?! ⚠️
+!ent hp ann -1
+!ent hp ann -1
+!eval event_count('hp_change', 'ever') + event_count('hp_change', 'ever')
+?? = `6`
+?? ⚠️ event_count(...) since `ever`: entries of that time are gone; the event log keeps the newest 3 (the event_log_retention rule).
+!log clear
+!eval event_count('hp_change', 'ever')
+?! ⚠️
+!eval round(event_count('spawn', 'ever'))
+!match owner cli
+!as player zoe
+!roll $(event_count('hp_change', 'ever'))
+?? **0**
+!as host
+!system set default private_vars gold
+!as player zoe
+!roll $(event_count('hp_change', 'ever'))
+?? reads the event log, which `!log` shows only a host
+!as host
+!roll $(event_count('hp_change', 'ever'))
+?? **0**
+!system set default event_log_enabled off
+!eval events()
+?? the event log is off on this match (the event_log_enabled rule)
+
+Expected: every way the log can't know the answer is an error naming the
+rule, and a log cut short warns once per command. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1868 — Lines that turn off mirrors (#665): a mirror wall, a 2x2 unit that reflects, the map's edge, a plain wall, a zone, the number of bounces, a laser action
+--------------------------------------------------------------------------------
+!match new sc1868 Lasers 12 8
+!match use sc1868
+!tile def new mirror opaque=true reflects=true
+!tile place_area mirror rect 9 1 9 8
+!tile set 1 8 opaque true
+!assert "cells_in_bounce(2, 2, 3, 2, 12) == [[2, 2], [3, 2], [4, 2], [5, 2], [6, 2], [7, 2], [8, 2], [9, 2], [7, 2], [6, 2], [5, 2], [4, 2], [3, 2]]"
+!assert "cells_in_bounce([4, 2], [5, 3], 20) == [[4, 2], [5, 3], [6, 4], [7, 5], [8, 6], [9, 7], [8, 7], [7, 8]]"
+!assert "cells_in_bounce([4, 2], [5, 3], 20, bounces=0)[-1] == [9, 7]"
+!assert "cells_in_bounce(6, 3, 5, 4, 20, edges=True) == [[6, 3], [5, 4], [4, 5], [3, 6], [2, 7], [1, 8]]"
+!ent add gunner Gunner 20 2 4 9 team=blue
+!ent add golem Golem 50 5 4 5 team=red footprint_w=2 footprint_h=2
+!ent add orc Orc 30 3 6 4 team=red
+!assert "cells_in_bounce(2, 4, 3, 4, 20)[-1] == [1, 4] and len(cells_in_bounce(2, 4, 3, 4, 20)) == 15"
+!ent set_var golem reflects true
+!assert "cells_in_bounce(2, 4, 3, 4, 20) == [[2, 4], [3, 4], [4, 4], [5, 4], [3, 4], [2, 4], [1, 4]]"
+!assert "cells_in_bounce(5, 4, 6, 4, 4) == [[5, 4], [6, 4], [7, 4], [8, 4], [9, 4]]"
+!ent set_var gunner actions.laser.target location
+!ent set_var gunner actions.laser.body "for t in each(entities_in_cells(cells_in_bounce(entity[self].x, entity[self].y, target.x, target.y, 12, caster=self))):\n    if t != self and not var_get(t, 'reflects', False):\n        deal_damage(t, 10)"
+!action gunner laser 4 5
+?? **Orc** (`orc`) takes 10 damage
+?! Golem
+!zone new prism rect 4 1 4 3
+!zone set prism reflects true
+!assert "cells_in_bounce(2, 2, 3, 2, 6) == [[2, 2], [3, 2], [4, 2], [2, 2], [1, 2]]"
+!assert "cells_in_bounce(4, 2, 5, 2, 3)[-1] == [7, 2]"
+!eval cells_in_bounce(2, 2, 2, 2, 6)
+?? the line needs a cell to go towards
+!eval cells_in_bounce(2, 2, 3, 2, 6, bounces=-1)
+?? bounces is a whole number, 0 or more
+
+Expected: whatever has `reflects: true` turns the line on the side it
+hit; anything else that stops sight ends it. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1869 — The `bounce` shape in the area commands (#665): preview, a zone, combined shapes, Tab, its own options only
+--------------------------------------------------------------------------------
+!match new sc1869 Beams 12 8
+!match use sc1869
+!tile fill rect 9 1 9 8 reflects true
+!ent add ann Ann 20 2 2 9 team=blue
+!map preview bounce ann 3 3 14
+?? line from (2,2) towards (3,3), 14 long (1 bounce)
+?? In area: Ann (`ann`)
+!zone new beam bounce 2 2 3 3 14 bounces=2 edges=yes
+!assert "len(zone_cells('beam')) == 7 and zone_cells('beam') == shape_cells('bounce 2 2 3 3 14 bounces=2 edges=yes')"
+!tile fill bounce 2 2 3 2 20 and rect 5 1 12 8 lit true
+!assert "tile_get(5, 2, 'lit') and tile_get(9, 2, 'lit') and not tile_has(4, 2, 'lit')"
+!map preview bounce 2 2 3 3
+?? Missing the length
+!map preview bounce 2 2 3 3 9 width=2
+?? A bounce shape takes no `width=`
+!map preview bounce 2 2 3 3 9 edges=maybe
+?? `edges=` is yes or no
+?tab "!zone fill beam bounce 2 2 3 3 9 bounces=2 ed"
+?? edges=
+?tab "!map preview bou"
+?? bounce
+
+Expected: every command that takes a shape takes `bounce <x> <y> <tx>
+<ty> <length>` with `bounces=`, `edges=` and `bounce_all=`.

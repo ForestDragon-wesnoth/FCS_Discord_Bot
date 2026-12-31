@@ -1067,9 +1067,9 @@ A child system merges its entries over its parent's.
 ### event_log_retention
 
 Allowed: int, 0 or more (-1 = unlimited)  
-Default: `200`
+Default: `2000`
 
-Cap on the number of event-log entries kept. When the log exceeds this, the oldest entries are dropped. Default 200. -1 = unlimited (memory grows with the match); 0 = nothing new is recorded. A lowered cap drops the older entries when the next one is recorded.
+Cap on the number of event-log entries kept. When the log exceeds this, the oldest entries are dropped. Default 2000. -1 = unlimited (memory grows with the match); 0 = nothing new is recorded. A lowered cap drops the older entries when the next one is recorded. A formula asking events() or event_count() for a time the log no longer reaches gets a ⚠️.
 
 ### event_recursion_limit
 

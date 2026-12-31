@@ -411,6 +411,7 @@ from logic import entry_bodies as _entry_bodies
 from logic import held_arrivals as _held_arrivals
 from logic import near_whole, whole_number, DataProxy, near_names
 from logic import say_plain_text
+from logic import RULES_REGISTRY, EVENT_UNITS, EVENT_SINCE_WORDS, warn_once
 from logic import by_name as _by_name, name_key
 import player_data
 from logic import HOOK_SPENT, run_in_hook_chain
@@ -3030,7 +3031,7 @@ def _listify(v: Any) -> Any:
 # _namespace, _coord_lists), and the first parameters naming the unit whose
 # map a function without a map slot works on.
 _X_PARAMS = {"x": "y", "x1": "y1", "x2": "y2", "from_x": "from_y",
-             "origin_x": "origin_y"}
+             "tx": "ty", "origin_x": "origin_y"}
 _UNIT_REF_PARAMS = frozenset({"eid_t", "target_t", "target_token", "rider"})
 _COORD_PARAM_CACHE: Dict[Any, Optional[List[str]]] = {}
 # fname -> (code object, params) of the built-ins a namespace wraps: a
@@ -6027,6 +6028,8 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     # and the deferred turn pass (#391).
     "actions_used", "actions_used_list", "actions_used_add",
     "actions_used_remove", "count_use",
+    # A unit's moves since its own turn began (#397), the event log (#663).
+    "turn_start_cell", "cells_moved", "events", "event_count",
     "action_get", "action_set", "action_var_path",
     "end_turn", "turn_reset",
     # A passive's own data (#10).
@@ -6165,7 +6168,7 @@ _MATCH_FUNC_NAMES: Tuple[str, ...] = (
     "teams", "group_names", "entities_in_cells", "own_turns", "fits_at",
     "split_units", "format_duration", "parse_duration",
     "free_cells_near", "cells_connected", "cells_spread",
-    "corpse_cell", "corpses_within",
+    "cells_in_bounce", "corpse_cell", "corpses_within",
     "segment_cells", "cell_corners", "body_corners", "corner_lines",
     "corner_blocked", "has_los_corners",
 )
@@ -6248,12 +6251,13 @@ ARG_SAFE_MATCH_FUNCS: "frozenset[str]" = frozenset({
     "current_team", "side_units", "unit_done", "usable_actions",
     "sprite_effects_of",
     "actions_used", "actions_used_list", "action_get", "action_var_path",
+    "turn_start_cell", "cells_moved", "events", "event_count",
     "passive_get", "var_sharers",
     "reactions_used", "reactions_picked", "reactions_picked_list",
     "teams", "group_names", "entities_in_cells", "own_turns", "fits_at",
     "split_units", "format_duration", "parse_duration",
     "free_cells_near", "cells_connected", "cells_spread",
-    "corpse_cell", "corpses_within",
+    "cells_in_bounce", "corpse_cell", "corpses_within",
     "segment_cells", "cell_corners", "body_corners", "corner_lines",
     "corner_blocked", "has_los_corners",
     "exists", "is_alive", "cell_behind",
@@ -6458,7 +6462,7 @@ _MAP_CELL_RESULT_FUNCS: "frozenset[str]" = frozenset({
     "first_opaque", "raycast", "free_cell_near", "clip_cells",
     "cells_in_burst", "cells_in_line", "cells_in_cone", "cells_in_rect",
     "tiles_with_tag", "void_cells", "free_cells_near", "segment_cells",
-    "cells_connected", "cells_spread",
+    "cells_connected", "cells_spread", "cells_in_bounce",
     "shape_cells",
 })
 # Unit searches taking `tag=` (a tag filter the units' tags must match).
@@ -6664,8 +6668,9 @@ _LOOPABLE_FUNCS: "frozenset[str]" = frozenset({
     "prefab_names", "size_categories", "next_turns", "extra_turn_queue",
     "void_cells", "status_layers",
     "teams", "group_names", "entities_in_cells", "free_cells_near",
-    "cells_connected", "cells_spread",
+    "cells_connected", "cells_spread", "cells_in_bounce",
     "corpses_within", "reactions_picked_list", "actions_used_list",
+    "events",
     "range",
     "each",
     "keys",
@@ -16055,6 +16060,184 @@ class FormulaEngine:
                 raise FormulaError(str(ex))
         ns["reactions_picked_list"] = _reactions_picked_list
 
+        # ---- what a unit moved in its turn (#397) ----
+        def _turn_start_cell(eid_t: Any) -> Optional[List[Any]]:
+            """turn_start_cell(eid): the cell [x, y] unit `eid` stood on as
+            its own latest turn began (#397; before its first turn: where it
+            came onto the board), [x, y, map] when it is on another map now,
+            None when that map is gone. A body part reads its body's. The
+            straight way it came: `distance(turn_start_cell(self), self)`,
+            0 when it ends where it began."""
+            eid, e = _resolve_entity(eid_t, "turn_start_cell")
+            at = match.turn_start_of(eid)
+            return at if at is None or at[2] != e.map else at[:2]
+        ns["turn_start_cell"] = _turn_start_cell
+
+        def _cells_moved(eid_t: Any, kinds: Any = None) -> int:
+            """cells_moved(eid, kinds=None): how many cells unit `eid` walked
+            since its own latest turn began (#397), a diagonal step one
+            cell: every step it took, so a way around a corner counts whole.
+            `kinds` names other ways to move (one, or a list): `walk`
+            (the default), `push`, `pull`, `carried` (on a mount or a
+            vehicle), and the jumps `tp`, `swap`, `mount`, `dismount`, which
+            count the distance (default_distance_metric), and `map` (one);
+            `all` counts every kind. A driver's own walk moves its vehicle:
+            the vehicle walked, the driver was `carried`. A body part reads
+            its body's. "+1 damage per cell charged": `damage += min(5,
+            cells_moved(self))`."""
+            from logic import COUNTED_MOVE_KINDS
+            eid, _e = _resolve_entity(eid_t, "cells_moved")
+            names = (["walk"] if kinds is None else
+                     [kinds] if isinstance(kinds, str) else kinds)
+            if not isinstance(names, (list, tuple)) or not names:
+                raise FormulaError("cells_moved(kinds=): a move kind or a "
+                                   "list of them.")
+            if "all" in names:
+                names = COUNTED_MOVE_KINDS
+            for k in names:
+                if k not in COUNTED_MOVE_KINDS:
+                    raise FormulaError(
+                        f"cells_moved(kinds=): {k!r} is no move kind; they "
+                        f"are {', '.join(COUNTED_MOVE_KINDS)}, or all.")
+            return match.moves_of(eid, dict.fromkeys(names))
+        ns["cells_moved"] = _cells_moved
+
+        # ---- the event log (#663) ----
+        def _event_entries(fn: str, type: Any, since: Any, unit: Any,
+                           team: Any, by: Any, by_team: Any
+                           ) -> List[Dict[str, Any]]:
+            """The log entries events() / event_count() ask for."""
+            reader = _view_reader()
+            if reader is not None:
+                import vtt_commands as _vc
+                if _vc.board_read_hidden(match, reader):
+                    raise FormulaError(
+                        f"{fn}(...) reads the event log, which `!log` shows "
+                        f"only a host while the channel's view is fogged, "
+                        f"filtered or holds private vars.")
+            rules = match.rules
+            if not rules.get("event_log_enabled", True):
+                raise FormulaError(
+                    f"{fn}(...): the event log is off on this match (the "
+                    f"event_log_enabled rule).")
+            if match._event_log_cap() == 0:
+                raise FormulaError(
+                    f"{fn}(...): the event log keeps nothing on this match "
+                    f"(the event_log_retention rule is 0).")
+            known = list(RULES_REGISTRY["event_log_events"]["schema"][
+                "word_list"]) + ["custom"]
+            types: Optional[Set[str]] = None
+            if type is not None:
+                raw = type.split(",") if isinstance(type, str) else type
+                if not isinstance(raw, (list, tuple)) or not raw:
+                    raise FormulaError(
+                        f"{fn}(type=): an event type or a list of them.")
+                types = {str(t).strip() for t in raw}
+                for t in sorted(types):
+                    if t not in known:
+                        raise FormulaError(
+                            f"{fn}(type=): {t!r} is no event type; they are "
+                            f"{', '.join(known)}.")
+                    if not match._event_type_enabled(t):
+                        raise FormulaError(
+                            f"{fn}({t!r}): this match doesn't record "
+                            f"`{t}` events; add `{t}` to the "
+                            f"event_log_events rule.")
+
+            def ids(v: Any, what: str) -> Optional[Set[str]]:
+                if v is None:
+                    return None
+                one = v if isinstance(v, (list, tuple)) else [v]
+                if not all(isinstance(x, (str, int, float)) for x in one):
+                    raise FormulaError(f"{fn}({what}=): one or a list.")
+                return {str(x) for x in one}
+            units, doers = ids(unit, "unit"), ids(by, "by")
+            teams, by_teams = ids(team, "team"), ids(by_team, "by_team")
+            if isinstance(since, bool) or not (
+                    isinstance(since, int) or since in EVENT_SINCE_WORDS):
+                raise FormulaError(
+                    f"{fn}(since=): one of {', '.join(EVENT_SINCE_WORDS)}, "
+                    f"or a turn number (turns_elapsed()), not {since!r}.")
+            if since == "round" and rules.get("turn_mode") == "atb":
+                raise FormulaError(
+                    f"{fn}(since='round'): ATB has no rounds; name 'turn', "
+                    f"'own_turn' or 'ever'.")
+            point: Any = since
+            if since == "turn":
+                point = match.turns_elapsed
+            elif since == "own_turn":
+                whose = ctx.target or next(
+                    (next(iter(s)) for s in (units, doers)
+                     if s is not None and len(s) == 1), None)
+                if not whose:
+                    raise FormulaError(
+                        f"{fn}(since='own_turn'): no unit is `self` here; "
+                        f"name one with unit= or by=.")
+                point = match.own_turn_at.get(str(whose), 0)
+            found, looked, cut = match.find_events(types, point)
+            if cut and warn_once(("event_log_cut", match.id, fn, str(since),
+                                  str(type))):
+                match.surface_log([
+                    f"⚠️ {fn}(...) since `{since}`: entries of that time "
+                    f"are gone; the event log keeps the newest "
+                    f"{match._event_log_cap()} (the event_log_retention "
+                    f"rule)."])
+            out = []
+            for e in found:
+                whose_k, doer_k = EVENT_UNITS.get(
+                    str(e.get("type")), ("entity", None))
+                if ((units is None or str(e.get(whose_k, "")) in units)
+                        and (doers is None or (
+                            doer_k and str(e.get(doer_k) or "") in doers))
+                        and (teams is None or str(e.get("team", "")) in teams)
+                        and (by_teams is None
+                             or (doer_k and e.get(doer_k)
+                                 and str(e.get("by_team", "")) in by_teams))):
+                    out.append(e)
+            _loop_charge((looked + 4 * len(out)) // 20, f"{fn}()")
+            return out
+
+        def _events(type: Any = None, since: Any = "round", unit: Any = None,
+                    team: Any = None, by: Any = None,
+                    by_team: Any = None) -> List[Dict[str, Any]]:
+            """events(type=None, since='round', unit=None, team=None,
+            by=None, by_team=None): what the event log (`!log`) recorded
+            (#663), oldest first, as a list of dicts: type, round, turn
+            (turns_elapsed), unit, name, team (who it happened to), by,
+            by_name, by_team (who did it: the attacker, the giver, the killer, an
+            action's user, a status's source), player (who typed the
+            command) and the type's own fields: amount, source, taken, lost
+            and surplus of a damage or healing entry, cause, x and y of a
+            death, status, var / old / new / change, from_x ..
+            to_y of a move, action, action_path and target, message.
+            `type` is one event type, a list, or None for all; `since` is
+            `own_turn` (since the latest turn of `self` began), `turn`,
+            `round` (refused under ATB), `ever`, or a turn number. `unit`,
+            `team`, `by` and `by_team` narrow it, each one or a list; a team
+            is the one the unit was on at that moment, `''` for none. Damage
+            blue dealt this turn: `sum(map_with(events('damage', 'turn',
+            by_team='blue'), lambda e: e['amount']))`. It knows what the
+            rules event_log_enabled, event_log_events and
+            event_log_retention keep: a type switched off is an error, and a
+            log that no longer reaches back that far gives a ⚠️."""
+            return [match.event_view(e) for e in _event_entries(
+                "events", type, since, unit, team, by, by_team)]
+        ns["events"] = _events
+
+        def _event_count(type: Any = None, since: Any = "round",
+                         unit: Any = None, team: Any = None, by: Any = None,
+                         by_team: Any = None) -> int:
+            """event_count(type=None, since='round', unit=None, team=None,
+            by=None, by_team=None): how many events the event log recorded
+            (#663), narrowed as events() is. A death counts from its own
+            on_death hooks on, so first blood is `event_count('death',
+            'ever') == 1` there; "an ally died this round" is
+            `event_count('death', 'round', team=entity[self].team) > 0`, a kill
+            streak `event_count('death', 'own_turn', by=self)`."""
+            return len(_event_entries("event_count", type, since, unit, team,
+                                      by, by_team))
+        ns["event_count"] = _event_count
+
         # ---- the action use log (#307), action data (#22), end_turn ----
         def _actions_used_entries(eid_t: Any, since: Any, tag: Any,
                                   name: Any, path: Any, fn: str):
@@ -18101,6 +18284,42 @@ class FormulaEngine:
             return _flooded("cells_spread", start, same=same, los=los,
                             count=n, steps=steps)
         ns["cells_spread"] = _cells_spread
+
+        def _cells_in_bounce(x: Any, y: Any, tx: Any, ty: Any, length: Any,
+                             bounces: Any = 1, los: Any = "sight",
+                             edges: Any = False, bounce_all: Any = False,
+                             caster: Any = None) -> list:
+            """cells_in_bounce(x, y, tx, ty, length, bounces=1, los='sight',
+            edges=False, bounce_all=False, caster=None, map=None): the cells
+            of a line from (x, y) towards (tx, ty) that goes on for `length`
+            cells and turns off mirrors (#665), in order, its start first: a
+            laser, a ricochet. What has `reflects: true` turns it like a
+            mirror, up to `bounces` times: a tile or its template, a zone or
+            its definition, a living unit; edges=True adds the map's edge,
+            bounce_all=True everything that stops the line. Any other cell
+            that stops a line of kind los= (as in cells_in_burst) ends it.
+            The mirrors it meets and the cell that ends it are listed too,
+            and a cell it crosses twice twice (`unique(...)`). What stands
+            on the start cell, and the unit caster= names, never turns it.
+            The units it meets: `entities_in_cells(cells_in_bounce(...))`.
+            Loopable."""
+            fn = "cells_in_bounce"
+            mp = _cur_map()
+            cid = None
+            if caster is not None:
+                cid, _ = _resolve_entity(caster, fn)
+            try:
+                got = match.bounce_cells(
+                    mp, (_cell_arg(x, fn, "x"), _cell_arg(y, fn, "y")),
+                    (_cell_arg(tx, fn, "tx"), _cell_arg(ty, fn, "ty")),
+                    length, bounces=bounces, los=los, edges=bool(edges),
+                    bounce_all=bool(bounce_all), caster=cid,
+                    limit=cell_limit)
+            except VTTError as ex:
+                raise FormulaError(f"{fn}(...): {ex}")
+            _loop_charge(len(got) // 20, f"{fn}()")
+            return [[a, b] for a, b in got]
+        ns["cells_in_bounce"] = _cells_in_bounce
         ns["teams"] = _teams
         ns["group_names"] = _group_names
 

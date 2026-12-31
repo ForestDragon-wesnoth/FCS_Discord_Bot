@@ -1,7 +1,7 @@
 <!-- Written by tools/make_reference.py from the bot's own help texts. Edit those, then run the script. -->
 # Formula functions
 
-500 functions, as `!help function <name>` describes them.
+505 functions, as `!help function <name>` describes them.
 
 ### abs
 
@@ -269,6 +269,13 @@ the cell n steps from (x, y) in a direction (up, down, left, right, up_left, up_
 *reads the match; usable in $(); loopable (`for x in ...`).*  
 every cell that can be reached from (x, y) going from a cell to the four beside it (#690), nearest first: a lake, a room, a patch. same='template' (the default without los=) goes on through cells of the same tile template, same='tag:&lt;filter>' through cells whose tile has the tags, same='data:&lt;path>' through cells whose tile data is the same there. los= (as in cells_in_burst: 'sight', 'move', 'tag:...', 'when:...', a line_kinds name) goes through what a line of that kind crosses, for caster=; edge=True adds the cells around it that stopped it (a room's walls). x may be a unit's id (y left out): from its whole body. Loopable.
 
+### cells_in_bounce
+
+`cells_in_bounce(x, y, tx, ty, length, bounces=1, los='sight', edges=False, bounce_all=False, caster=None, map=None)`
+
+*reads the match; usable in $(); loopable (`for x in ...`).*  
+the cells of a line from (x, y) towards (tx, ty) that goes on for `length` cells and turns off mirrors (#665), in order, its start first: a laser, a ricochet. What has `reflects: true` turns it like a mirror, up to `bounces` times: a tile or its template, a zone or its definition, a living unit; edges=True adds the map's edge, bounce_all=True everything that stops the line. Any other cell that stops a line of kind los= (as in cells_in_burst) ends it. The mirrors it meets and the cell that ends it are listed too, and a cell it crosses twice twice (`unique(...)`). What stands on the start cell, and the unit caster= names, never turns it. The units it meets: `entities_in_cells(cells_in_bounce(...))`. Loopable.
+
 ### cells_in_burst
 
 `cells_in_burst(x, y, r, mode=None, map=None)`
@@ -310,6 +317,13 @@ the cells of a found in every other list, in a's order, each once (a blast clipp
 
 *a pure helper (no match needed); usable in $(); loopable (`for x in ...`).*  
 the cells of a found in none of the others, in a's order, each once. A minimum-range weapon is cells_minus( cells_in_burst(x, y, 5), cells_in_burst(x, y, 1)).
+
+### cells_moved
+
+`cells_moved(eid, kinds=None)`
+
+*reads the match; usable in $().*  
+how many cells unit `eid` walked since its own latest turn began (#397), a diagonal step one cell: every step it took, so a way around a corner counts whole. `kinds` names other ways to move (one, or a list): `walk` (the default), `push`, `pull`, `carried` (on a mount or a vehicle), and the jumps `tp`, `swap`, `mount`, `dismount`, which count the distance (default_distance_metric), and `map` (one); `all` counts every kind. A driver's own walk moves its vehicle: the vehicle walked, the driver was `carried`. A body part reads its body's. "+1 damage per cell charged": `damage += min(5, cells_moved(self))`.
 
 ### cells_spread
 
@@ -815,6 +829,13 @@ zone names the entity currently stands in (sorted; loopable); tag= / definition=
 *changes the match (not allowed in $() arguments).*  
 run a formula kept in data and return its value. Formulas stand in a container's `formulas` dict; the path leaves that word out: eval_at('hero', 'equipped.sword.to_hit', target='gob') runs hero.equipped.sword.formulas.to_hit. `owner` is a unit, a store (`zone:<name>`, `team:<t>`, `group:<name>`, `map:<name>`, `player:<name>`, `match`), or `source` / `this_action` in an action; 'status:burn.tick_damage' names a status the unit holds. Inside it `self` is that unit (the caller's for a store or a source), `source` the container, and each named argument its value. An entry is a text, which takes any argument, or {"params": "target, bonus=0", "body": "..."}. With default=, a missing formula gives that value.
 
+### event_count
+
+`event_count(type=None, since='round', unit=None, team=None, by=None, by_team=None)`
+
+*reads the match; usable in $().*  
+how many events the event log recorded (#663), narrowed as events() is. A death counts from its own on_death hooks on, so first blood is `event_count('death', 'ever') == 1` there; "an ally died this round" is `event_count('death', 'round', team=entity[self].team) > 0`, a kill streak `event_count('death', 'own_turn', by=self)`.
+
 ### event_get
 
 `event_get(key, default=None)`
@@ -828,6 +849,13 @@ a value from the payload of the event currently being handled (the innermost emi
 
 *reads the match; usable in $().*  
 True iff the current event's payload has `key`. False outside any event.
+
+### events
+
+`events(type=None, since='round', unit=None, team=None, by=None, by_team=None)`
+
+*reads the match; usable in $(); loopable (`for x in ...`).*  
+what the event log (`!log`) recorded (#663), oldest first, as a list of dicts: type, round, turn (turns_elapsed), unit, name, team (who it happened to), by, by_name, by_team (who did it: the attacker, the giver, the killer, an action's user, a status's source), player (who typed the command) and the type's own fields: amount, source, taken, lost and surplus of a damage or healing entry, cause, x and y of a death, status, var / old / new / change, from_x .. to_y of a move, action, action_path and target, message. `type` is one event type, a list, or None for all; `since` is `own_turn` (since the latest turn of `self` began), `turn`, `round` (refused under ATB), `ever`, or a turn number. `unit`, `team`, `by` and `by_team` narrow it, each one or a list; a team is the one the unit was on at that moment, `''` for none. Damage blue dealt this turn: `sum(map_with(events('damage', 'turn', by_team='blue'), lambda e: e['amount']))`. It knows what the rules event_log_enabled, event_log_events and event_log_retention keep: a type switched off is an error, and a log that no longer reaches back that far gives a ⚠️.
 
 ### exists
 
@@ -2963,6 +2991,13 @@ the 0-based position of the acting entity within the current round's turn order 
 
 *changes the match (not allowed in $() arguments).*  
 end the battle's turns, as `!turn reset` (#632): the turn under way ends (its turn-end effects unless quiet=True), who acted this round, queued extra turns, the side state and an end_turn() request are cleared, and the match idles (no turn current, every unit may act) until the next `!turn next` opens a new round; the round number keeps counting. Fires the `turns_reset` event. Refused while a reaction window is open. Returns True.
+
+### turn_start_cell
+
+`turn_start_cell(eid)`
+
+*reads the match; usable in $().*  
+the cell [x, y] unit `eid` stood on as its own latest turn began (#397; before its first turn: where it came onto the board), [x, y, map] when it is on another map now, None when that map is gone. A body part reads its body's. The straight way it came: `distance(turn_start_cell(self), self)`, 0 when it ends where it began.
 
 ### turns_elapsed
 

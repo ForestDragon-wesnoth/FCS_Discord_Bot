@@ -951,7 +951,7 @@ def _named_slot(slot: str, root: str, sub: Optional[str],
         return by_name(m.zone_definitions) if m is not None else []
     if slot == "shape":
         # #594: the shape words; a shape's own numbers are free
-        return ["burst", "cells:", "cone", "connected", "line", "rect",
+        return ["bounce", "burst", "cells:", "cone", "connected", "line", "rect",
                 "spread"]
     if slot in ("holder", "dest_eid"):
         return _entity_ids(mgr, ctx)
@@ -1111,6 +1111,7 @@ _SHAPE_OPTIONS_OF = {
              "min_cover="),
     "line": ("width=", "los", "los=", "min_cover="),
     "rect": ("min_cover=",),
+    "bounce": ("bounces=", "edges=", "bounce_all=", "los", "los="),
     "connected": ("same=", "edge=", "los", "los="),
     "spread": ("same=", "steps=", "los", "los="),
 }
@@ -1131,8 +1132,8 @@ def _shape_words(args: List[str], word: str) -> Optional[List[str]]:
         _SHAPE_OPTIONS_OF.get(args[at].lower(), ("cells:",)))
     if word.lower().startswith("same="):
         out += ["same=template", "same=tag:", "same=data:"]
-    elif word.lower().startswith("edge="):
-        out += ["edge=yes"]
+    elif word.lower().startswith(("edge=", "edges=", "bounce_all=")):
+        out += [word.lower().split("=", 1)[0] + "=yes"]
     return out
 
 

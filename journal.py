@@ -95,7 +95,7 @@ def state_hash(state: Dict[str, Any], match: Any = None) -> str:
 # keeps as it is now, or what a read may hand on in between.
 _REDO_IGNORED = HASH_IGNORED + ("id", "name", "bound_channels",
                                 "held_reminders", "player_writes",
-                                "event_log")
+                                "event_log", "event_log_cut")
 
 
 def redo_mark(state: Dict[str, Any], match: Any = None) -> str:

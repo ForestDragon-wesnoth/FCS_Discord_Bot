@@ -384,7 +384,8 @@ class Play:
         return fresh, "\n".join(
             ln for ln in said.getvalue().splitlines()
             if "half-written" not in ln and "keeps its old var names" not in ln
-            and not re.search(r"` moved to `\w+` \(\w+_var\)", ln))
+            and not re.search(r"` (moved to `\w+`|stays as plain data) "
+                              r"\(\w+_var\)", ln))
 
     async def type(self, line: str, ctx=None) -> List[str]:
         """A command, as typed; its replies."""

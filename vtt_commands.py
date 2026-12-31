@@ -5793,11 +5793,11 @@ def _past_shape(words: List[str], args: List[str]) -> List[str]:
     if kind.startswith("cells:"):
         i = next((n for n, w in enumerate(words) if ":" not in w), len(words))
     elif kind in SHAPE_KINDS:
-        points = 2 if kind in ("rect", "line") else int(not any(
+        points = 2 if kind in ("rect", "line", "bounce") else int(not any(
             a.lower().startswith("from=") for a in args))
         for _ in range(points):
             i += 2 if i < len(words) and _is_number_word(words[i]) else 1
-        i += {"burst": 1, "cone": 2, "spread": 1}.get(kind, 0)
+        i += {"burst": 1, "cone": 2, "spread": 1, "bounce": 1}.get(kind, 0)
     return [w for w in words[i:] if not _is_number_word(w)
             and w.lower() not in (*_DIST_METRICS, "los", "cover")]
 
@@ -5995,7 +5995,8 @@ def _changed_for_undo(pre: Dict[str, Any], post: Dict[str, Any],
         if len(head) <= len(was) and \
                 same_value(was[len(was) - len(head):], head) and \
                 not _differs_in_undo_state(
-                    {**pre, "event_log": None}, {**post, "event_log": None},
+                    {**pre, "event_log": None, "event_log_cut": None},
+                    {**post, "event_log": None, "event_log_cut": None},
                     skip):
             return False
     return True
@@ -28441,7 +28442,20 @@ def _whole_board_read_blocked(ctx: ReplyContext, m: "Match") -> bool:
     # command set (V17).
     if VAR_READER.get() is not None and _match_has_private(m):
         return True
-    pov = _query_pov(ctx, m)
+    return _view_hides_some(m, _query_pov(ctx, m))
+
+
+def board_read_hidden(m: "Match", reader: VarReader) -> bool:
+    """Whether a `$()` argument read by `reader` may not read the event log
+    (events()), as `!log` is refused there."""
+    return _match_has_private(m) or (
+        not reader.host and _view_hides_some(
+            m, reader.team if m.rules.get("pov_filters_queries", True)
+            else None))
+
+
+def _view_hides_some(m: "Match", pov: Optional[str]) -> bool:
+    """Whether team view `pov` hides anything of the board."""
     if pov is None:
         return False
     if any(m.fog_on(mp) for mp in m.maps.values()) or any(
@@ -29084,6 +29098,8 @@ _PREVIEW_USAGE = (
     "`cone <x> <y>|<eid> <dir> <length> [half_angle] [end=round|flat] "
     "[origin=cell|edge] [metric=<m>] [from=<eid>]` | "
     "`line <x1> <y1>|<eid> <x2> <y2>|<eid> [width=<n>]` | "
+    "`bounce <x> <y>|<eid> <tx> <ty>|<eid> <length> [bounces=<n>] "
+    "[edges=yes] [bounce_all=yes]` | "
     "`rect <x1> <y1> <x2> <y2>` | `connected <x> <y>|<eid> [same=<template"
     "|tag:<filter>|data:<path>>] [edge=yes]` | `spread <x> <y>|<eid> <n> "
     "[steps=<n>]` | `cells:<...>` words, or several with `minus` / `plus` / "
@@ -29349,12 +29365,14 @@ def _preview_cells(ctx, m, toks: List[str],
     return desc, sorted({(cx, cy) for (cx, cy) in cells if mp.in_bounds(cx, cy)})
 
 
-# The two that flood from cell to cell (#690, #660), and their own options:
-# an option word of the other shapes' commands keeps its meaning there
+# The two that flood from cell to cell (#690, #660), and the options only
+# they and `bounce` (#665) take: an option word of the other shapes' commands keeps its meaning there
 # (`!tile fill water rect 1 1 3 3 steps=4` writes the tile's `steps`).
 FLOOD_KINDS = ("connected", "spread")
-FLOOD_OPTIONS = {"connected": ("same", "edge"), "spread": ("same", "steps")}
-SHAPE_KINDS = ("burst", "cone", "line", "rect") + FLOOD_KINDS
+OWN_SHAPE_OPTIONS = {"connected": ("same", "edge"),
+                     "spread": ("same", "steps"),
+                     "bounce": ("bounces", "edges", "bounce_all")}
+SHAPE_KINDS = ("burst", "cone", "line", "rect", "bounce") + FLOOD_KINDS
 SHAPE_OPTIONS = ("from", "end", "origin", "metric", "width", "los",
                  "min_cover")
 # #720: the words between two shapes, read from left to right.
@@ -29363,7 +29381,10 @@ SHAPE_HELP = (
     "A shape (#594) is `rect <x1> <y1> <x2> <y2>`, `burst <x> <y>|<eid> "
     "<r> [metric]` (or `burst from=<eid> <r>`: from the whole body), "
     "`cone <x> <y>|<eid> <dir> <length> [half_angle]`, `line <x1> <y1> "
-    "<x2> <y2> [width=<n>]`, `connected <x> <y>|<eid>` (every cell "
+    "<x2> <y2> [width=<n>]`, `bounce <x> <y>|<eid> <tx> <ty>|<eid> "
+    "<length>` (a line that turns off what has `reflects: true`, "
+    "`bounces=<n>` times (1); `edges=yes` the map's edge too, "
+    "`bounce_all=yes` whatever stops it), `connected <x> <y>|<eid>` (every cell "
     "reached from there through cells of the same tile template, or by "
     "`same=tag:<filter>` / `same=data:<path>`, or through what `los=<kind>` "
     "lets pass; `edge=yes` adds the cells around that stopped it), "
@@ -29381,7 +29402,7 @@ SHAPE_HELP = (
 def _shape_stray(word: str) -> str:
     """The start of the refusal of an option a shape command doesn't take."""
     key = word.split("=", 1)[0].lower()
-    kinds = [k for k, opts in FLOOD_OPTIONS.items() if key in opts]
+    kinds = [k for k, opts in OWN_SHAPE_OPTIONS.items() if key in opts]
     if kinds:
         return (f"Unexpected `{word}` (`{key}=` goes with "
                 + " and ".join(f"`{k}`" for k in kinds) + ")")
@@ -29423,7 +29444,7 @@ def _shape_split(args: List[str]) -> Tuple[List[str], Dict[str, Any],
 def _one_shape_split(args: List[str]) -> Tuple[List[str], Dict[str, Any],
                                                List[str]]:
     toks: List[str] = []
-    own = FLOOD_OPTIONS.get(next(
+    own = OWN_SHAPE_OPTIONS.get(next(
         (a.lower() for a in args if "=" not in a), ""), ())
     kv: Dict[str, Any] = {}
     other: List[str] = []
@@ -29540,18 +29561,22 @@ def _shape_cells(ctx, m, toks: List[str], kv: Dict[str, Any], mp: "Map", *,
         return " ".join(toks), sorted(cells, key=lambda c: (c[1], c[0]))
     if head not in SHAPE_KINDS:
         raise VTTError(f"Unknown shape `{toks[0]}`. {SHAPE_HELP}{tail}")
-    if head in FLOOD_KINDS:
+    if head in OWN_SHAPE_OPTIONS:
         bad = next((k for k in ("from", "end", "origin", "metric", "width",
                                 "min_cover") if kv.get(k) is not None), None)
         if bad is not None:
             raise VTTError(f"A {head} shape takes no `{bad}=` (its options: "
                            f"los=, " + ", ".join(
-                               f"{k}=" for k in FLOOD_OPTIONS[head]) + ").")
+                               f"{k}=" for k in OWN_SHAPE_OPTIONS[head]) + ").")
         if shares is not None:
             raise VTTError("`cover` shows the share of a burst, cone, line "
                            "or rect; this shape takes whole cells.")
+        usage = usage or f"Usage: {_PREVIEW_USAGE}"
+        if head == "bounce":
+            return _bounce_shape(ctx, m, toks, kv, "sight" if "los" not in kv
+                                 else los, mp, fog_view, usage)
         return _flood_shape(ctx, m, toks, kv, los, mp, keep_voids, fog_view,
-                            usage or f"Usage: {_PREVIEW_USAGE}")
+                            usage)
     if los is not None and head == "rect":
         raise VTTError("A rect has no centre for `los` to start from: use a "
                        "burst, a cone or a line.")
@@ -29660,14 +29685,12 @@ def _flood_shape(ctx, m, toks: List[str], kv: Dict[str, Any], los: Any,
         same = "template"
     if head == "spread" and "los" not in kv:
         los = "move"
-    edge = str(kv.get("edge", "no")).strip().lower()
-    if edge not in ("yes", "on", "true", *LOS_OFF_WORDS_CMD):
-        raise VTTError(f"`edge=` is yes or no, got `{kv['edge']}`.")
+    edge = _yes_option(kv, "edge")
     pov = _view_pov(ctx, m, []) if fog_view else None
     cells = m.connected_cells(
         mp, at, starts, same=same, los=los, caster=caster,
         limit=int(m.rules.get("formula_cell_limit", 100000)),
-        voids=keep_voids, edge=edge not in LOS_OFF_WORDS_CMD,
+        voids=keep_voids, edge=edge,
         seen=None if pov is None else (
             lambda x, y: m._fog_terrain_visible(pov, x, y, mp)),
         what=f"`{head}`", **counts)
@@ -29681,6 +29704,54 @@ def _flood_shape(ctx, m, toks: List[str], kv: Dict[str, Any], los: Any,
     if head == "spread" and how == ["los=move"]:
         how = []
     return desc + (f" ({', '.join(how)})" if how else ""), sorted(cells)
+
+
+def _yes_option(kv: Dict[str, Any], key: str) -> bool:
+    """The yes / no option `key` of a shape."""
+    word = str(kv.get(key, "no")).strip().lower()
+    if word not in ("yes", "on", "true", *LOS_OFF_WORDS_CMD):
+        raise VTTError(f"`{key}=` is yes or no, got `{kv[key]}`.")
+    return word not in LOS_OFF_WORDS_CMD
+
+
+def _bounce_shape(ctx, m, toks: List[str], kv: Dict[str, Any], los: Any,
+                  mp: "Map", fog_view: bool, usage: str
+                  ) -> Tuple[str, List[Tuple[int, int]]]:
+    """The `bounce` shape (#665): cells_in_bounce() in the area commands. A
+    preview (`fog_view`) turns only off mirrors the channel's view sees."""
+    caster = (_query_eid(ctx, m, toks[1]) if len(toks) > 1
+              and not _is_number_word(toks[1]) else None)
+    x, y, i = _preview_point(ctx, m, toks, 1, "the start", mp, cmd="bounce",
+                             usage=usage)
+    tx, ty, i = _preview_point(ctx, m, toks, i, "the cell it goes towards",
+                               mp, cmd="bounce", usage=usage)
+    if len(toks) != i + 1:
+        raise VTTError(
+            (f"Unexpected `{' '.join(toks[i + 1:])}` in" if len(toks) > i
+             else "Missing the length (how many cells it goes on) of")
+            + f" a bounce shape. {usage}")
+    raw = str(kv.get("bounces", "1"))
+    if not raw.isdecimal():
+        raise VTTError(f"`bounces=` is a whole number, 0 or more, got "
+                       f"`{raw}`.")
+    edges, every = _yes_option(kv, "edges"), _yes_option(kv, "bounce_all")
+    if not _is_number_word(toks[i]):
+        raise VTTError(f"The length of a `bounce` is a number, got "
+                       f"`{toks[i]}`.")
+    try:
+        length = float(toks[i])
+        cells = m.bounce_cells(
+            mp, (x, y), (tx, ty), length, bounces=int(raw), los=los,
+            edges=edges, bounce_all=every, caster=caster,
+            limit=int(m.rules.get("formula_cell_limit", 100000)),
+            pov=_view_pov(ctx, m, []) if fog_view else None)
+    except VTTError as ex:
+        raise VTTError(f"`bounce`: {ex}")
+    how = [f"{raw} bounce" + "s" * (raw != "1")] + ["edges"] * edges + [
+        "off everything"] * every + (
+        [] if los == "sight" else [f"los={los or 'no'}"])
+    return (f"line from ({x},{y}) towards ({tx},{ty}), {length:g} long "
+            f"({', '.join(how)})", sorted(set(cells)))
 
 
 def _shape_los(m, mp: "Map", cells: List[Tuple[int, int]],
@@ -35896,7 +35967,7 @@ _DIFF_SKIP_KEYS = frozenset({
     "round_number", "active_index", "turn_order", "rules", "entities",
     "global_passives", "groups", "group_data", "maps", "map_order", "vars",
     "team_data", "var_shares", "player_writes",
-    "outcome", "event_log", "turns_elapsed", "turn_vacated", "round_started",
+    "outcome", "event_log", "event_log_cut", "turns_elapsed", "turn_vacated", "round_started",
     "rng_seed", "rng_pos", "round_acted", "turn_order_dirty",
     "extra_turns", "extra_turn", "side_key", "side_units", "side_skipped",
     "round_sides", "round_side_order", "suspended_side", "extra_side",
@@ -38659,6 +38730,7 @@ async def log_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if args and args[0].lower() == "clear":
         n = len(m.event_log)
         m.event_log.clear()
+        m.event_log_cut.clear()
         return await ctx.send(
             f"Cleared {n} event log entr{'y' if n == 1 else 'ies'}."
         )

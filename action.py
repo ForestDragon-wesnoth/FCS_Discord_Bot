@@ -4676,6 +4676,13 @@ async def _run_action_impl(
     # Successful completion. Fire the on_action_used hook AFTER the
     # body's writes have settled (so a passive observing this hook
     # sees post-action state).
+    # Its log entry first: an event stands before what its hooks do (#663).
+    match.log_event(
+        "action_used", actor=actor_id,
+        actor_name=match._entity_name(actor_id),
+        action=action.name, action_path=action.full_path,
+        target=_log_target_str(target),
+    )
     if not (actor_gone_stop and actor_id not in match.entities):
         # A unit gone from the match fires no hooks of its own (L61, ghost
         # firing).
@@ -4687,12 +4694,6 @@ async def _run_action_impl(
             action_path=action.full_path,
             target=target,
             args=dict(args)))
-    match.log_event(
-        "action_used", actor=actor_id,
-        actor_name=match._entity_name(actor_id),
-        action=action.name, action_path=action.full_path,
-        target=_log_target_str(target),
-    )
     # Target-side hook: fires on each ENTITY target after the
     # actor-side hook. For target=entity, fires once on that target.
     # For target=entity_list, once per eid. For location /
@@ -5743,7 +5744,7 @@ def _rollback_match(match: "Match", mgr: Any, pre_state: Dict[str, Any]) -> None
         "_death_check_deferred_ids", "_deleting_maps",
         "_death_hold_all", "_death_hold_targets", "_death_hold_queue",
         "_planned_ids",
-        "_alive_eval_depth", "_vision_memo", "_looks_memo", "_spatial", "_uflags", "_size_touch",
+        "_alive_eval_depth", "_vision_memo", "_looks_memo", "_spatial", "_log_txt", "_uflags", "_size_touch",
         "_gone_units", "_kill_hook_depth", "_kill_hook_warned",
         "_request_seq", "pending_requests", "held_commands",
         # Wall clock of the open reaction window (expiry; runtime).
