@@ -17813,7 +17813,7 @@ SCENARIO 655 — !system set refuses out-of-range numbers for bounded rules
 ?? ❌ Setting 'event_log_retention' must be at least 0 (or -1 for unlimited), got -2.
 !system set default summon_event_limit 0
 ?? summon_event_limit = 0
-!system rules
+!system rules full
 ?? (type: int, 0-100; default: 60)
 ?? (type: int, 1-1000; default: 500)
 !system set default max_grid_dimension 500
@@ -17828,7 +17828,7 @@ to stall the bot for every server (formula_cell_limit, max_grid_dimension,
 the macro and recursion limits, ...) have a ceiling the bot owner sets with
 `!owner ceiling`; `max_grid_dimension` no longer takes -1. An opacity
 outside 0-100 is refused at set time. A limit whose 0 has a meaning
-(summon_event_limit 0 = no summons) still takes 0. `!system rules` shows
+(summon_event_limit 0 = no summons) still takes 0. `!system rules full` shows
 each bounded rule's range.
 
 
@@ -67686,7 +67686,7 @@ HARNESS-ALLOWS-ERRORS
 !eval "has_los('hero', 'ogre')"
 ?? `has_los_corners(a, b)`
 !eval "distance('hero', 'ogre')"
-?? `entity_distance(a, b)`
+?? `3`
 !eval "entity[cell_entity(9, 9)].hp"
 ?? 💡 The value is empty
 !eval "status_counter_add('ogre', 'burn', 'duration', -1)"
@@ -71629,6 +71629,8 @@ SCENARIO 1795 — Custom gamerules: a system's own rules, checked like the engin
 !system rule edit default storm_strength max=10
 ?? sets `storm_strength` to `12`, which the rule wouldn't take any more
 !system rules default
+?? the rules it changes >> Custom rules of `default` >> `storm_strength`
+!system rules default full
 ?? Custom rules of `default` >> `storm_strength` >> The engine's rules
 !system unset default storm_strength
 !assert "rule_get('storm_strength') == 5"
@@ -74237,3 +74239,182 @@ SCENARIO 1850 — A part's hp typed twice, and a teleport to another map
 Expected: HARNESS-ALLOWS-ERRORS. A part's hp written both as the number in its
 place and as `hp=` is refused; the reply shows the hp the part has. `!ent tp`
 takes `map=` as its help says. Quoted lines side by side are a macro's lines.
+
+
+SCENARIO 1851 — distance() between units measures their bodies, to a cell and by keyword too
+--------------------------------------------------------------------------------------------
+!match new db Db 12 10
+!match use db
+!ent add hero Hero 20 2 2 5 team=red
+!ent add ogre Ogre 20 5 4 4 team=blue footprint_w=2 footprint_h=2
+!ent add cart Cart 20 9 8 3 team=blue
+!part add cart wheel Wheel 5 dx=1 dy=0
+!eval "distance('hero', 'ogre')"
+?? `3`
+!assert "distance('hero', 'ogre') == entity_distance('hero', 'ogre') and distance(2, 2, 5, 4) == 3"
+!assert "distance('ogre', 'hero', 'manhattan') == entity_distance('ogre', 'hero', 'manhattan')"
+!assert "distance('ogre', 'hero', mode='manhattan') == 5 and distance(a='ogre', b='hero') == 3"
+!assert "distance('hero', [6, 5]) == 4 and distance('ogre', [7, 5]) == 1 and distance([7, 5], 'ogre') == 1"
+!assert "distance('ogre', 8, 5) == 2 and distance(8, 5, 'ogre') == 2 and distance('ogre', [6, 5]) == 0"
+!assert "distance('hero', 'wheel') == entity_distance('hero', 'wheel') and distance('ogre', 'cart') == 3"
+!map new cellar 5 5
+!ent add rat Rat 3 1 1 1 map=cellar
+!assert "distance('hero', 'rat') == None and entity_distance('hero', 'rat') == None"
+!eval "distance('hero', 'nobody')"
+?? nobody
+!eval "distance('hero', 3)"
+?? ❌
+!eval "distance('hero')"
+?? ❌
+!eval "distance('hero', 'ogre', 'manhatan')"
+?? manhatan
+!eval "distance('hero', 'ogre', 'manhattan', 4)"
+?? distance(a, b, mode)
+!help function distance
+?? distance(a, b, mode= >> An end is a unit or a cell
+
+Expected: a unit's distance is from its nearest cell, as entity_distance gives
+it: the ogre covers (5,4)-(6,5), so (7,5) is 1 away. Units on two maps have no
+distance (None).
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1852 — An action's range written with distance(self, target)
+---------------------------------------------------------------------
+!match new dr Dr 12 10
+!match use dr
+!ent add hero Hero 20 2 2 5 team=red
+!ent add wyrm Wyrm 30 5 2 4 team=blue footprint_w=3 footprint_h=2
+!ent add imp Imp 6 9 2 3 team=blue
+!ent set_var hero actions.spear {"target":"entity","target_condition":"distance(self, target) <= 3","body":"deal_damage(target, 4)"}
+!action hero spear wyrm
+!assert "entity[wyrm].hp == 26"
+!action hero spear imp
+?? ❌
+!assert "entity[imp].hp == 6"
+!passive add imp wary on_turn_start "entity[self].safe = distance(self, 'hero')" condition="distance(self, 'hero') > 3"
+!turn set imp
+!turn next
+!turn next
+!turn next
+!assert "entity[imp].safe == 7"
+!ent tp wyrm 6 2
+!action hero spear wyrm
+?? ❌
+
+Expected: the reach is measured to the wyrm's nearest cell, 3 away at (5,2)
+and 4 away once it stands at (6,2).
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1853 — !system info and !system rules: what a system changes, or every rule with full
+----------------------------------------------------------------------------------------------
+!system rules
+?? **default** — the rules it changes >> (none) >> engine rules read their defaults >> `!system rules default full`
+?! fog_opacity
+!system new night parent=default
+!system set default fog_opacity 80
+!system set night fog_los true
+!system rule new night heat int default=5 max=9 desc=how hot it is
+!system status def night burn data={"dmg":1}
+!system rules night
+?? Rules set by this system >> `fog_los` = True (default: False) — Whether the auto-fog >> Rules inherited from `default` >> `fog_opacity` = 80 (default: 60) >> Custom rules of `night` >> `heat` = `5`
+?! hp_var
+!system info night
+?? what it changes >> Inherits from: `default` >> `fog_los` = True >> **Libraries:** >> status_definitions: 1 (1 set here) >> `!system info night full`
+?! Engine defaults
+!system info night full
+?? System `night`, every rule with its description >> `fog_opacity` = 80 >> **Engine defaults:** >> `hp_var` = 'hp' >> (type: str; default: 'hp')
+!system rules night full
+?? `fog_opacity` >> (type: int, 0-100; default: 60) — set to 80 by `default` >> `hp_var`
+!system rules full
+?? Every rule, as system `default` reads it >> default: 60) — set to 80 here
+?! `heat`
+!system rules night all
+?? ❌ Unexpected `all` — usage: `!system rules [<system>] [full]`
+!system info night fulll
+?? ❌ Unexpected `fulll`
+!system rules nosuch
+?? ❌ GameSystem 'nosuch' not found
+!system unset default fog_opacity
+!system rules night
+?! fog_opacity
+?tab "!system info night "
+?? full
+?tab "!system rules "
+?? full >> night
+!system remove night
+
+Expected: without `full` a reply holds only what the system, or a system it
+inherits from, changes. `full` is one text file on Discord and a window in the
+GUI; a surface without either prints it.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1854 — A status made with data={...}: the object is its default data
+-----------------------------------------------------------------------------
+!match new sd Sd 8 6
+!match use sd
+!ent add bob Bob 20 2 2 2 footprint_w=2
+!status def burn data={"dmg":3,"code":"5","from":["fire","oil"]} duration_mode=auto stack=refresh rank=2
+?? default data.dmg = 3 >> default data.code = '5' >> default data.from = ['fire', 'oil'] >> default data.rank = 2
+!status tick burn "deal_damage(self, status_get(self, 'burn', 'dmg'))"
+!status apply bob burn 2
+!assert "status_get('bob', 'burn', 'dmg') == 3 and status_get('bob', 'burn', 'code') == '5' and status_get('bob', 'burn', 'rank') == 2"
+!turn next
+!turn next
+!assert "entity[bob].hp == 17"
+!status def chill data.dmg=1 data.on.hit="a b"
+?? default data.dmg = 1 >> default data.on.hit = 'a b'
+!status def plain data={}
+?? Defined status `plain`
+?! default data
+!status def roll data={"dmg":"$(1 + 2)"}
+?? default data.dmg = 3
+!status def bad data=5
+?? ❌ `data=` takes the definition's data whole, as a JSON object >> Not `5`
+!status def bad data={dmg:1}
+?? ❌ That is no valid JSON >> typed as it is: `{"dmg": 1}`
+!status def bad data={"dmg":1,"":2}
+?? ❌ >> None of the pairs were written
+!status info bad
+?? ❌
+!status data chill data {"inner":1}
+?? `chill` default data.data = {'inner': 1}
+!undo command 1
+!batch status def one data={"a":1} ; status def two data={"b":"2"}
+?? `one` default data.a = 1 >> `two` default data.b = '2'
+
+Expected: each entry is the status's own data, with the type it has in the
+JSON; the path `data` written out by `!status data` stays a path.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1855 — data={...} on a tile template, a zone definition and a system's definitions
+-------------------------------------------------------------------------------------------
+!match new td Td 8 6
+!match use td
+!ent add ox Ox 10 1 2 2 footprint_w=2 footprint_h=2
+!tile def new bog data={"cost":2,"glyph":"b","block":false} color=green
+?? template `bog`.cost = 2 >> template `bog`.glyph = 'b' >> color = `green`
+!tile place bog 3 3
+!assert "tile_get(3, 3, 'cost') == 2 and tile_get(3, 3, 'data', None) == None"
+!tile def new odd data={"facing":"nowhere","cost":1}
+?? ❌ `facing` must be a direction >> None of the pairs were written
+!tile def info odd
+?? ❌ template `odd` not found
+!zone def new fog data={"dmg":2,"kinds":{"wet":true}} glyph=~
+?? zone definition `fog`.dmg = 2 >> zone definition `fog`.kinds = {'wet': True}
+!zone place fog 2 2
+!assert "zone_get(zones_at(2, 2)[0], 'dmg') == 2 and zone_get(zones_at(2, 2)[0], 'kinds.wet')"
+!system status def default burn data={"dmg":4}
+?? `burn` default data.dmg = 4
+!system tile new default lava data={"heat":9}
+?? tile template `lava`.heat = 9
+!system zone new default smoke data={"thick":1}
+?? zone definition `smoke`.thick = 1
+!match new td2 Td2 8 6
+!match use td2
+!ent add bob Bob 9 1 1 1
+!status apply bob burn 2
+!tile place lava 2 2
+!assert "status_get('bob', 'burn', 'dmg') == 4 and tile_get(2, 2, 'heat') == 9"
+
+Expected: the four commands that make a definition read `data={...}` alike.
+HARNESS-ALLOWS-ERRORS

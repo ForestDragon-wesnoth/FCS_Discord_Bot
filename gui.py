@@ -68,6 +68,11 @@ class GuiCtx:
         await self.send(text)
         self.app.show_picture(img, name)
 
+    async def post_text_file(self, head: str, name: str, text: str) -> None:
+        """A long text asked for whole: a window that can save it."""
+        await self.send(f"{head} in a window of its own (`{name}`).")
+        TextWindow(self.app, head, name, text)
+
     async def offer_editor(self, form) -> None:
         """#735: the text in an editor window; its Save runs `!edit`."""
         self.app.open_editor(form)
@@ -280,6 +285,65 @@ class EditorWindow:
 
     def key(self) -> tuple:
         return tuple(self.form.args)
+
+
+class TextWindow:
+    """A long text (`!system info <system> full`) in a window of its own:
+    "Save as..." writes it to a file, Enter in the field at the top goes to
+    the next line holding the words typed there."""
+
+    def __init__(self, app: "GuiApp", head: str, name: str, body: str):
+        tk = app.tk
+        self.name, self.body, self.at = name, body, -1
+        self.top = top = tk.Toplevel(app.root)
+        top.title(name)
+        line = tk.Frame(top)
+        line.pack(side="top", fill="x")
+        tk.Label(line, text=head).pack(side="left", padx=6, pady=4)
+        tk.Button(line, text="Save as...", command=self.save
+                  ).pack(side="right", padx=6)
+        self.words = tk.Entry(line, width=24)
+        self.words.pack(side="right", padx=4)
+        tk.Label(line, text="Find:").pack(side="right")
+        bar = tk.Scrollbar(top)
+        bar.pack(side="right", fill="y")
+        self.text = tk.Text(top, width=100, height=34, wrap="word",
+                            yscrollcommand=bar.set)
+        self.text.pack(side="left", fill="both", expand=True)
+        bar.configure(command=self.text.yview)
+        self.text.insert("1.0", body)
+        self.text.configure(state="disabled")
+        self.text.tag_configure("found", background="#ffe08a")
+        self.words.bind("<Return>", lambda _e: self.find())
+        top.bind("<Control-f>", lambda _e: self.words.focus_set())
+        top.bind("<Escape>", lambda _e: top.destroy())
+
+    def find(self) -> None:
+        """Mark the next line holding the words, from the top again past the
+        last one. (Tk's own search crashes on a text with emoji.)"""
+        words = self.words.get().lower()
+        self.text.tag_remove("found", "1.0", "end")
+        hits = [i for i, line in enumerate(self.body.split("\n"))
+                if words and words in line.lower()]
+        self.at = next((i for i in hits if i > self.at),
+                       hits[0] if hits else -1)
+        if hits:
+            self.text.tag_add("found", f"{self.at + 1}.0",
+                              f"{self.at + 1}.end")
+            self.text.see(f"{self.at + 1}.0")
+
+    def save(self) -> None:
+        from tkinter import filedialog, messagebox
+        path = filedialog.asksaveasfilename(
+            parent=self.top, initialfile=self.name, defaultextension=".txt")
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.body + "\n")
+        except OSError as ex:
+            messagebox.showerror(self.name, f"Not saved: {ex}",
+                                 parent=self.top)
 
 
 class MapView:

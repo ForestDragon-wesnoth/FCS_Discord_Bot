@@ -676,6 +676,7 @@ class Table:
                     ["!list", "!map", "!state", "!turn", "!turn next",
                      "!undo command 1", "!map autoupdate on", "!match list",
                      "!whoami"])))
+        newest = FakeMessage.count
         try:
             for result in await asyncio.gather(*typed, return_exceptions=True):
                 if isinstance(result, Exception):
@@ -686,6 +687,7 @@ class Table:
         await self._check_boards()
         if len(typed) == 1 and not refused:
             self._check_moved(channel)
+            self._check_file(channel, text, newest)
         await self._post_boards()
 
     def _check_moved(self, channel: FakeChannel) -> None:
@@ -706,6 +708,17 @@ class Table:
             if len(under) >= limit:
                 self.report(f"{len(under)} messages under a board "
                             f"(board_repost_after {limit})")
+
+    def _check_file(self, channel: FakeChannel, text: str,
+                    newest: int) -> None:
+        """`!system info <system> full` and `!system rules full` answer with
+        one message and the text attached (`/vtt` shows the line first)."""
+        said = [x for x in channel.messages if x.id > newest
+                and not x.of_board and x.content != f"`{text}`"]
+        if re.match(r"!system (info|rules)\b.* full$", text) and not any(
+                (x.content or "").startswith("❌") for x in said) and not (
+                len(said) == 1 and b"(type: " in (said[0].picture or b"")):
+            self.report(f"{len(said)} messages in place of a text file")
 
     async def _post_boards(self) -> None:
         """A channel with boards for each match that has none yet."""

@@ -3929,3 +3929,8 @@ reports 1433, 1439, 1545 and 1575, the known four.
 **Kept as it is:** `rule_get('typo')` gives None; `!undo` puts player data
 back with the command that wrote it; a glued part gets no zone actions;
 sharers keep a shared var through a transform.
+
+**Answered after the pass:** `distance()` takes units (1851-1852); `!system
+info` / `!system rules` show what a system changes and give every rule as a
+text file with `full` (1853); `data={...}` on a definition is its data itself
+(1854-1855).

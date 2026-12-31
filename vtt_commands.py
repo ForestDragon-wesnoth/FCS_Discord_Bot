@@ -4338,7 +4338,8 @@ _CROSS_REFS: Dict[Tuple[str, ...], str] = {
        for w in ("if", "elif", "else", "repeat", "let", "fail", "cue")},
     ("skip",): "to end the turn: `!turn next`",
     ("rule",): "a gamerule is set with `!system set <system> <rule> <value>`",
-    ("rules",): "the gamerules: `!system rules`",
+    ("rules",): ("the gamerules a system changes: `!system rules`; all of "
+                 "them: `!system rules full`"),
     ("save",): ("to keep a restore point of the match: `!history save "
                 "<name>`; the whole server, `!store save <name>`"),
     ("load",): "to load a server save: `!store load <name>`",
@@ -5657,6 +5658,41 @@ _NEW_FIELD_SUBS = {
     "status": {k: k for k in _STATUS_SETTERS} | {"description": "describe"}}
 
 
+class _TypedValue(str):
+    """A word standing for a value read already (an entry of `data={...}`):
+    `_parse_scalar` gives the value itself, so the text "5" stays a text."""
+    value: Any = None
+
+    @classmethod
+    def of(cls, value: Any) -> "_TypedValue":
+        word = cls(value if isinstance(value, str) else
+                   json.dumps(value, ensure_ascii=False))
+        word.value = value
+        return word
+
+
+def _data_entries(text: str) -> List[Tuple[str, "_TypedValue"]]:
+    """`data={"dmg": 1, "rank": 2}` on a command that makes a definition:
+    its default data itself, an entry each (it was stored under a path
+    called `data`)."""
+    how = ("`data=` takes the definition's data whole, as a JSON object: "
+           "`data={\"dmg\": 1}`; an entry of it is an option of its own: "
+           "`dmg=1`.")
+    try:
+        got = typed_data(text, bare=False)
+    except RecursionError:
+        raise VTTError(f"That JSON nests too deep; a stored value holds at "
+                       f"most {STORE_DEPTH_LIMIT} levels.")
+    except ValueError as ex:
+        if not text.lstrip().startswith("{"):
+            raise VTTError(f"{how} Not `{_clip(text, 60)}`.")
+        raise VTTError(f"That is no valid JSON ({ex})."
+                       f"{_json_quotes_hint(text)} {how}")
+    if not isinstance(got, dict):
+        raise VTTError(f"{how} Not `{_clip(text, 60)}`.")
+    return [(str(k), _TypedValue.of(v)) for k, v in got.items()]
+
+
 def _new_with_fields(name: str, args: List[str]) -> Any:
     """`!tile def new wall glyph=# block=true` (zones and statuses, and a
     system's, too): the args of the command that makes it and of the ones
@@ -5686,8 +5722,19 @@ def _new_with_fields(name: str, args: List[str]) -> Any:
         if key.lower() == "ascii" and look is not None:
             look.append(a)
             continue
-        sub = _NEW_FIELD_SUBS[kind].get(key.lower())
-        near = [] if sub else near_names(key.lower(),
+        if key == "data":
+            try:
+                entries = _data_entries(value)
+            except VTTError as ex:
+                return Refusal(f"❌ {ex}")
+            out += [lead[:head] + ["data"] + lead[head + 1:] + [path, word]
+                    for path, word in entries]
+            continue
+        in_data = key.startswith("data.") and len(key) > 5
+        if in_data:             # `data.dmg=5`: the path within its data
+            key = key[5:]
+        sub = None if in_data else _NEW_FIELD_SUBS[kind].get(key.lower())
+        near = [] if sub or in_data else near_names(key.lower(),
                                          sorted(_NEW_FIELD_SUBS[kind]), 75)
         if near:
             return Refusal(f"❌ Unknown option `{key}=`: did you mean "
@@ -7848,6 +7895,8 @@ def _parse_scalar(token: str, field: str = ""):
     # bool → int → float → str. true / false are read as formulas write
     # and replies print them too (True / False, user call); "yes" / "no"
     # stay texts.
+    if isinstance(token, _TypedValue):
+        return copy.deepcopy(token.value)
     if field and token[:1] != "`" and _program_field(field) \
             and _json_value(token, field) is None:
         return token
@@ -19648,6 +19697,166 @@ async def _system_undo(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     return await ctx.send("\n".join(lines))
 
 
+def _full_word(args: List[str], n: int, usage: str) -> bool:
+    """Whether `args[n]` is the word `full`; anything else there, or behind
+    it, is refused."""
+    if len(args) <= n:
+        return False
+    if args[n].lower() != "full" or len(args) > n + 1:
+        stray = args[n + (args[n].lower() == "full"):]
+        raise VTTError(f"Unexpected `{' '.join(stray)}` — usage: `{usage}`.")
+    return True
+
+
+async def send_text_file(ctx: ReplyContext, head: str, name: str,
+                         text: str) -> Any:
+    """A long text the user asked for whole: `head` with the file `name`
+    where the surface has one (`post_text_file`: Discord attaches it, the
+    GUI opens a window that saves it), else one reply with both."""
+    name = re.sub(r"[^\w.-]+", "_", name)
+    post = getattr(ctx, "post_text_file", None)
+    if post is not None:
+        return await post(head, name, text)
+    return await ctx.send(f"{head}:\n{text}")
+
+
+def _rule_type_text(k: str) -> str:
+    """A rule's type and range as the rule lists print them."""
+    schema = RULES_REGISTRY[k]["schema"]
+    t = schema.get("type")
+    if t == "enum":
+        return f"{t}, one of {{{', '.join(sorted(schema.get('choices', [])))}}}"
+    if t == "int" and ("min" in schema or "max" in schema):
+        lo, hi = schema.get("min"), rule_max(k)
+        return (f"{t}, {lo}-{hi}" if hi is not None else f"{t}, >= {lo}") \
+            + (" or -1 = unlimited" if schema.get("unlimited") else "")
+    return str(t)
+
+
+def _rule_gist(k: str, width: int = 140) -> str:
+    """The first sentence of a rule's description."""
+    desc = re.sub(r"^#\d+: ", "", RULES_REGISTRY[k].get("desc", ""))
+    return _clip(re.split(r"(?<=\.)\s(?=[A-Z`#])", desc, maxsplit=1)[0],
+                 width)
+
+
+def _system_rule_groups(ctx: ReplyContext, mgr: MatchManager, s: Any,
+                        full: bool) -> Dict[Optional[str], List[str]]:
+    """The engine rules of system `s`, a line each, under the system their
+    value comes from (this one, an ancestor, None: the engine): what it is
+    set to beside the default and what the rule is about, or in `full` the
+    whole description and type."""
+    groups: Dict[Optional[str], List[str]] = {}
+    for k in sorted(RULES_REGISTRY):
+        src = mgr.system_value_source(s, k)
+        if src is None and not full:
+            groups.setdefault(None, []).append(k)
+            continue
+        val = mgr.system_value(s, k)
+        gone = s.removed.get(k)
+        shown = (_rule_value_text(ctx, mgr, k, val)
+                 if k in SECRET_RULES or k in FORMULA_RULES
+                 else repr(_hide_rule_fields(k, val)))
+        default = _clip(repr(DEFAULT_SYSTEM_SETTINGS.get(k)), 60)
+        groups.setdefault(src, []).append(
+            f"- `{k}` = {shown}"
+            + (f" (removes inherited: {', '.join(map(str, gone))})"
+               if gone else "")
+            + (f" — {RULES_REGISTRY[k].get('desc', '')} (type: "
+               f"{_rule_type_text(k)}; default: {default})" if full else
+               f" (default: {default}) — {_rule_gist(k)}"))
+    return groups
+
+
+def _rules_left_line(n: int, command: str) -> str:
+    return (f"{n} engine rules read their defaults. `{command} full` gives "
+            f"every rule with its description as a text file; `!help rule "
+            f"<rule>` explains one, `!help find <words>` searches them.")
+
+
+def _changed_rules_parts(ctx: ReplyContext, mgr: MatchManager, s: Any,
+                         groups: Dict[Optional[str], List[str]]
+                         ) -> List[str]:
+    """The rules `s` sets, those it inherits and its custom ones."""
+    parts = ["**Rules set by this system:**\n"
+             + ("\n".join(groups.get(s.name, [])) or "(none)")]
+    for x in reversed(mgr.system_chain(s)[:-1]):
+        if groups.get(x.name):
+            parts.append(f"**Rules inherited from `{x.name}`:**\n"
+                         + "\n".join(groups[x.name]))
+    block = _custom_rules_block(mgr, s)
+    if block:
+        parts.append("\n".join(block))
+    return parts
+
+
+def _system_info_text(ctx: ReplyContext, mgr: MatchManager, s: Any,
+                      full: bool) -> str:
+    """`!system info`: what the system and its ancestors change, its custom
+    rules and its libraries; `full`: the engine's defaults too, each rule
+    with its whole description."""
+    chain = mgr.system_chain(s)
+    groups = _system_rule_groups(ctx, mgr, s, full)
+    parts = [f"**{s.name}**"
+             + (" (default)" if s.name == mgr.default_system_name else "")
+             + (" — rule breakdown" if full else " — what it changes")]
+    if s.description:
+        parts.append(s.description)
+    if len(chain) > 1:
+        parts.append("Inherits from: " + " → ".join(
+            f"`{x.name}`" for x in reversed(chain[:-1]))
+            + (" (nearest first)" if len(chain) > 2 else ""))
+    parts += _changed_rules_parts(ctx, mgr, s, groups)
+    if full:
+        parts.append("**Engine defaults:**\n"
+                     + ("\n".join(groups.get(None, [])) or "(none)"))
+    libs = []
+    for kind in SYSTEM_LIBRARIES:
+        if kind == "custom_rules":
+            continue                    # listed in full above
+        eff = mgr.system_library(s, kind)
+        own = getattr(s, kind)
+        hidden = s.removed.get(kind) or []
+        if eff or hidden:
+            libs.append(f"- {kind}: {len(eff)} ({len(own)} set here"
+                        + (f", hides {', '.join(hidden)}" if hidden
+                           else "") + ")")
+    if libs:
+        parts.append("**Libraries:**\n" + "\n".join(libs))
+    if not full:
+        parts.append(_rules_left_line(len(groups.get(None, [])),
+                                      f"!system info {s.name}"))
+    return "\n\n".join(parts)
+
+
+def _system_rules_text(ctx: ReplyContext, mgr: MatchManager, s: Any) -> str:
+    """`!system rules`: the rules that differ from the engine's defaults."""
+    groups = _system_rule_groups(ctx, mgr, s, False)
+    return "\n\n".join(
+        [f"**{s.name}** — the rules it changes"]
+        + _changed_rules_parts(ctx, mgr, s, groups)
+        + [_rules_left_line(len(groups.get(None, [])),
+                            f"!system rules {s.name}")])
+
+
+def _all_rules_text(ctx: ReplyContext, mgr: MatchManager, s: Any) -> str:
+    """`!system rules full`: every rule with its description, type and
+    default, and the value the system gives it."""
+    own = _custom_rules_block(mgr, s)
+    lines = own + (["**The engine's rules**"] if own else ["**All rules**"])
+    for k in sorted(RULES_REGISTRY):
+        src = mgr.system_value_source(s, k)
+        lines.append(
+            f"- `{k}` — {RULES_REGISTRY[k].get('desc', '')} (type: "
+            f"{_rule_type_text(k)}; default: "
+            f"{DEFAULT_SYSTEM_SETTINGS.get(k)!r})"
+            + ("" if src is None else
+               f" — set to "
+               f"{_rule_value_text(ctx, mgr, k, mgr.system_value(s, k))} "
+               + ("here" if src == s.name else f"by `{src}`")))
+    return "\n".join(lines)
+
+
 #TODO: add "delete" command for gamesystems (but TEST IT VERY CAREFULLY, like making sure there is always at least one gamesystem per server that's defaulted to, etc.)
 @registry.command("system", usage="!system <subcommand> ...", desc="Manage this server's GameSystems and defaults (server/channel). Every server has its own systems, starting with its own `default`.")
 async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
@@ -19669,88 +19878,28 @@ async def system_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 2, "system", "info"):
             return
 
-        name = args[1]
-        s = mgr.get_system(name)
-        default_badge = " (default)" if name == mgr.default_system_name else ""
-        chain = mgr.system_chain(s)
-        # Each rule under the system its value comes from: this one, an
-        # ancestor (the inheritance chain, nearest first), or the engine.
-        groups: Dict[Optional[str], List[str]] = {}
-        for k in sorted(RULES_REGISTRY.keys()):
-            spec = RULES_REGISTRY[k]
-            schema = spec["schema"]
-            t = schema.get("type")
-            extra = ""
-            if t == "enum":
-                extra = f", one of {{{', '.join(sorted(schema.get('choices', [])))}}}"
-            src = mgr.system_value_source(s, k)
-            val = mgr.system_value(s, k)
-            desc = spec.get("desc", "")
-            gone = s.removed.get(k)
-            hide = (f" (removes inherited: {', '.join(map(str, gone))})"
-                    if gone else "")
-            groups.setdefault(src, []).append(
-                f"- `{k}` = {_rule_value_text(ctx, mgr, k, val) if k in SECRET_RULES or k in FORMULA_RULES else repr(_hide_rule_fields(k, val))}{hide}"
-                f" — {desc} (type: {t}{extra})")
-        parts = [f"**{name}**{default_badge} — rule breakdown"]
-        if s.description:
-            parts.append(s.description)
-        if len(chain) > 1:
-            parts.append("Inherits from: " + " → ".join(
-                f"`{x.name}`" for x in reversed(chain[:-1]))
-                + (" (nearest first)" if len(chain) > 2 else ""))
-        parts.append("**Rules set by this system:**\n"
-                     + ("\n".join(groups.get(name, [])) or "(none)"))
-        for x in reversed(chain[:-1]):
-            if groups.get(x.name):
-                parts.append(f"**Rules inherited from `{x.name}`:**\n"
-                             + "\n".join(groups[x.name]))
-        block = _custom_rules_block(mgr, s)
-        if block:
-            parts.append("\n".join(block))
-        parts.append("**Engine defaults:**\n"
-                     + ("\n".join(groups.get(None, [])) or "(none)"))
-        libs = []
-        for kind in SYSTEM_LIBRARIES:
-            if kind == "custom_rules":
-                continue                # listed in full above
-            eff = mgr.system_library(s, kind)
-            own = getattr(s, kind)
-            hidden = s.removed.get(kind) or []
-            if eff or hidden:
-                libs.append(f"- {kind}: {len(eff)} ({len(own)} set here"
-                            + (f", hides {', '.join(hidden)}" if hidden
-                               else "") + ")")
-        if libs:
-            parts.append("**Libraries:**\n" + "\n".join(libs))
-        return await ctx.send("\n\n".join(parts))
+        full = _full_word(args, 2, "!system info <name> [full]")
+        s = mgr.get_system(args[1])
+        text = _system_info_text(ctx, mgr, s, full)
+        if full:
+            return await send_text_file(
+                ctx, f"System `{s.name}`, every rule with its description",
+                f"system-{s.name}.txt", text)
+        return await ctx.send(text)
 
     if sub == "rules":
-        _check_tail(args, 2, (), "!system rules [<system>]")
-        lines: List[str] = []
-        shown = mgr.get_system(args[1]) if len(args) > 1 else \
+        usage = "!system rules [<system>] [full]"
+        # `!system rules full`: the word, unless a system is called so.
+        named = len(args) > 1 and (args[1].lower() != "full"
+                                   or args[1] in mgr.systems)
+        full = _full_word(args, 2 if named else 1, usage)
+        shown = mgr.get_system(args[1]) if named else \
             _channel_system(ctx, mgr)
-        for k in sorted(RULES_REGISTRY.keys()):
-            spec = RULES_REGISTRY[k]
-            schema = spec["schema"]
-            t = schema.get("type")
-            extra = ""
-            if t == "enum":
-                extra = f", one of {{{', '.join(sorted(schema.get('choices', [])))}}}"
-            elif t == "int" and ("min" in schema or "max" in schema):
-                lo, hi = schema.get("min"), rule_max(k)
-                extra = (f", {lo}-{hi}" if hi is not None else f", >= {lo}")
-                if schema.get("unlimited"):
-                    extra += " or -1 = unlimited"
-            default_val = DEFAULT_SYSTEM_SETTINGS.get(k)
-            desc = spec.get("desc", "")
-            lines.append(
-                f"- `{k}` — {desc} (type: {t}{extra}; default: {default_val!r})"
-            )
-        own = _custom_rules_block(mgr, shown) if shown is not None else []
-        return await ctx.send("\n".join(
-            own + (["**The engine's rules**"] if own else ["**All rules**"])
-            + (lines or ["(none)"])))
+        if not full:
+            return await ctx.send(_system_rules_text(ctx, mgr, shown))
+        return await send_text_file(
+            ctx, f"Every rule, as system `{shown.name}` reads it",
+            f"rules-{shown.name}.txt", _all_rules_text(ctx, mgr, shown))
     if sub == "new":
         if await return_help_if_not_enough_args(ctx, args, 2, "system", "new"):
             return
@@ -22400,7 +22549,7 @@ async def _system_rule(ctx: ReplyContext, args: List[str],
                               f"System `{sys_name}` declares no rules of its "
                               f"own (`!system rule new {sys_name} <name> "
                               f"<int|float|bool|text|formula> default=...`; "
-                              f"the engine's: `!system rules`).")
+                              f"the engine's: `!system rules full`).")
     if await return_help_if_not_enough_args(ctx, args, need[action],
                                             "system", "rule"):
         return
@@ -22992,8 +23141,19 @@ async def _system_text_lib(ctx: ReplyContext, args: List[str],
 registry.annotate_sub("system", "list", usage="!system list", desc="List existing GameSystems.")
 registry.annotate_sub("system", "history", usage="!system history [n]", desc="The server-wide edits `!system undo` can take back (system rules, libraries, defaults, `!defvar` / `!defpassive` / `!gclamp`, log formats, default-system pointers), newest first, with who ran each and when. Administrators only.")
 registry.annotate_sub("system", "undo", usage="!system undo [n] [preview|confirm]", desc="Put every system and the default-system pointers back as they were before the newest n (default 1) server-wide edits, and re-apply the rules to every match (units take the var names those rules give). More than one step asks for `confirm`; `preview` lists the changes. Refused while a match uses a system that didn't exist then. `!store load` and `!server wipe` clear this history. Administrators only; the bot owner sets how many steps a server keeps (system_undo_steps).")
-registry.annotate_sub("system", "info", usage="!system info <name>", desc="Show a GameSystem's settings.")
-registry.annotate_sub("system", "rules", usage="!system rules [<system>]", desc="List every rule with its default, type and description: the custom rules of the system (else the channel's) under their own heading, then the engine's.")
+registry.annotate_sub(
+    "system", "info", usage="!system info <name> [full]",
+    desc=("What a GameSystem changes: the rules it and the systems it "
+          "inherits from set (value, default, what the rule is about), its "
+          "custom rules and its libraries. `full` adds the rules left at "
+          "their defaults and every whole description, as a text file "
+          "(attached on Discord, a window in the GUI)."))
+registry.annotate_sub(
+    "system", "rules", usage="!system rules [<system>] [full]",
+    desc=("The rules the system (else the channel's) changes from the "
+          "engine's defaults, and its custom rules. `full` gives every rule "
+          "with its description, type and default as a text file (attached "
+          "on Discord, a window in the GUI)."))
 registry.annotate_sub("system", "new", usage="!system new <name> [parent=<system>]", desc="Create a GameSystem, optionally inheriting from another: a child holds only its own overrides and reads everything else (rules, structured rules, aliases, tile templates, formula functions, status definitions, tables, macros) live from its parent chain.")
 registry.annotate_sub(
     "system", "parent",
@@ -39464,7 +39624,8 @@ registry.annotate_sub(
         "ground (e.g. `lava`, `mud`, `stone_floor`) with default "
         "data fields and hook formulas. `glyph`, `color`, `sprite`, "
         "`legend`, `layer`, `block` (true, or a formula) and `opaque` set "
-        "those fields of its data: `!tile def block wall true`. Place instances at coordinates "
+        "those fields of its data: `!tile def block wall true`; `new` takes "
+        "them, and any other data, as `key=value` or `data={\"cost\": 2}`. Place instances at coordinates "
         "with `!tile place`. Template data is deep-copied into each "
         "instance at placement (per-instance edits don't propagate), "
         "while template hooks are looked up live at fire time (template "
@@ -44499,6 +44660,8 @@ registry.annotate_sub(
     desc=(
         "Zone DEFINITIONS describe a kind of zone once (`poison_cloud`, "
         "`landmine`), the way a tile template describes a kind of ground. "
+        "`new` takes its fields and data as `key=value`, data also as "
+        "`data={\"dmg\": 2}`. "
         "A zone placed with `!zone place <definition> <x> <y>` or made "
         "with `!zone new [<name>] def=<definition>` (or given one with "
         "`!zone setdef`) names its definition: the definition's hooks, glyph, "
@@ -45789,7 +45952,7 @@ class _PastCtx:
         put("refused", False)
         for k in ("prompt_choice", "offer_resume", "offer_confirm",
                   "offer_choice", "offer_actions", "offer_suggestions",
-                  "offer_editor", "post_picture",
+                  "offer_editor", "post_picture", "post_text_file",
                   "set_autoupdate", "set_roster_autoupdate",
                   "retire_server_boards", "post_to_channel"):
             put(k, None)
@@ -46047,7 +46210,7 @@ class _SimCtx:
         object.__setattr__(self, "replies", [])
         for k in ("prompt_choice", "offer_resume", "offer_confirm",
                   "offer_choice", "offer_actions", "offer_suggestions",
-                  "offer_editor", "post_picture",
+                  "offer_editor", "post_picture", "post_text_file",
                   "post_scene_image",
                   "show_scene_view", "set_autoupdate", "set_roster_autoupdate",
                   "retire_server_boards", "post_to_channel"):
@@ -52692,7 +52855,7 @@ def _help_find(ctx: ReplyContext, mgr: MatchManager, words: List[str]) -> str:
             out.append(f"…and {len(rows) - _HELP_FIND_CAP} more — add a word "
                        f"to narrow the search.")
     out.append("Full text: `!help <command> [sub]`, `!help function <name>`; "
-               "all rules: `!system rules`.")
+               "all rules: `!system rules full`.")
     return "\n".join(out)
 
 
@@ -55558,7 +55721,7 @@ _SUB_DESCS: Dict[str, Dict[str, str]] = {
         "fill": "Set one tile value on every cell of a cell, a rectangle or another shape.",
     },
     "status": {
-        "def": "Define a status, or change the options of one (`when=`, `stack=`, `tick=`, ...).",
+        "def": "Define a status, or change the options of one (`when=`, `stack=`, `tick=`, ...); any other `key=value`, or `data={\"dmg\": 1}` for several at once, is its default data.",
         "remove": "Delete a status definition; units holding the status keep it without its behaviour.",
         "tick": "The formula the status runs at its `when`, self = the bearer; `-` clears it.",
         "hook": "A formula for the moment the status lands, leaves, changes or is blocked, suppressed or resumed (self = the bearer).",

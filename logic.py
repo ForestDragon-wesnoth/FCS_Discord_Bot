@@ -11071,7 +11071,7 @@ def data_private(marks: Iterable[str], path: str) -> bool:
 def _coerce_rule_value(key: str, raw_value: str,
                        own: Iterable[str] = ()):
     # Unknown key? block (prevents typos or unimplemented settings).
-    # The refusal names the close ones; the full list is `!system rules`.
+    # The refusal names the close ones; the full list is `!system rules full`.
     if key not in RULE_SCHEMA:
         hits = near_rules(key, own=own)
         words = " ".join(str(key).split("_"))
@@ -11079,8 +11079,8 @@ def _coerce_rule_value(key: str, raw_value: str,
             f"Unknown setting '{key}'."
             + (" Did you mean: " + ", ".join(f"'{h}'" for h in hits) + "?"
                if hits else "")
-            + f" `!help find {words}` searches the rules, `!system rules` "
-              f"lists them all.")
+            + f" `!help find {words}` searches the rules, `!system rules "
+              f"full` lists them all.")
 
     spec = RULE_SCHEMA[key]
     t = spec["type"]

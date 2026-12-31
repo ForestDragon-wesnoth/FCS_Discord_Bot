@@ -699,8 +699,7 @@ _func_refs("is_adjacent adjacent is_next_to next_to",
            "entity_distance(a, b) <= 1")
 _func_refs("get_distance dist distance_to dist_to entity_dist unit_distance "
            "distance_between",
-           "Between units it is `entity_distance(a, b)`, between cells "
-           "`distance(x1, y1, x2, y2)`.")
+           "distance(a, b)")
 _func_refs("damage hit hurt take_damage do_damage deal_damage_to "
            "inflict_damage apply_damage damage_unit",
            "deal_damage(eid, amount)")
@@ -2414,8 +2413,13 @@ _DISTANCE_MODES: Tuple[str, ...] = (
 
 def _distance(x1: Any, y1: Any, x2: Any, y2: Any,
               mode: Any = "square_radius_distance") -> Any:
-    """distance(x1, y1, x2, y2, mode="square_radius_distance"): how far
-    apart two map cells are under the chosen distance metric.
+    """distance(a, b, mode="square_radius_distance") / distance(x1, y1, x2,
+    y2, mode="square_radius_distance"): how far apart two ends are. An end
+    is a unit or a cell ([x, y], a location target). To a unit it is the
+    way to its nearest cell, as entity_distance measures: 0 for overlapping
+    bodies, 1 for adjacent ones whatever their size, none for ends on
+    different maps. Between four numbers (`entity[a].x, entity[a].y, ...`)
+    it is the way between those two cells.
 
     Modes:
       square_radius_distance  Chebyshev / "king's move" distance —
@@ -2435,15 +2439,8 @@ def _distance(x1: Any, y1: Any, x2: Any, y2: Any,
       Short aliases: "square_radius", "manhattan", "euclidean".
       Without a mode, the default_distance_metric rule.
 
-    Entity collisions are NOT considered — this is geometric distance
-    between two points, not pathfinding cost. A wall, another entity,
-    or off-map blockers between (x1,y1) and (x2,y2) don't change the
-    result. For "shortest traversable path" you'd want a separate
-    pathfind function (not in this engine yet).
-
-    Coordinates may be ints or floats; the four args must be numeric.
-    For entity-to-entity distance just pass entity[A].x, entity[A].y,
-    entity[B].x, entity[B].y.
+    Walls and units in between don't count: `find_path` is the way a unit
+    can walk.
     """
     def _num(v, name):
         if isinstance(v, bool) or not isinstance(v, (int, float)):
@@ -2474,6 +2471,52 @@ def _distance(x1: Any, y1: Any, x2: Any, y2: Any,
         return int(dx + dy)
     # euclidean — returns float by design
     return math.sqrt(dx * dx + dy * dy)
+
+
+def _distance_of_ends(cells: Callable, gap: Callable, dm: str) -> Callable:
+    """distance() in a match: a call with a unit among its ends measures
+    bodies (`gap`, entity_distance's measure; `dm` the match's metric), any
+    other goes to `cells` as typed. An end is a unit's id, a cell value or
+    two numbers in a row, by position or by keyword."""
+    def number(v: Any) -> bool:
+        return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+    def w(*a: Any, **k: Any) -> Any:
+        rest, named, ends = list(a), dict(k), []
+        while rest and len(ends) < 2:
+            n = 2 if number(rest[0]) and len(rest) > 1 \
+                and number(rest[1]) else 1
+            ends.append(rest[:n] if n == 2 else rest[0])
+            del rest[:n]
+        for x, y in (("x1", "y1"), ("x2", "y2"))[len(ends):]:
+            if x in named:
+                v = named.pop(x)
+                ends.append([v, named.pop(y)] if number(v) and y in named
+                            else v)
+        if not any(isinstance(e, str) or e is None for e in ends):
+            return cells(*a, **k)
+        if len(ends) < 2:
+            raise FormulaError("distance(...) needs two ends, units or "
+                               "cells: `distance(self, target)`.")
+        mode = rest.pop(0) if rest else named.pop("mode", None)
+        if rest or named:
+            extra = [f"`{v!r}`" for v in rest] + [f"`{x}=`" for x in named]
+            raise FormulaError(f"distance(a, b, mode) takes no "
+                               f"{', '.join(extra)}.")
+        for i, e in enumerate(ends):
+            if isinstance(e, list) and len(e) == 2 and all(
+                    number(v) and v % 1 == 0 for v in e):
+                ends[i] = e = [int(v) for v in e]
+            if not (isinstance(e, str) or e is None or _is_coord_value(e)):
+                raise FormulaError(f"distance(a, b, mode): `{_text_of(e)}` is "
+                                   f"no unit's id and no cell (`[3, 4]`, "
+                                   f"whole numbers).")
+        return gap(ends[0], ends[1], dm if mode is None else mode,
+                   "distance")
+    w.__name__ = "distance"
+    w.__doc__ = _distance.__doc__
+    w.__wrapped__ = cells
+    return w
 
 
 # Angle reference axes. Each entry is (dx, dy) — the unit vector
@@ -3365,8 +3408,8 @@ def _runtime_msg(e: BaseException) -> str:
 _UNITS_FORM = {
     "direction_to": " It takes two cells; from a unit's to another's: "
                     "`direction_to(entity_center(a), entity_center(b))`.",
-    "distance": " It measures two cells; between units (or a unit and a "
-                "cell) it is `entity_distance(a, b)`.",
+    "distance": " Each end is a unit or a cell: `distance(self, target)`, "
+                "`distance(self, [3, 4])`.",
     "can_see": " Whether a unit sees another: `b in visible_entities(a)`.",
     "has_los": " It takes two cells; between units it is "
                "`has_los_corners(a, b)`, and whether one sees the other "
@@ -17697,11 +17740,14 @@ class FormulaEngine:
             a cell ([x, y], a location target), so one range check serves
             a unit target and a cell target: entity_distance(self, target)
             <= source.range."""
+            return _gap_between(a_t, b_t, mode, "entity_distance")
+
+        def _gap_between(a_t: Any, b_t: Any, mode: Any, fname: str) -> Any:
             def end(t: Any) -> Tuple[Any, Any]:
                 """(the unit, None) or (None, the cell)."""
                 if _is_coord_value(t):
                     return None, t
-                return _resolve_entity(t, "entity_distance")[1], None
+                return _resolve_entity(t, fname)[1], None
             ea, ca = end(a_t)
             eb, cb = end(b_t)
             _distance(0, 0, 0, 0, mode)        # validates the metric name
@@ -17856,6 +17902,7 @@ class FormulaEngine:
         ns["void_add"] = _void_add
         ns["void_remove"] = _void_remove
         ns["entity_distance"] = _entity_distance
+        ns["_gap_between"] = _gap_between       # distance() takes it back
         ns["cell_blocked"] = _cell_blocked
         ns["cell_opaque"] = _cell_opaque
         ns["free_cell_near"] = _free_cell_near
@@ -19384,6 +19431,8 @@ class FormulaEngine:
             ns[fname] = _coord_lists(
                 fname, ns[fname], params, xs,
                 "map" in params or fname in _MAP_ARG_FUNCS)
+        ns["distance"] = _distance_of_ends(ns["distance"],
+                                           ns.pop("_gap_between"), dm)
         why = READ_ONLY_EVAL.get()
         if why:
             _read_only_namespace(ns, why)
@@ -20259,7 +20308,7 @@ COORD_PAIRS = {"x": "y", "x1": "y1", "x2": "y2", "from_x": "from_y",
                "origin_x": "origin_y", "to_x": "to_y"}
 _COORD_PARAM_NAMES = frozenset(COORD_PAIRS) | frozenset(COORD_PAIRS.values())
 # Words a documented form uses for one [x, y] argument.
-_DOC_COORD_WORDS = frozenset({"coord", "cell"})
+_DOC_COORD_WORDS = frozenset({"coord", "cell", "a", "b"})
 _REFERENCE_NS: Optional[Dict[str, Any]] = None
 _BUILTIN_SPECS: Optional[Dict[str, FnSpec]] = None
 DOC_KEYWORDS: Optional[Dict[str, Dict[str, str]]] = None
@@ -20674,6 +20723,7 @@ def function_reference() -> Dict[str, Dict[str, Any]]:
             "signature": sig, "doc": " ".join(doc.split()),
             "kind": ("changes" if name in ARG_MUTATING_MATCH_FUNCS
                      else "reads" if name in ARG_SAFE_MATCH_FUNCS
+                     or name == "distance"      # between units
                      else "pure"),
             "loopable": name in _LOOPABLE_FUNCS,
             "in_args": name in ARG_SAFE_FUNC_NAMES,

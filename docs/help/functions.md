@@ -642,10 +642,10 @@ disembark a rider to (x,y) or the nearest free cell, off its vehicle or off the 
 
 ### distance
 
-`distance(x1, y1, x2, y2, mode="square_radius_distance")`
+`distance(a, b, mode="square_radius_distance") / distance(x1, y1, x2, y2, mode="square_radius_distance")`
 
-*a pure helper (no match needed); usable in $().*  
-how far apart two map cells are under the chosen distance metric. Modes: square_radius_distance Chebyshev / "king's move" distance — max(|dx|, |dy|). Diagonal counts as one step, matching how !ent move treats diagonal directions when they're enabled. Returns int. (Default — most common in tile-based RPGs for spell range etc.) manhattan_distance Taxicab — |dx| + |dy|. Diagonals cost 2 steps. Use this for systems that forbid diagonal movement entirely. Returns int. euclidean_distance Straight-line — sqrt(dx^2 + dy^2), assuming each cell is 1x1. Returns float. alternating 5-10-5 (#641): every second diagonal step costs 2, max + min // 2. Returns int. Alias "5-10-5". Short aliases: "square_radius", "manhattan", "euclidean". Without a mode, the default_distance_metric rule. Entity collisions are NOT considered — this is geometric distance between two points, not pathfinding cost. A wall, another entity, or off-map blockers between (x1,y1) and (x2,y2) don't change the result. For "shortest traversable path" you'd want a separate pathfind function (not in this engine yet). Coordinates may be ints or floats; the four args must be numeric. For entity-to-entity distance just pass entity[A].x, entity[A].y, entity[B].x, entity[B].y.
+*reads the match; usable in $().*  
+how far apart two ends are. An end is a unit or a cell ([x, y], a location target). To a unit it is the way to its nearest cell, as entity_distance measures: 0 for overlapping bodies, 1 for adjacent ones whatever their size, none for ends on different maps. Between four numbers (`entity[a].x, entity[a].y, ...`) it is the way between those two cells. Modes: square_radius_distance Chebyshev / "king's move" distance — max(|dx|, |dy|). Diagonal counts as one step, matching how !ent move treats diagonal directions when they're enabled. Returns int. (Default — most common in tile-based RPGs for spell range etc.) manhattan_distance Taxicab — |dx| + |dy|. Diagonals cost 2 steps. Use this for systems that forbid diagonal movement entirely. Returns int. euclidean_distance Straight-line — sqrt(dx^2 + dy^2), assuming each cell is 1x1. Returns float. alternating 5-10-5 (#641): every second diagonal step costs 2, max + min // 2. Returns int. Alias "5-10-5". Short aliases: "square_radius", "manhattan", "euclidean". Without a mode, the default_distance_metric rule. Walls and units in between don't count: `find_path` is the way a unit can walk.
 
 ### drop
 
