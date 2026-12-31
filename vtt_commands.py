@@ -58,7 +58,7 @@ from logic import reserved_var_path_error, file_refs, _check_template_passives_c
 from logic import WATCHERS_KEY, near_rules, checked_new_var, check_template_looks, checked_glyph_write, checked_lifetime_when, cell_of_word, join_cell_words, is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD, FORMULAS_KEY, TEMPLATE_DEFINITIONS_KEY, TEMPLATE_DEFINITION_MODES
 
 # Formula engine (expression-only $(...) substitution here; full program eval used by !eval)
-from formula import hook_bindings, eval_typed, unknown_calls, STORED_FORMULAS, note_stored, UNKNOWN_FUNC_RE, function_ref_text, near_functions, is_dice_text, code_range as formula_code_range, resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL, validate_arg_safe
+from formula import DATA_FORMS, data_form_note, hook_bindings, eval_typed, unknown_calls, STORED_FORMULAS, note_stored, UNKNOWN_FUNC_RE, function_ref_text, near_functions, is_dice_text, code_range as formula_code_range, resolve_arg_token, FormulaEngine, EvalCtx, FormulaError, validate_program, validate_formula, normalize_body_source, _get_path, _set_path, roll_detail, roll_table_pick, dice_distribution, function_reference, check_table_text, split_table_rank, table_text, table_entries, table_order, table_adjustments, roll_named_table, table_odds_rows, ODDS_BUDGET, QUERY_HIDDEN, READ_ONLY_EVAL, validate_arg_safe
 
 import ast
 import os
@@ -50020,7 +50020,8 @@ registry.annotate_sub(
           "command that ends in a formula: without them it is taken as "
           "typed. `--trace` (first) "
           "lists what the formula did, in order: each `entity[x].path` / "
-          "`match.path` read with its value, and every var write and "
+          "`match.path` / `zone[x].path` (and the other stores') read with "
+          "its value, and every var write and "
           "delete the eval caused (old → new), including those made "
           "through functions and by the passives they set off (marked ↳). "
           "`!eval show \"<formula>\"` works it out step by step: "
@@ -50106,16 +50107,24 @@ async def eval_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             return await refuse(ctx, f"❌ {ex}\n" + _trace_text(trace))
         finally:
             VAR_TRACE.reset(token)
-        return await ctx.send(f"= `{val!r}`\n" + _trace_text(trace))
+        return await ctx.send(
+            ("" if val is None and trace else f"= `{val!r}`\n")
+            + _trace_text(trace))
     val = _eval_all_or_nothing(m, mgr, engine, src, eval_ctx)
     # For side-effect-only formulas (e.g. `for eid in entities_within(...):
     # entity[eid].hp = entity[eid].hp - 7`) the trailing assignment makes
     # the return value None, which prints as a confusing "= `None`".
     # The engine tracked which entities were mutated; surface that
     # instead so the user sees what actually happened.
-    if val is None and engine.affected_entities:
-        ids = ", ".join(f"`{eid}`" for eid in engine.affected_entities)
-        return await ctx.send(f"Affected {len(engine.affected_entities)} entit{'y' if len(engine.affected_entities) == 1 else 'ies'}: {ids}")
+    if val is None and (engine.affected_entities or engine.affected_stores):
+        n = len(engine.affected_entities)
+        out = []
+        if n:
+            out.append(f"Affected {n} entit{'y' if n == 1 else 'ies'}: "
+                       + ", ".join(f"`{e}`" for e in engine.affected_entities))
+        if engine.affected_stores:
+            out.append(_wrote_text(engine))
+        return await ctx.send("\n".join(out))
     if isinstance(val, str) and val[:4] == "```\n" and val[-4:] == "\n```":
         return await ctx.send(val)              # a table (columns())
     if val is None and _SCRIPT_LINE.get():
@@ -50152,7 +50161,16 @@ async def _eval_show(ctx: ReplyContext, m: Match, mgr: MatchManager,
     if engine.affected_entities:
         out.append("Affected: " + ", ".join(
             f"`{e}`" for e in engine.affected_entities))
+    if engine.affected_stores:
+        out.append(_wrote_text(engine))
     return await ctx.send("\n".join(out) or "= `None`")
+
+
+def _wrote_text(engine: Any) -> str:
+    """The stores and match vars an eval's assignments wrote."""
+    names = list(engine.affected_stores)
+    return "Wrote " + ", ".join(f"`{n}`" for n in names[:10]) + (
+        f" and {len(names) - 10} more" if len(names) > 10 else "")
 
 
 def _working_text(lines: List[str]) -> str:
@@ -50241,7 +50259,9 @@ def _trace_text(trace: List[Dict[str, Any]]) -> str:
         return "**Trace:** no var reads or writes."
     lines = []
     for t in trace[:_TRACE_SHOWN]:
+        # A store's `who` is its form up to the path (`zone[lava].`).
         where = (f"match.{t['path']}" if t["who"] == "match"
+                 else t["who"] + t["path"] if t["who"].endswith("].")
                  else f"entity[{t['who']}].{t['path']}")
         pre = "  " * t["depth"] + ("↳ " if t["depth"] else "")
         if t["kind"] == "read":
@@ -53430,6 +53450,10 @@ def _help_find(ctx: ReplyContext, mgr: MatchManager, words: List[str]) -> str:
             funcs.append((rank(name, ref["doc"]),
                           f"- `{_clip(ref['signature'], 70)}` — "
                           f"{_clip(_func_doc_body(ref), 110)}"))
+    for word, (form, text) in DATA_FORMS.items():
+        if hit(form, text):
+            funcs.append((rank(form, text),
+                          f"- `{form}` — {_clip(text, 110)}"))
     rules: List[Tuple[Tuple[bool, bool], str]] = []
     for name in sorted(RULES_REGISTRY):
         spec = RULES_REGISTRY[name]
@@ -53508,6 +53532,10 @@ def _help_function(m: Optional[Match], name: str) -> str:
             return (f"**`{fdef.signature()}`** — a function of this match "
                     f"(`!func`):" + _description_block(fdef.description)
                     + f"\n```\n{formula_text(fdef.body)}\n```")
+        word = re.split(r"[\[.]", name)[0]
+        if word in DATA_FORMS:                      # `zone`, `zone[lava].x`
+            form, text = DATA_FORMS[word]
+            return f"**`{form}`** — {text}\n{data_form_note(word)}"
         near = near_functions(name, function_reference())
         hint = function_ref_text(name)
         hint = (f" {hint}" if hint else
@@ -53532,6 +53560,10 @@ def _help_functions(kind: Optional[str]) -> str:
               else ["reads", "changes", "pure", "action"])
     out = [f"**Formula functions** ({len(ref)}; `!help function <name>` "
            f"for one)"]
+    if kind is None:
+        out.append("**Data read and written without one** (`!help function "
+                   "zone`): " + ", ".join(
+                       f"`{form}`" for form, _t in DATA_FORMS.values()))
     for g in groups:
         names = [n for n, r in ref.items()
                  if (r["loopable"] if g == "loopable" else r["kind"] == g)]

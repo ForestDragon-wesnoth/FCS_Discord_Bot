@@ -76,9 +76,10 @@ SKIP_SUBS = {("match", "remove"), ("match", "replay"), ("match", "rerun"),
              ("history", "import"), ("system", "import"),
              ("system", "export"), ("match", "journal"),
              ("history", "export")}
-# Roots whose commands are no undo step of the match, or a step of another
-# kind (a turn).
-NO_UNDO = {"turn", "undo", "history", "match", "system", "defvar",
+# Roots whose commands are no undo step of the match, a step of another
+# kind (a turn), or one that takes the place of the step before it (a retry:
+# an undo goes back before the command it ran again).
+NO_UNDO = {"turn", "undo", "retry", "history", "match", "system", "defvar",
            "defpassive", "gclamp", "log"}
 
 BOARD = r'''
@@ -179,6 +180,7 @@ template give keen hero inv.axe add
 template spawn goblin 2 9 map=main layers=elite
 alias def hurt "ent damage"
 watch add w "entity[gob].hp < 2" "say('low')"
+watch add w2 "zone[pit].heat > 3" "team[red].gold += zone[pit].heat\nmap[main].alarm = 1"
 selector def reds team=red
 match var set a.b 5
 map var set wind 3 map=main
@@ -273,7 +275,9 @@ RULES: List[Tuple[str, List[str]]] = [
 NUMBERS = ["0", "1", "2", "3", "5", "-1", "10", "17", "2.5", "+3", "-3",
            "999999999"]
 FORMULAS = ['"True"', '"None"', '"1 +"', '"entity[gob].hp"', '"[1,2]"', "-",
-            "`entity[gob].hp + 1`", "```py\nlen('a b')\n```"]
+            "`entity[gob].hp + 1`", "```py\nlen('a b')\n```",
+            '"zone[pit].heat += rule.edge"', '"team[red].gold -= 1"',
+            '"tile[2, 2, main].oil = 1"', '"status[imp].burn.level -= 1"']
 TEXTS = ['""', '" "', '"é🜁"', r'"a\nb"', "-", "none", "clear", "default",
          "on", "off", "yes", "no", "all", "x", "red", "#ff0000", '"a b"',
          "'[[0,0],[1,0]]'", "'{\"a\": 1}'", '{"a": [1, 2]}', "5", "cw",

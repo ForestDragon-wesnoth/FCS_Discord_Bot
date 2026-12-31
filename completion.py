@@ -767,9 +767,9 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
             return by_name(mgr.system_library(s, "tag_vocabulary")) if s else []
         return _declared_tags(mgr, ctx)
     if slot == "function":
-        from formula import function_reference
         own = (set(m.formula_functions) if m is not None else set())
-        return by_name(set(function_reference()) | own)
+        return by_name(set(formula.function_reference()) | own
+                       | set(formula.DATA_FORMS))
     if slot == "team":
         return _teams(mgr, ctx)
     if slot == "player":
@@ -1387,7 +1387,8 @@ def _complete(text: str, mgr, ctx) -> Tuple[int, List[str]]:
 # `until=` / `tally=` option, a formula rule's value) and inside an
 # unclosed `$(` anywhere, Tab completes the formula under the cursor:
 # built-in functions and the match's `!func`s, unit ids after `entity[`,
-# that unit's vars after `entity[x].`, match vars after `match.`, keyword
+# that unit's vars after `entity[x].`, match vars after `match.`, the
+# names and paths of `zone[...]`, `team[...]`, ... (#373, #488), keyword
 # names inside a call's parentheses, and the names the slot's hook binds.
 _FORMULA_SLOTS = frozenset({"formula", "expr", "expression", "body",
                             "condition", "effect"})
@@ -1594,6 +1595,77 @@ def _call_keywords(fname: str) -> List[str]:
                   and n not in ("cover_default", "body", "body_rect"))
 
 
+_STORE_OPEN = re.compile(r"(?<![\w.\]])({})\[\s*([\w-]*)$".format(
+    "|".join(formula.STORE_FORMS)))
+_STORE_PATH = re.compile(
+    r"(?<![\w.\]])({})\[\s*([\w-]+)\s*\]\.([\w.]*)$".format(
+        "|".join(formula.STORE_FORMS)))
+_RULE_PATH = re.compile(r"(?<![\w.\]])rule\.(\w*)$")
+
+
+def _status_paths(m, eid: Optional[str], ctx, frag: str) -> List[str]:
+    """`status[<unit>].` paths: the statuses the view sees on the unit and
+    the defined ones, then a status's fields."""
+    tree: Dict[str, Any] = {}
+    for name, d in m.status_definitions.items():
+        data = d.get("data") if isinstance(d, dict) else None
+        tree[name] = {"level": 1, "duration": 1,
+                      **(data if isinstance(data, dict) else {})}
+    if eid is not None:
+        held = m.presented_statuses(m.entities[eid], _view(m, ctx))
+        for name, inst in held.items():
+            tree[name] = {**tree.get(name, {}),
+                          **(inst if isinstance(inst, dict) else {})}
+    return _var_paths(tree, frag)
+
+
+def _store_candidates(code: str, m, mgr, ctx
+                      ) -> Optional[Tuple[int, List[str]]]:
+    """Completion inside `zone[`, after `zone[lava].` and after `rule.`:
+    the names and paths the caller may read, as `!ent var_add` and
+    `!status` complete them. None elsewhere."""
+    mt = _RULE_PATH.search(code)
+    if mt:
+        frag = mt.group(1)
+        s = mgr.systems.get(m.system_name) if m is not None else None
+        return len(frag), [r for r in _rule_names(mgr, s)
+                           if r.startswith(frag)]
+    mt = _STORE_OPEN.search(code)
+    if mt:
+        kind, frag = mt.groups()
+        if m is None:
+            return len(frag), []
+        names = {"zone": lambda: _zones(m, ctx),
+                 "team": lambda: ["self"] + _teams(mgr, ctx),
+                 "map": lambda: ["self"] + _map_names(m, ctx),
+                 "group": lambda: _group_names(m, ctx),
+                 "player": lambda: _players(mgr, m, ctx),
+                 "status": lambda: ["self"] + _entity_ids(mgr, ctx),
+                 "tile": lambda: ["self"] + _entity_ids(mgr, ctx),
+                 "corpse": lambda: _corpse_ids(mgr, ctx)}[kind]()
+        return len(frag), [f"{n if n.isidentifier() else repr(n)}]."
+                           for n in names if n.startswith(frag)]
+    mt = _STORE_PATH.search(code)
+    if mt is None:
+        return None
+    kind, name, frag = mt.groups()
+    if m is None:
+        return len(frag), []
+    from vtt_commands import _var_reader
+    reader = _var_reader(ctx, mgr, mgr.active_by_channel.get(
+        getattr(ctx, "channel_key", None)))
+    if kind == "status":
+        paths = _status_paths(m, name if name in _entity_ids(mgr, ctx)
+                              else None, ctx, frag)
+    elif kind == "corpse":
+        paths = _var_paths(_corpse_vars(mgr, ctx, name), frag)
+    elif kind == "tile":
+        paths = []
+    else:
+        paths = _store_paths(m, ctx, (kind, name), reader, frag)
+    return len(frag), [p for p in paths if p.startswith(frag)]
+
+
 def _formula_candidates(ftext: str, mgr, ctx, hooks: Set[str],
                         params: List[str], safe_only: bool
                         ) -> Tuple[int, List[str]]:
@@ -1627,6 +1699,9 @@ def _formula_candidates(ftext: str, mgr, ctx, hooks: Set[str],
             return len(frag), []
         return len(frag), [p for p in _var_paths(m.vars, frag)
                            if p.startswith(frag)]
+    got = _store_candidates(code, m, mgr, ctx)
+    if got is not None:
+        return got
     mt = _FORMULA_IDENT.search(code)
     frag = mt.group(0) if mt else ""
     if frag and code[:len(code) - len(frag)].endswith("."):
@@ -1638,6 +1713,7 @@ def _formula_candidates(ftext: str, mgr, ctx, hooks: Set[str],
         funcs |= set(m.formula_functions)
     names |= {f"{f}(" for f in funcs}
     names |= {"entity[", "match."} if not safe_only else {"entity["}
+    names |= {f"{k}[" for k in formula.STORE_FORMS} | {"rule."}
     names |= set(formula._ENTITY_TOKEN_NAMES) | set(formula.ALWAYS_BOUND)
     names |= {"true", "false", "none"} | set(params)
     for kind in hooks:

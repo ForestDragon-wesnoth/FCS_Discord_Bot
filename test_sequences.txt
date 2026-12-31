@@ -73947,7 +73947,7 @@ SCENARIO 1842 — Player data in a renamed var's formulas, and stores read as un
 !eval cheer('ox')
 ?? = `13`
 !eval entity[team:red].luck
-?? `team:red` is a store: `var_get('team:red', '<path>')` reads it
+?? `team:red` is a store: `team[red].<path>` reads it
 !eval entity['team:red'].luck
 ?? `team:red` is a store
 !eval team:red
@@ -73956,7 +73956,7 @@ SCENARIO 1842 — Player data in a renamed var's formulas, and stores read as un
 Expected: HARNESS-ALLOWS-ERRORS. `!var rename` renames a var on the units: a
 path read from a team's or a player's data keeps its name (a player's was
 rewritten too, and the formula then counted somewhere else). A store written
-where a unit belongs is refused with the function that reads it.
+where a unit belongs is refused with the form that reads it.
 
 
 SCENARIO 1843 — Answers to choose_many / choose_split: every written form
@@ -75050,3 +75050,259 @@ SCENARIO 1869 — The `bounce` shape in the area commands (#665): preview, a zon
 
 Expected: every command that takes a shape takes `bounce <x> <y> <tx>
 <ty> <length>` with `bounces=`, `edges=` and `bounce_all=`.
+
+SCENARIO 1870 — Brackets for the other stores (#373, #488): `zone[lava].heat`, `team[red].gold`, `map[deck].alarm`, `tile[3, 4].oil`, `group[wolves].morale`, `player[me].luck`, `status[ox].burn.level`, `corpse[gob].gold`
+--------------------------------------------------------------------------------
+!match new sc1870 Brackets 12 8
+!match use sc1870
+!zone new lava rect 1 1 3 3
+!zone set lava heat 4
+!ent add hero Hero 20 5 5 9 team=red
+!ent add ox Ox 30 7 5 5 team=blue footprint_w=2 footprint_h=2
+!ent add gob Gob 1 1 8 1 team=blue gold=3
+!map add deck 5 5
+!ent group create wolves
+!eval zone[lava].heat -= 1
+?? Wrote `zone[lava].heat`
+!assert "zone[lava].heat == 3 and zone_get('lava', 'heat') == 3"
+!eval "team[red].gold = 5\nteam[red].gold += 2\nmap[deck].alarm = True\ntile[3, 4, main].oil = 1\ntile[1, 1, deck].oil = 2"
+?? Wrote `team[red].gold`, `map[deck].alarm`, `tile[3, 4, main].oil`, `tile[1, 1, deck].oil`
+!assert "team[red].gold == 7 and map[deck].alarm and tile[3, 4, main].oil == 1 and tile[1, 1, deck].oil == 2"
+!eval "group[wolves].morale = 3\nplayer[me].luck = 1"
+!assert "var_get('group:wolves', 'morale') == 3 and player[me].luck == 1"
+!status apply ox burn 2
+!eval status[ox].burn.level += 1
+?? Affected 1 entity: `ox`
+!assert "status[ox].burn.level == 3 and status[ox].burn['level'] == 3"
+!ent damage gob 5
+!eval corpse[gob].gold += 1
+!assert "corpse[gob].gold == 4 and corpse_var('gob', 'gold') == 4"
+## A unit in the brackets: its team, its map, the cell it stands on
+!eval --as ox "team[self].gold = 9\nmap[self].seen = 1\ntile[self].mud = 2"
+!assert "team[blue].gold == 9 and map[main].seen == 1 and tile[7, 5, main].mud == 2"
+## Lists, indexes, a name held in a local, a loop
+!eval "zone[lava].queue = ['a', 'b']\nzone[lava].queue[1] = 'c'\nz = 'lava'\nzone[z].n = len(zone[z].queue)"
+!assert "zone[lava].queue == ['a', 'c'] and zone[lava].n == 2"
+!eval "for z in zone_names():\n  zone[z].heat *= 10"
+!eval map_with(zone_names(), lambda z: zone[z].heat)
+?? = `[30]`
+!undo command 1
+!assert "zone[lava].heat == 3"
+!eval --trace "zone[lava].heat += team[red].gold"
+?? read zone[lava].heat = 3 >> read team[red].gold = 7 >> write zone[lava].heat: 3 → 10
+!clamp add zone:lava heat max=12
+!eval zone[lava].heat += 50
+!assert "zone[lava].heat == 12"
+
+Expected: the brackets read and write what the stores' functions do, with
+the store's clamps and one undo step; `ox` covers four cells and its
+`tile[self]` is the cell it is anchored on. `!eval` names what it wrote.
+
+
+SCENARIO 1871 — What the brackets refuse (#373, #488): something missing, a store that isn't there, a whole status, a rule; locals win. HARNESS-ALLOWS-ERRORS HARNESS-ALLOWS-SYNTAX-ERRORS
+--------------------------------------------------------------------------------
+!match new sc1871 Refusals 12 8
+!match use sc1871
+!zone new lava rect 1 1 3 3
+!ent add hero Hero 20 5 5 9 team=red
+!status apply hero burn 2
+!eval zone[lava].heat
+?? Zone `lava` has no `heat`. >> `zone_get('lava', 'heat', 0)` reads 0
+!eval zone[lva].heat = 1
+?? Zone 'lva' not found
+!assert "not zone_exists('lva')"
+!eval team[red].gold += 1
+?? Team `red` has no `gold`. >> `team_get('red', 'gold', 0)`
+!eval tile[3, 4].oil
+?? Tile (3,4) has no `oil`. >> `tile_get(3, 4, 'oil', 0)`
+!eval tile[30, 4].oil = 1
+?? (30,4) outside 12x8
+!eval team[hero].gold
+?? `hero` is a unit; its team's data is `team[entity['hero'].team].<path>`
+!eval status[hero].burn = 3
+?? is the whole status >> `status[...].burn.level = 2`
+!eval status[hero].ice.level
+?? `status_has('hero', 'ice')`
+!eval corpse[hero].hp
+?? isn't dead: `entity[hero].hp`
+!eval zone[lava]
+?? `zone[...]` needs the path after it: `zone[lava].heat`
+!eval zone.heat
+?? A zone's data is written `zone[lava].heat`
+!eval entity[team:red].gold
+?? `team[red].<path>` reads it
+## Rules read by name, never written
+!system rule new default crit int default=19
+!assert "rule.crit == 19 and rule.max_maps_per_match == rule_get('max_maps_per_match')"
+!eval rule.max_map_per_match
+?? Did you mean `rule.max_maps_per_match`
+!eval rule.crit = 3
+?? only reads: a rule is changed with `!system set
+## A local, a parameter or a loop variable of that name wins
+!eval "zone = {'x': 5}\nteam = [1, 2]\nzone['x'] + team[1]"
+?? = `7`
+!func def pick2 tile "tile[0] + tile[1]"
+!eval pick2([3, 4])
+?? = `7`
+!eval sort_by([3, 1], lambda map: map)
+?? = `[1, 3]`
+!eval "zone = 'lava'\nzone[lava].heat"
+?? `zone` is a local, a parameter or a binding here
+## Read-only places take the reads alone
+!eval "zone[lava].heat = 2"
+!roll 1d1+$(zone[lava].heat)
+?? **3**
+!roll 1d1+$(zone[lava].heat * rule.crit)
+?? **39**
+!roll 1d1+$(zone[lava].heat = 5)
+?? must be a read-only expression
+!assert "zone[lava].heat == 2"
+
+Expected: every refusal names the store and the way to read it with a
+default; nothing is created by a mistyped name; a formula that already
+used one of the words as a local reads as before.
+
+
+SCENARIO 1872 — Brackets in play: an action on a zone and a cell, a passive, a tick, a watcher, `eval_at`
+--------------------------------------------------------------------------------
+!match new sc1872 InPlay 12 8
+!match use sc1872
+!zone new trap rect 4 4 5 5
+!zone set trap armed true
+!zone set trap damage 3
+!ent add hero Hero 20 2 2 9 team=red
+!ent add ox Ox 30 7 4 5 team=blue footprint_w=2 footprint_h=2
+!ent set_var hero actions.disarm.target zone
+!ent set_var hero actions.disarm.body "if not zone[target].armed: fail('already disarmed')\nzone[target].armed = False\nteam[self].xp = team_get(self, 'xp', 0) + 1\nsay('{target} is safe, xp {team[self].xp}')"
+!ent set_var hero actions.oil.target location
+!ent set_var hero actions.oil.body "tile[target].oil = True\ntile[target.x + 1, target.y].oil = True"
+!zone hook trap on_enter "if zone[zone_name].armed: entity[self].hp -= zone[zone_name].damage"
+!passive add ox stomp on_turn_start "map[self].quake = map_var_get('quake', 0) + 1\ntile[self].cracked = True"
+!status def burn maxlevel=5
+!status tick burn "entity[self].hp -= status[self].burn.level\nstatus[self].burn.level -= 1"
+!watch add alarm "map[main].quake >= 1" "team[blue].fury = 2"
+!ent move ox 2 left
+!assert "entity[ox].hp == 27"
+!action hero disarm trap
+?? trap is safe, xp 1
+!action hero disarm trap
+?? already disarmed
+!assert "team[red].xp == 1 and not zone[trap].armed"
+!action hero oil 3 7
+!assert "tile[3, 7].oil and tile[4, 7].oil"
+!status apply ox burn 3
+!turn next
+!turn next
+!assert "map[main].quake == 1 and tile[ox].cracked and team[blue].fury == 2"
+!assert "tile[5, 4].cracked and not tile_has(6, 4, 'cracked')"
+!turn next
+!assert "status[ox].burn.level == 2 and entity[ox].hp == 24"
+!ent set_var hero formulas.hurt "status[u].burn.level * n + zone[trap].damage"
+!eval eval_at('hero', 'hurt', u='ox', n=10)
+?? = `23`
+
+Expected: the 2x2 ox walks into the armed trap (3 damage); disarming it
+twice is refused and the second try gives no xp; its passive, the watcher
+and the burn's tick write their stores.
+
+
+SCENARIO 1873 — Search, renames, lint and Tab read the brackets (§7.25)
+--------------------------------------------------------------------------------
+!match new sc1873 Names 12 8
+!match use sc1873
+!zone new lava rect 1 1 3 3
+!zone set lava heat 4
+!zone set lava depth.now 2
+!ent add hero Hero 20 5 5 9 team=red
+!map add deck 5 5
+!status def burn maxlevel=5
+!status apply hero burn 2
+!watch add w "zone[lava].heat > 9" "zone[lava].heat = 0\nmap[deck].alarm = 1\ntile[1, 1, deck].wet = 1"
+!passive add hero p on_turn_start "status[self].burn.level -= 1\nz = 'lava'\nzone[z].heat += zone['lava'].heat"
+!search name:zone:lava
+?? zone `lava` in match `sc1873`: 4 hit(s)
+!search name:status:burn
+?? passive `p` line 1
+!zone rename lava magma
+?? watcher `w` condition line 1: `zone[magma].heat > 9`
+!status rename burn fire
+?? `status[self].fire.level -= 1`
+!map rename deck hold
+?? `map[hold].alarm = 1` >> `tile[1, 1, hold].wet = 1`
+## A name the bare word can't say goes in quotes
+!zone rename magma hot-rock
+!eval zone['hot-rock'].heat
+?? = `4`
+!assert "zone['hot-rock'].heat == 4"
+!search zone['hot-rock']
+?? 3 hit(s)
+!turn next
+!assert "zone['hot-rock'].heat == 8 and status[hero].fire.level == 1"
+## After a dot there is no other spelling: the rename leaves it and says so
+!status rename fire class
+?? `.class` can't be written after a dot
+!status rename class fire
+!zone delete hot-rock
+?? hot-rock
+!system lint default
+## Tab
+!zone new pit rect 5 5 6 6 map=main
+!zone set pit depth.now 2
+?tab "!eval zone["
+?? → '!eval zone[pit].'
+?tab "!eval zone[pit].d"
+?? depth.
+?tab "!eval zone[pit].depth."
+?? depth.now
+?tab "!eval 1 + status[hero].f"
+?? fire.
+?tab "!eval rule.max_maps"
+?? rule.max_maps_per_match
+?tab "!eval zo"
+?? zone[
+## Help
+!help function zone
+?? `zone[<zone>].<path>` >> `zone_get('lava', 'heat', 0)`
+!help find corpse gold
+?? `corpse[<id>].<path>`
+!help functions
+?? `rule.<name>`
+
+Expected: the formula index sees a store's name in its brackets and a
+status's or a rule's after the dot, so a rename rewrites them; Tab offers
+the names and paths the reader may see.
+
+
+SCENARIO 1874 — A fogged player's `$()` with brackets: a hidden unit isn't confirmed, Tab offers what the view sees (§7.14)
+--------------------------------------------------------------------------------
+!match new sc1874 Fogged 30 8
+!match use sc1874
+!ent add hero Hero 20 2 2 9 team=red
+!ent add ox Ox 30 20 4 5 team=blue footprint_w=2 footprint_h=2
+!ent add gob Gob 1 24 2 5 team=blue gold=9
+!ent damage gob 5
+!zone new pit rect 20 1 22 3
+!zone new camp rect 1 1 2 2
+!zone set camp food 3
+!system set default fog_enabled_by_default true
+!system set default zone_visibility_condition "can_see('hero', tile_x, tile_y)"
+!as view red
+!as player pat
+!roll 1d1+$(zone[camp].food)
+?? **4**
+!roll 1d1+$(team[ox].gold)
+?? Team `ox` has no `gold`
+?! is a unit
+!roll 1d1+$(corpse[ox].gold)
+?? no corpse with id 'ox'
+?! isn't dead
+?tab "!roll $(zone["
+?? camp].
+?! pit
+?tab "!roll $(status["
+?? hero].
+?! ox
+?tab "!roll $(corpse["
+?! gob
+
+Expected: a hint that names a unit names only one the view sees.

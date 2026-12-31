@@ -3,6 +3,58 @@
 
 505 functions, as `!help function <name>` describes them.
 
+## Reading and writing data
+
+These need no function (`!help function zone` shows one).
+
+Reads and writes (a write isn't allowed in `$()`). A plain word in the brackets is the name itself, unless a local of the formula has that name; a name with other characters goes in quotes. A formula with a local called `zone` keeps its local.
+
+### `entity[<unit>].<path>`
+
+a unit's var: `entity[self].hp -= 3`, `entity[orc].bag[0].name`. In the brackets a unit's id, a token (`self`, `this`, `target`, ...) or a local holding an id; `x`, `y`, `name` and `map` read where it stands and what it is called. With a default: `var_get(eid, 'path', 0)`.
+
+### `match.<path>`
+
+a match var (`!match var`): `match.weather = 'rain'`. With a default: `match_var_get('path', 0)`.
+
+### `zone[<zone>].<path>`
+
+a zone's data: `zone[lava].heat -= 1`, `zone[zone_name].armed = False`. With a default: `zone_get('lava', 'heat', 0)`.
+
+### `team[<team>].<path>`
+
+a team's data: `team[red].gold += 5`; `team[self].gold` is that of the unit's team. With a default: `team_get('red', 'gold', 0)`.
+
+### `map[<map>].<path>`
+
+a map's vars: `map[deck].alarm = True`; `map[self].alarm` are those of the map the unit stands on. With a default: `map_var_get('alarm', 0, map='deck')`.
+
+### `tile[<x>, <y>].<path>`
+
+a cell's tile data: `tile[3, 4].oil = True`, `tile[3, 4, deck].oil` on another map, `tile[target].oil` for a cell held in a local or an action's target, `tile[self].oil` for the cell a unit stands on. With a default: `tile_get(3, 4, 'oil', 0)`.
+
+### `group[<group>].<path>`
+
+a unit group's data: `group[wolves].morale -= 1`. With a default: `var_get('group:wolves', 'morale', 0)`.
+
+### `player[<name>].<path>`
+
+a player's data (`!player`): `player[ana].luck += 1`. With a default: `var_get('player:ana', 'luck', 0)`.
+
+### `status[<unit>].<status>.<field>`
+
+a field of a status the unit has: `status[self].burn.level -= 1`; `status[self].burn` reads the whole status. status_apply and status_remove give and take one. With a default: `status_get(self, 'burn', 'level', 0)`.
+
+### `corpse[<id>].<path>`
+
+a var of a dead unit's corpse: `corpse[gob].gold = 0`. With a default: `corpse_var('gob', 'gold', 0)`.
+
+### `rule.<name>`
+
+a gamerule or a rule of your own (`!system rule`), read only: `rule.crit_range`. With its name in a local: `rule_get(name)`.
+
+## Functions
+
 ### abs
 
 `abs(x)`

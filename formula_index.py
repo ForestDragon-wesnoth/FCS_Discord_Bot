@@ -21,6 +21,7 @@ from __future__ import annotations
 import ast
 import copy
 import json
+import keyword
 import re
 from typing import (Any, Callable, Dict, Iterable, Iterator, List,
                     NamedTuple, Optional, Set, Tuple)
@@ -1767,7 +1768,8 @@ def name_table_drift() -> List[str]:
 class Ref(NamedTuple):
     """A name of a stored thing a formula gives: `kind`, `value`, the span
     of its literal (quotes included) in the stored text, its line, `via`
-    (literal / local / list / param / text) and whether it is certain
+    (literal / local / list / param / text; word: bare in a store's
+    brackets, attr: after a dot) and whether it is certain
     (False inside macro / alias text with holes, or a whole-word text
     mention)."""
     kind: str
@@ -1958,6 +1960,7 @@ class _Analyzer:
                     return _EMPTY._replace(error=str(ex.msg))
             else:
                 return _EMPTY._replace(error=str(ex.msg))
+        _formula.mark_stores(tree, self.params.union(self.func_params))
         self._collect_locals(tree)
         names: List[Tuple[str, int]] = []
         lambda_params = {a.arg for n in ast.walk(tree)
@@ -2343,6 +2346,47 @@ class _Analyzer:
         return "local", None
 
     # -- entity[X].a.b and other attribute chains ---------------------
+    def _bracket_name(self, kind: str, node: ast.AST) -> None:
+        """What `node`, in the brackets of a store (`zone[lava].heat`),
+        names: a bare word that is no local, parameter, token or binding is
+        the name itself."""
+        if isinstance(node, ast.Name):
+            if node.id in _TOKENS:
+                return                  # `team[self]`: its unit's
+            if node.id not in self.locals \
+                    and node.id not in self.func_params:
+                if node.id in self.params or node.id in _bindings():
+                    self._unfollowed(kind, node, _why(node))
+                else:
+                    self.refs.append(Ref(kind, node.id, self.t.span(node),
+                                         node.lineno, "word"))
+                return
+        elif isinstance(node, ast.Constant) and type(node.value) is int:
+            self.refs.append(Ref(kind, str(node.value), self.t.span(node),
+                                 node.lineno, "word"))
+            return
+        self._named(kind, node)
+
+    def _store_chain(self, kind: str, cur: ast.AST, first: ast.Attribute
+                     ) -> bool:
+        """The names of `zone[lava].heat`, `status[u].burn.level`, `rule.x`
+        (#373, #488): `cur` the brackets, `first` the attribute right after
+        them. True when its path is a unit var's (a corpse's)."""
+        def word(node: ast.Attribute, k: str) -> None:
+            end = self.t.span(node)[1]
+            self.refs.append(Ref(k, node.attr, (end - len(node.attr), end),
+                                 node.end_lineno, "attr"))
+        if kind == "rule":
+            word(first, "rule")
+        elif kind == "status":
+            word(first, "status")
+        elif kind == "tile":
+            if isinstance(cur.slice, ast.Tuple) and len(cur.slice.elts) == 3:
+                self._bracket_name("map", cur.slice.elts[2])
+        elif kind in ("zone", "team", "map", "group"):
+            self._bracket_name(kind, cur.slice)
+        return kind == "corpse"
+
     def _attr_chain(self, node: ast.Attribute) -> None:
         """Record the outermost attribute chain rooted at entity[X],
         `match`, or an action's attribute roots."""
@@ -2351,17 +2395,22 @@ class _Analyzer:
             return
         parts: List[str] = []
         cur: ast.AST = node
+        first = node
         while isinstance(cur, ast.Attribute):
             parts.append(cur.attr)
             if isinstance(cur.value, ast.Attribute):
                 cur.value._fi_inner = True          # type: ignore[attr-defined]
-            cur = cur.value
+            first, cur = cur, cur.value
         parts.reverse()
         path = ".".join(parts)
         write = isinstance(node.ctx, ast.Store) or bool(
             getattr(node, "_fi_aug", False))
-        if isinstance(cur, ast.Subscript) and isinstance(cur.value, ast.Name) \
-                and cur.value.id == "entity":
+        store = getattr(first, "fcs_store", None) or getattr(
+            cur, "fcs_store", None)
+        if store is not None and not self._store_chain(store, cur, first):
+            return
+        if store is not None or isinstance(cur, ast.Subscript) and isinstance(
+                cur.value, ast.Name) and cur.value.id == "entity":
             idx = cur.slice
             root, unit = self._unit_root(idx)
             start = self.t.span(cur)[1] + 1
@@ -2407,9 +2456,15 @@ def formula_free_names(text: str) -> frozenset:
     called = {_formula.called_name(n) for n in ast.walk(tree)
               if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
               } | {"attempt"}
+    _formula.mark_stores(tree)
     index = {id(n.slice) for n in ast.walk(tree)
-             if isinstance(n, ast.Subscript)
-             and isinstance(n.value, ast.Name) and n.value.id == "entity"}
+             if _formula._entity_subscript(n)}
+    # `zone[...]` and `rule.x` read a store: their words are no names.
+    index |= {id(n.value) for n in ast.walk(tree)
+              if getattr(n, "fcs_store", None) is not None}
+    index |= {id(n.slice.elts[2]) for n in ast.walk(tree)
+              if getattr(n, "fcs_store", None) == "tile"
+              and isinstance(n.slice, ast.Tuple) and len(n.slice.elts) == 3}
     return frozenset(
         n.id for n in ast.walk(tree)
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
@@ -3069,7 +3124,8 @@ def _never_started(text: str, params: Any) -> List[Tuple[int, str]]:
         tree = _formula.parse_formula(_formula.normalize_body_source(text))
     except (SyntaxError, _formula.FormulaError):
         return []
-    begun: Set[str] = set(params) | {"match", "entity"}
+    begun: Set[str] = set(params) | {"match", "entity", "rule",
+                                     *_formula.STORE_FORMS}
     added: Dict[str, Tuple[int, bool]] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
@@ -3269,6 +3325,24 @@ def _literal_edit(text: str, span: Tuple[int, int], old: str, new: str,
     return None
 
 
+def _word_edit(sl: Slot, r: Ref, old: str, new: str) -> Optional[str]:
+    """The replacement of a name written without quotes: a store's in its
+    brackets (`zone[lava]`), quoted when the bare word would read as
+    something else there, or one after a dot (`status[u].burn.level`,
+    `rule.x`), None when `new` can't stand after one."""
+    text = sl.text
+    if text[r.span[0]:r.span[1]] != old:
+        return None
+    word = new.isidentifier() and not keyword.iskeyword(new)
+    if r.via == "attr":
+        return new if word else None
+    taken = new in _TOKENS or new in _bindings() \
+        or new in sl.params or new in sl.func_params \
+        or new in _formula.LOWERCASE_CONSTANTS \
+        or re.search(rf"(?<!\w){re.escape(new)}(?!\w)", text)
+    return new if word and not taken else f"'{new}'"
+
+
 def plan_rename(slots: List[Slot], kind: str, old: str, new: str,
                 funcs: Optional[Dict[str, Tuple[Tuple[str, ...],
                                                 Dict[str, Any]]]] = None,
@@ -3304,9 +3378,14 @@ def plan_rename(slots: List[Slot], kind: str, old: str, new: str,
         for r in a.refs:
             if r.kind != kind or r.value != old:
                 continue
-            rep = _literal_edit(text, r.span, old, new, bare=r.via == "text")
+            rep = (_word_edit(sl, r, old, new) if r.via in ("word", "attr")
+                   else _literal_edit(text, r.span, old, new,
+                                      bare=r.via == "text"))
             if rep is None or not r.certain and sl.mode != "command":
-                left.append(hit(sl, r.line, r.span, "not a plain literal"))
+                left.append(hit(sl, r.line, r.span,
+                                f"`.{new}` can't be written after a dot"
+                                if r.via == "attr" else
+                                "not a plain literal"))
                 continue
             edits.append((r.span, rep))
             cover.append(r.span)
