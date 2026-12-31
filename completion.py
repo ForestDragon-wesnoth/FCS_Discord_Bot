@@ -115,6 +115,8 @@ def _bare(word: str, in_group: bool) -> tuple:
                      or word in _KIND_SLOTS
                      or not re.fullmatch(r"[A-Za-z_][\w:-]*", word)):
         return ("slot", word)          # `=n`, `+n`: a value, not a word
+    if word == "N":
+        return ("slot", "n")            # `[N]`: how many
     if ":" in word:
         # `group:NAME`: the literal part, continued by the name.
         return ("lit", word.split(":", 1)[0].lower() + ":")
@@ -1271,10 +1273,25 @@ def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
     else:
         # An option whose values are fixed words (`follow=team|off|default`,
         # `save_entities_inside=<on|off>`): the words its usage names.
+        # One that names a unit (`from=<eid>`): the units, and the dead ones
+        # an undo can bring back.
         key = word.split("=", 1)[0].lower()
         if key in walk.keys:
             out |= {f"{key}={v}" for v in _option_words(root, key)}
+            if _option_names_unit(root, sub, key):
+                out |= {f"{key}={v}" for v in _entity_ids(mgr, ctx) + (
+                    _corpse_ids(mgr, ctx) if root in ("undo", "history")
+                    else [])}
     return by_name(out)
+
+
+def _option_names_unit(root: str, sub: Optional[str], key: str) -> bool:
+    """Whether a `key=<eid>` / `key=<unit>` option of the command (its
+    subcommand's usage, else the root's) takes a unit."""
+    meta = registry._help.get(root) or {}
+    text = ((meta.get("subs") or {}).get(sub or "") or meta).get("usage") or ""
+    return re.search(r"(?<![\w.])" + re.escape(key) + r"=<(eid|unit)>",
+                     text) is not None
 
 
 def _option_words(root: str, key: str) -> List[str]:

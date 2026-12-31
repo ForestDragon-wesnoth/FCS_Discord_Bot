@@ -241,13 +241,15 @@ def picture(mgr) -> Dict[Tuple[str, ...], str]:
         state.pop("rules", None)
         out[("match", mid)] = _text(state)
         if m.rules.get("persist_undo_history", True):
-            for snap in m.history.all_snapshots():
+            for snap in m.history.stored_snapshots():
                 state = dict(snap.state)
                 state.pop("rules", None)
                 out[("undo step", mid, str(snap.sequence))] = _text(state)
             out[("earlier definitions", mid)] = _text(m.history.definitions)
             out[("player changes to undo", mid)] = _text(
                 m.history.player_log)
+            out[("undos to take back", mid)] = _text(
+                [step.meta() for step in m.history.redo])
         for i, entry in enumerate(m.journal.entries() if m.journal else ()):
             out[("journal entry", mid, str(entry.get("n", f"?{i}")))] = \
                 _text(entry)
@@ -582,6 +584,14 @@ class Play:
             lambda: f"!system table revert {system} disk_t",
             lambda: f"!undo command {n(1, 3)} confirm",
             lambda: "!undo turn 1 confirm",
+            lambda: f"!undo command {n(1, 3)} unit={unit}",
+            lambda: f"!history restore disk{n(0, 2)} unit={unit}",
+            lambda: f"!history restore disk{n(0, 2)} confirm",
+            lambda: "!redo",
+            lambda: "!redo",
+            lambda: "!redo 2",
+            lambda: "!retry",
+            lambda: "!retry new_dice",
             lambda: f"!history save disk{n(0, 2)}",
             lambda: f"!history delete disk{n(0, 2)}",
             lambda: f"!history export disk{n(0, 2)} disk_e overwrite",
@@ -600,6 +610,7 @@ class Play:
                     f"{pick(['true', 'true', 'false'])}",
             lambda: f"!system set {system} autosave_command_retention_turns "
                     f"{n(1, 3)}",
+            lambda: f"!system set {system} redo_steps {pick([0, 1, 10])}",
             lambda: "!system new disk_sys",
             lambda: "!system remove disk_sys",
             lambda: "!system undo confirm",

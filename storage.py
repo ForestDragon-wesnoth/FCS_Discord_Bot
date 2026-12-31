@@ -1423,13 +1423,14 @@ class Storage:
                 raw, lambda seq, k=key, mid=m.id: self._snap_file(k, mid, seq))
             if m.history.index_stale:
                 self._unsure.setdefault(key, set()).add(ipath)
-            gone = [s.sequence for s in m.history.all_snapshots()
+            gone = [s.sequence for s in m.history.stored_snapshots()
                     if not os.path.exists(s.path)]
             if gone:
-                had = {s.sequence for s in m.history.all_snapshots()}
+                had = {s.sequence for s in m.history.stored_snapshots()}
                 m.history.discard(gone)
                 self._lost_note(key, m.id, sorted(
-                    had - {s.sequence for s in m.history.all_snapshots()}))
+                    had - {s.sequence
+                           for s in m.history.stored_snapshots()}))
         except Exception as ex:  # noqa: BLE001
             m.history = MatchHistory()
             dest_dir = os.path.join(self.server_dir(key), "corrupt")
@@ -1506,7 +1507,7 @@ class Storage:
                                            "index.json")):
                 w["index"][mid] = _dump(h.index())
                 w["seqs"][mid] = {s.sequence: s.base
-                                  for s in h.all_snapshots()}
+                                  for s in h.stored_snapshots()}
 
     # ---- committing -------------------------------------------------------
     def _plan(self, mgr: MatchManager, w: Dict[str, Any]
@@ -1564,7 +1565,7 @@ class Storage:
                 # every commit of the server. A snapshot whose base changed
                 # (a merge on prune, match_history._relink) is written anew.
                 lost = []
-                for s in h.all_snapshots():
+                for s in h.stored_snapshots():
                     # One without a path was never written: a match made
                     # again under the id counts its snapshots from 1 too.
                     if s.sequence not in old_seqs or s.path is None \
@@ -1575,14 +1576,14 @@ class Storage:
                         except HistoryError:
                             lost.append(s.sequence)
                 if lost:
-                    had = {s.sequence for s in h.all_snapshots()}
+                    had = {s.sequence for s in h.stored_snapshots()}
                     h.discard(lost)
-                    kept = {s.sequence for s in h.all_snapshots()}
+                    kept = {s.sequence for s in h.stored_snapshots()}
                     self._lost_note(key, mid, sorted(had - kept))
                     for path in [self._snap_file(key, mid, q) for q in
                                  range(1, h._seq + 1) if q not in kept]:
                         plan.pop(path, None)
-                snaps = h.all_snapshots()
+                snaps = h.stored_snapshots()
                 seqs = {s.sequence: s.base for s in snaps}
                 for seq in set(old_seqs) - set(seqs):
                     plan[self._snap_file(key, mid, seq)] = None
@@ -1608,7 +1609,7 @@ class Storage:
                 # reading back the states they hold (a persisted snapshot
                 # keeps only its path in memory).
                 lost = []
-                for s in h.all_snapshots():
+                for s in h.stored_snapshots():
                     if s.path is not None:
                         try:
                             s.state
@@ -1811,6 +1812,15 @@ class Storage:
             # segment from the state now, the old one dropped), then the
             # oldest autosaves (storage_trim_autosaves), if that makes room;
             # otherwise undo the command.
+            # What `!redo` could bring back goes before anything else (#66).
+            rcut = sum(len(m.history.redo) for m in mgr.matches.values())
+            if rcut:
+                for m in mgr.matches.values():
+                    m.history.drop_redo()
+                plan, after = self._plan(mgr, w)
+                fdelta = self._plan_delta(plan)
+                msgs.append(f"🗄️ Storage limit: dropped what `!redo` could "
+                            f"take back ({rcut} undo(s)) to make room.")
             # The kept match copies (deleted, rerun) go first (X30).
             kcut = self._room_by_kept(key, need)
             if kcut:
@@ -1933,7 +1943,7 @@ class Storage:
         # Persisted snapshots read their state back from disk when needed.
         for mid, m in mgr.matches.items():
             if self._persists_history(m):
-                for s in m.history.all_snapshots():
+                for s in m.history.stored_snapshots():
                     s.path = self._snap_file(key, mid, s.sequence)
                     s.release_state()
         self._maybe_purge_trash()
@@ -2055,6 +2065,7 @@ class Storage:
             elif mid in w["hist"]:
                 seq, turn, plog = w["hist"][mid]
                 h = m.history
+                h.redo = []
                 h.drop_sequences([s.sequence for s in h.all_snapshots()
                                   if s.sequence > seq])
                 for name in [n for n, s in h.manual_saves.items()

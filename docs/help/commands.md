@@ -1,9 +1,9 @@
 <!-- Written by tools/make_reference.py from the bot's own help texts. Edit those, then run the script. -->
 # Commands
 
-70 commands, as `!help <command>` describes them. In a usage, `<x>` is a word you fill in, `[...]` may be left out, `|` separates alternatives and `...` means any number more.
+72 commands, as `!help <command>` describes them. In a usage, `<x>` is a word you fill in, `[...]` may be left out, `|` separates alternatives and `...` means any number more.
 
-[!action](#action) · [!again](#again) · [!alias](#alias) · [!approve](#approve) · [!as](#as) · [!assert](#assert) · [!at](#at) · [!batch](#batch) · [!cancel](#cancel) · [!clamp](#clamp) · [!corpse](#corpse) · [!damage](#damage) · [!defpassive](#defpassive) · [!defvar](#defvar) · [!deny](#deny) · [!dist](#dist) · [!dry](#dry) · [!edit](#edit) · [!emit](#emit) · [!ent](#ent) · [!eval](#eval) · [!find](#find) · [!foreach](#foreach) · [!func](#func) · [!gclamp](#gclamp) · [!gpassive](#gpassive) · [!healing](#healing) · [!help](#help) · [!history](#history) · [!host](#host) · [!list](#list) · [!log](#log) · [!macro](#macro) · [!map](#map) · [!match](#match) · [!match_toplevel](#match_toplevel) · [!mod](#mod) · [!mount](#mount) · [!owner](#owner) · [!part](#part) · [!passive](#passive) · [!pending](#pending) · [!player](#player) · [!prefab](#prefab) · [!react](#react) · [!remind](#remind) · [!reveal_fog](#reveal_fog) · [!roll](#roll) · [!run](#run) · [!say](#say) · [!schedule](#schedule) · [!search](#search) · [!selector](#selector) · [!server](#server) · [!simulate](#simulate) · [!sprite](#sprite) · [!state](#state) · [!status](#status) · [!store](#store) · [!system](#system) · [!table](#table) · [!team](#team) · [!template](#template) · [!tile](#tile) · [!turn](#turn) · [!undo](#undo) · [!var](#var) · [!watch](#watch) · [!whoami](#whoami) · [!zone](#zone)
+[!action](#action) · [!again](#again) · [!alias](#alias) · [!approve](#approve) · [!as](#as) · [!assert](#assert) · [!at](#at) · [!batch](#batch) · [!cancel](#cancel) · [!clamp](#clamp) · [!corpse](#corpse) · [!damage](#damage) · [!defpassive](#defpassive) · [!defvar](#defvar) · [!deny](#deny) · [!dist](#dist) · [!dry](#dry) · [!edit](#edit) · [!emit](#emit) · [!ent](#ent) · [!eval](#eval) · [!find](#find) · [!foreach](#foreach) · [!func](#func) · [!gclamp](#gclamp) · [!gpassive](#gpassive) · [!healing](#healing) · [!help](#help) · [!history](#history) · [!host](#host) · [!list](#list) · [!log](#log) · [!macro](#macro) · [!map](#map) · [!match](#match) · [!match_toplevel](#match_toplevel) · [!mod](#mod) · [!mount](#mount) · [!owner](#owner) · [!part](#part) · [!passive](#passive) · [!pending](#pending) · [!player](#player) · [!prefab](#prefab) · [!react](#react) · [!redo](#redo) · [!remind](#remind) · [!retry](#retry) · [!reveal_fog](#reveal_fog) · [!roll](#roll) · [!run](#run) · [!say](#say) · [!schedule](#schedule) · [!search](#search) · [!selector](#selector) · [!server](#server) · [!simulate](#simulate) · [!sprite](#sprite) · [!state](#state) · [!status](#status) · [!store](#store) · [!system](#system) · [!table](#table) · [!team](#team) · [!template](#template) · [!tile](#tile) · [!turn](#turn) · [!undo](#undo) · [!var](#var) · [!watch](#watch) · [!whoami](#whoami) · [!zone](#zone)
 
 ## !action
 
@@ -442,12 +442,12 @@ Per-match save &amp; undo system. Three flavors of autosave are taken automatica
   Label the latest snapshot (an autosave or a manual save) with a note, one line: `!history list` and the undo previews show it beside the snapshot, so a later undo knows what it goes back to ("before the dragon fight"). A new note replaces the old one; `-` clears it.
 - `!history remove <name>`  
   Drop a manual save by name.
-- `!history restore <name> [confirm] [bindings=keep|revert]`  
-  Replace the active match state with the named manual save's state. Always requires `confirm` because the autosaves taken after the manual save's point will be erased. Channel bindings follow the undo_channel_bindings_mode rule unless `bindings=` overrides it.
+- `!history restore <name> [confirm] [bindings=keep|revert] | !history restore <name> unit=<eid> [here] [preview]`  
+  Replace the active match state with the named manual save's state. Always requires `confirm` because the autosaves taken after the manual save's point will be erased. Channel bindings follow the undo_channel_bindings_mode rule unless `bindings=` overrides it. `unit=<eid>` brings back one unit and its body parts and leaves the rest of the match as it is (see `!help undo`).
 - `!history save <name>`  
   Create or overwrite a named manual save bookmarked at the current state. Manual saves never auto-prune; delete them explicitly with `!history remove <name>`.
-- `!history undo turn [N] [confirm|preview] [bindings=<keep|revert>] | !history undo round [N] [confirm|preview] [bindings=<keep|revert>] | !history undo command [N] [confirm|preview] [bindings=<keep|revert>] | !history undo to round <X> [confirm|preview] [bindings=<keep|revert>]`  
-  Roll the match back to an earlier autosave. Add `preview` to see the changes the undo would make (a diff from now to that save) without restoring anything. N defaults to 1 for the turn/round/command forms; `undo to round X` jumps directly to that round's start. Confirmation thresholds are configurable via the undo_confirmation\_\* rules. Channel bindings follow the undo_channel_bindings_mode rule; add `bindings=keep` or `bindings=revert` to override it for one undo.
+- `!history undo turn [N] [confirm|preview] [bindings=<keep|revert>] [unit=<eid>] [here] | !history undo round [N] [confirm|preview] [bindings=<keep|revert>] [unit=<eid>] [here] | !history undo command [N] [confirm|preview] [bindings=<keep|revert>] [unit=<eid>] [here] | !history undo to round <X> [confirm|preview] [bindings=<keep|revert>] [unit=<eid>] [here]`  
+  Roll the match back to an earlier autosave. Add `preview` to see the changes the undo would make (a diff from now to that save) without restoring anything. N defaults to 1 for the turn/round/command forms; `undo to round X` jumps directly to that round's start. Confirmation thresholds are configurable via the undo_confirmation\_\* rules. Channel bindings follow the undo_channel_bindings_mode rule; add `bindings=keep` or `bindings=revert` to override it for one undo. `unit=<eid>` takes one unit back instead of the match (see `!help undo`).
 
 ## !host
 
@@ -851,11 +851,23 @@ Answer the open reaction window (#36): an action someone can react to waits unti
 - `!react skip`  
   (A host) close the open reaction window for every unit still to answer; what was picked runs.
 
+## !redo
+
+`!redo [N] [preview]`
+
+Take back the last undo (#66): the match, its autosaves and the player data are as they were before it. An undo of three commands is one step, so one `!redo` returns all three; `!redo 2` takes back two undos. A `!history restore` counts as an undo. It works until something changes the match, after a restart too (redo_steps says how many are kept; 0 = none). `preview` shows what it would change without doing it. The dice go on from where they are, as after an undo.
+
 ## !remind
 
 `!remind <n> <text ...> | !remind secret <n> <text ...> | !remind list | !remind remove <id>`
 
 A note for later: `!remind 3 the bridge collapses` prints its text (reminder_message_format) in the reply of the command that passes the 3rd turn from now. Turns count every unit's turn (turns_elapsed), so it works under ATB too. `secret` makes it a host note: it shows only in a host's reply in a channel without a team POV, waiting for the next command a host runs on the match there when the turn passes elsewhere (a player's turn, a POV-bound channel). `list` shows what is pending (players, and hosts in a POV-bound channel, see the public ones), `remove <id>` drops one. Saved with the match; an undo step.
+
+## !retry
+
+`!retry [<word>=<new> ...] [new_dice]`
+
+Take back the match's newest command and run it again with the same dice (#657), a word of it swapped: after `!action gob1 slash hero`, `!retry hero=orc` slashes the orc with the rolls the hero got. A swap replaces an argument that is exactly the word, or the value of a `key=<word>` argument, as `!again`'s does; `answer=<option>` gives a choice another answer. `new_dice` rolls fresh. Reads typed since (`!map`) don't matter. A host may retry a player's newest command, which runs again as theirs; a player retries their own only, with a host's approval as for `!undo`. When the corrected command is refused, the match is as it was before the `!retry`. It leaves one undo step: `!undo command 1` goes back to before the command. Only works typed on its own, and on commands run since the bot started.
 
 ## !reveal_fog
 
@@ -1442,9 +1454,9 @@ See/advance/set/etc. turns
 
 ## !undo
 
-`!undo turn [N] [confirm|preview] [bindings=<keep|revert>] | !undo round [N] [confirm|preview] [bindings=<keep|revert>] | !undo command [N] [confirm|preview] [bindings=<keep|revert>] | !undo to round <X> [confirm|preview] [bindings=<keep|revert>]`
+`!undo turn [N] [confirm|preview] [bindings=<keep|revert>] [unit=<eid>] [here] | !undo round [N] [confirm|preview] [bindings=<keep|revert>] [unit=<eid>] [here] | !undo command [N] [confirm|preview] [bindings=<keep|revert>] [unit=<eid>] [here] | !undo to round <X> [confirm|preview] [bindings=<keep|revert>] [unit=<eid>] [here]`
 
-Shortcut for `!history undo ...`. Forwards every arg to the history undo subcommand — same scopes (turn/round/command/to round), same confirmation thresholds, same outputs; `preview` shows what the undo would change without doing it. Exists because `!history undo` is the most common destructive operation and typing it out four times in a row gets old. A bare `!undo` (#584) asks whether to undo the last command, naming it (Discord: Yes / No buttons; the CLI and GUI ask inline; elsewhere it names `!undo command 1`): there is no redo.
+Shortcut for `!history undo ...`. Forwards every arg to the history undo subcommand — same scopes (turn/round/command/to round), same confirmation thresholds, same outputs; `preview` shows what the undo would change without doing it. Exists because `!history undo` is the most common destructive operation and typing it out four times in a row gets old. A bare `!undo` (#584) asks whether to undo the last command, naming it (Discord: Yes / No buttons; the CLI and GUI ask inline; elsewhere it names `!undo command 1`). `!redo` takes an undo back. `unit=<eid>` (#413) brings back one unit as it was then and leaves the rest of the match as it is: its vars, statuses, passives and body parts, on the cell it had (the nearest free one with a ⚠️), or with `here` where it is now. No hooks fire. A unit that died since lives again, in its old groups. Its riders, zones, auras and schedules stay as they are. It is an undo step of its own: `!undo command 3 unit=gob`.
 
 ## !var
 

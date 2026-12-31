@@ -9169,6 +9169,16 @@ RULES_REGISTRY: Dict[str, Dict[str, Any]] = {
             "the disk a long setup takes."
         ),
     },
+    "redo_steps": {
+        "default": 10,
+        "schema": {"type": "int", "min": 0, "max": 100},
+        "desc": (
+            "How many undos (and `!history restore`s) in a row `!redo` can "
+            "take back; 0 = none. Each keeps the match as it was before it "
+            "with the autosaves it dropped, on disk too, until something "
+            "changes the match (or a storage limit needs the room)."
+        ),
+    },
     "undo_confirmation_turn_threshold": {
         "default": 3,
         "schema": {"type": "int", "min": 0, "unlimited": True},
@@ -45263,6 +45273,412 @@ class Match:
             if vid in self.entities:
                 death_log += self._reseat_others(vid, aboard, "")
         return e.id, spawn_log + revive_log + death_log
+
+    # ---- one unit back as a snapshot has it (#413) ------------------------
+    def restore_unit(self, eid: str, state: Dict[str, Any],
+                     here: bool = False) -> List[str]:
+        """Put unit `eid` back as match state `state` (an undo snapshot, a
+        manual save) holds it: its fields, vars, statuses and passives, and
+        its body parts, all in place, so no hooks fire for it. The rest of
+        the match stays as it is now: the unit's riders, zones, auras,
+        schedules, and a living unit's groups and place in the turn order. A
+        unit that died or left since comes back (its corpse goes) into the
+        turn order, the groups and var shares it was in then and the maps it
+        carried then that still exist.
+
+        It stands where it stood then, or on the free cell nearest it with a
+        ⚠️; `here` keeps a living unit's cell, facing and seat (a dead one
+        rises where its corpse lies). Returns the notes. Refuses, changing
+        nothing, when the state doesn't hold the unit alive, its body or its
+        map is gone, or it has no room."""
+        token = LEGACY_IDS_OK.set(True)
+        silent = VAR_HOOKS_SILENT.set(True)
+        try:
+            return self._undone_if_refused(
+                lambda: self._restore_unit(str(eid), state, here))
+        finally:
+            VAR_HOOKS_SILENT.reset(silent)
+            LEGACY_IDS_OK.reset(token)
+
+    def _restore_unit(self, eid: str, state: Dict[str, Any],
+                      here: bool) -> List[str]:
+        then = Match.from_dict(state)
+        # The names the rules give vars now (_restore_snapshot does the same).
+        then.rules = dict(self.rules)
+        then.sync_all_var_names()
+        u = then.entities.get(eid)
+        if u is None:
+            raise NotFound(
+                f"`{eid}` lay dead then: there is no living unit to bring "
+                f"back." if then.find_corpse(eid) is not None else
+                f"That state holds no unit `{eid}`.")
+        live = self.entities.get(eid)
+        lay = self.find_corpse(eid)
+        if here and live is None and lay is None:
+            raise VTTError(f"`here` is where the unit is now, and `{eid}` is "
+                           f"gone: leave it out for the cell it had.")
+        body: Optional["Entity"] = None
+        if u.part_of:
+            body = self.entities.get(u.part_of)
+            if u.vars.get("__segment") and (
+                    live is None or live.part_of != u.part_of
+                    or not live.vars.get("__segment")):
+                raise VTTError(f"`{eid}` was a segment of `{u.part_of}`: "
+                               f"restore `{u.part_of}`, its segments come "
+                               f"along.")
+            if body is None or any(p.id == body.id for p in
+                                   self.entity_part_subtree(eid)):
+                raise VTTError(f"`{eid}` was a part of `{u.part_of}`, which "
+                               f"isn't on the board: restore `{u.part_of}`, "
+                               f"its parts come along.")
+        elif not (here and live is not None) and not (here and lay) \
+                and u.map not in self.maps:
+            raise VTTError(
+                f"`{eid}` stood on map `{u.map}`, which is gone."
+                + (f" `here` leaves it where it is now." if live else ""))
+        units = [u] + then.entity_part_subtree(eid)
+        ids = [t.id for t in units]
+        held = set(ids)
+        notes: List[str] = []
+        # The parts it has now and hadn't then. One that was a unit of its
+        # own stands beside it again; one added since goes.
+        for p in (self.entity_part_subtree(eid) if live is not None else ()):
+            if p.id in held or p.id not in self.entities:
+                continue
+            if p.id in then.entities:
+                self.detach_part(p.id)
+                notes.append(f"`{p.id}` wasn't part of `{eid}` then: it is a "
+                             f"unit of its own again.")
+            else:
+                notes += p.remove(despawn=False)
+                notes.append(f"`{p.id}`, a part added since, is gone.")
+        if lay is not None:
+            lay[3].take_corpse(eid)
+        for i in ids[1:]:
+            own = self.find_corpse(i)
+            if own is not None:
+                own[3].take_corpse(i)
+            elif i not in self.entities and self.id_taken(i):
+                raise VTTError(f"`{i}`, a part of `{eid}` then, lies in "
+                               f"another unit's corpse now.")
+            elif i in self.entities and self.body_root(
+                    self.entities[i]).id not in held | (
+                        {self.body_root(body).id} if body else set()):
+                notes.append(f"`{i}` is part of `{eid}` again.")
+        self.check_unit_room(sum(1 for i in ids if i not in self.entities),
+                             f"`{eid}`")
+        was = {i: (e.x, e.y, e.map, e.facing, e.mounted_on, e.mount_slot,
+                   bool(e.vars.get("__part_located")), self._turn_place(e),
+                   {k: copy.deepcopy(e.vars[k])
+                    for k in ("__seg_path", "__seg_last", "__follows")
+                    if k in e.vars})
+               for i in ids for e in [self.entities.get(i)] if e is not None}
+        src = (self.maps.get(live.map) if live is not None
+               else lay[3] if lay is not None else None)
+        for i in was:
+            e = self.entities[i]
+            if e.vars.get("__segment") and e.part_of not in held \
+                    and e.part_of != u.part_of:
+                self._splice_out_segment(e)
+        for t in units:
+            d = t.to_dict()
+            old = self.entities.get(t.id)
+            d["status"] = self._status_back(d.get("status"), old, held, notes,
+                                            t.id)
+            for k in ("mounted_on", "mount_slot"):
+                d.pop(k, None)
+            fresh = Entity.from_dict(d)
+            if old is not None:
+                # The unit keeps its object, as in a rollback.
+                old.__dict__.clear()
+                old.__dict__.update(fresh.__dict__)
+                fresh = old
+            self.entities[t.id] = fresh
+            fresh._match = self
+            fresh.mark_changed()
+        self._spatial.reset()
+        back = [i for i in ids if i not in was]
+        self._place_restored(then, units, was, lay, src, body, here, notes)
+        for i in ids:
+            for r in self.vehicle_riders(i):
+                if self.slot_def(i, r.mount_slot) is None:
+                    v = self.entities[i]
+                    notes += self._eject_rider(
+                        r, self.map_of(v),
+                        (v.x, v.y) + self.entity_footprint(v), sat_in={})
+        # What it shares it takes from those it shares with.
+        for rec in list(self.var_shares):
+            if held & set(rec["units"]):
+                notes += self.share_align(rec, next(
+                    (o for o in rec["units"]
+                     if o not in held and o in self.entities), None))
+        notes += self._revive_shares(then.var_shares, set(back))
+        for i in ids:
+            notes += self.sync_unit_team(i)
+        for i in back:
+            for g in then.groups_for(i):
+                if g in self.groups and i not in self.groups[g]:
+                    self.groups[g].append(i)
+            for mp in [x for x in then.maps.values() if x.vehicle == i]:
+                now = self.maps.get(mp.name)
+                if now is None:
+                    notes.append(f"⚠️ Map `{mp.name}`, which `{i}` carried, "
+                                 f"is gone and stays gone.")
+                if now is None or now.vehicle in self.entities:
+                    continue
+                try:
+                    self.attach_map(mp.name, i, role=mp.role)
+                except VTTError as ex:
+                    notes.append(f"⚠️ `{i}` doesn't carry map `{mp.name}` "
+                                 f"again: {ex}")
+        self._join_side_quietly(ids, then)
+        if back or any(self.entities[i].is_alive != was[i][7][0]
+                       for i in was):
+            self._rebuild_turn_order()
+        for i in was:
+            if self._turn_place(self.entities[i]) != was[i][7]:
+                self._mark_turn_order_dirty(f"`{i}` restored", i)
+                notes += self._var_event_warnings
+                self._var_event_warnings = []
+                break
+        self._record_vision(getattr(self.entities[eid], "team", None))
+        return [n for n in notes if n]
+
+    def _join_side_quietly(self, ids: List[str], then: "Match") -> None:
+        """The restored units `ids` on the side whose turn it is take part
+        in it without its turn start running for them (no hooks fire). One
+        that was in this very turn (`then`: the state it comes from) is
+        again, with its done and skipped marks."""
+        if not (self._team_turns() and self.side_key and self.round_started
+                and self.extra_turn is None and not self.extra_group):
+            return
+        same = (then.side_key == self.side_key
+                and then.turns_elapsed == self.turns_elapsed)
+        once = self._side_switch_once()
+        for i in ids:
+            e = self.entities[i]
+            if i in self.side_units or not e.is_alive \
+                    or e.initiative is None \
+                    or self.side_of(i) != self.side_key:
+                continue
+            if same and i in then.side_units:
+                for mine, its in ((self.side_done, then.side_done),
+                                  (self.side_skipped, then.side_skipped)):
+                    if i in its and i not in mine:
+                        mine.append(i)
+            elif once and i in self.round_acted:
+                continue
+            self.side_units.append(i)
+            if not self.extra_side:
+                self._mark_acted(i)
+
+    def _status_back(self, status: Any, now: Optional["Entity"],
+                     held: Set[str], notes: List[str], eid: str
+                     ) -> Dict[str, Any]:
+        """A snapshot's `status` for the unit restored from it (`now`: the
+        living unit it replaces). What a zone, tile or item holds is judged
+        on the match as it is now: the snapshot's goes, the living unit's
+        stays until the next sync. A source that has left since is lost, as
+        when it leaves (#227, #267)."""
+        out: Dict[str, Any] = {}
+        cur = now.status if now is not None else {}
+        for name, inst in (drop_zone_held(status) or {}).items():
+            if isinstance(inst, dict):
+                inst = dict(inst)
+                src = inst.get(STATUS_SOURCE_KEY)
+                if src and src not in self.entities and src not in held:
+                    if self.removes_with_source(inst, name):
+                        notes.append(f"`{eid}`'s `{name}` is left out: "
+                                     f"`{src}`, who applied it, is gone.")
+                        continue
+                    del inst[STATUS_SOURCE_KEY]
+                inst.pop(STATUS_AURA_KEY, None)
+                here = cur.get(name)
+                if isinstance(here, dict) and here.get(STATUS_AURA_KEY):
+                    inst[STATUS_AURA_KEY] = here[STATUS_AURA_KEY]
+            out[name] = inst
+        for name, inst in cur.items():
+            if name not in out and isinstance(inst, dict) \
+                    and ZONE_GRANT_KEY in inst \
+                    and status_without_grant(inst) is None:
+                out[name] = inst
+        return out
+
+    def _place_restored(self, then: "Match", units: List["Entity"],
+                        was: Dict[str, Tuple[Any, ...]],
+                        lay: Optional[Tuple[Any, ...]],
+                        src: Optional["Map"], body: Optional["Entity"],
+                        here: bool, notes: List[str]) -> None:
+        """Give the units _restore_unit put back (`units`: as they were,
+        root first, parents before their parts) their cells, facings and
+        seat: see restore_unit. `was`: where the living ones stood (x, y,
+        map, facing, seat, slot, located, ...), `lay` the corpse's place."""
+        u = units[0]
+        eid = u.id
+        e = self.entities[eid]
+        held = tuple(t.id for t in units)
+        stay = here and eid in was
+        seat, slot = u.mounted_on, u.mount_slot
+        if stay:
+            seat, slot = was[eid][4], was[eid][5]
+        free = True                       # it needs cells of its own
+        if body is not None:
+            dest = self.map_of(body)
+            b0 = then.entities[u.part_of]
+            if e.vars.get("__part_located"):
+                x, y = body.x + u.x - b0.x, body.y + u.y - b0.y
+                if eid in was and was[eid][6] and (
+                        here or e.vars.get("__segment")):
+                    x, y = was[eid][0], was[eid][1]
+                    e.facing = was[eid][3]
+            else:
+                x, y, free = body.x, body.y, False
+                if self.part_turns_with_body(e):
+                    e.facing = self._turned_along(u.facing, b0.facing,
+                                                  body.facing)
+            seat = None
+        elif stay:
+            x, y, dest = was[eid][0], was[eid][1], self.maps[was[eid][2]]
+            e.facing = was[eid][3]
+        elif here and lay is not None:
+            x, y, dest, seat = lay[0], lay[1], lay[3], None
+        else:
+            x, y, dest = u.x, u.y, self.maps[u.map]
+        if seat:
+            veh = self.entities.get(seat)
+            if veh is not None:
+                e.map = veh.map
+            ok, why = (self.can_mount(eid, seat, slot) if veh is not None
+                       and slot else (False, f"`{seat}` isn't on the board."))
+            if ok:
+                e.mounted_on, e.mount_slot = seat, slot
+                x, y = self.rider_cell(seat, e)
+                dest, free = self.map_of(veh), False
+            elif stay and self.find_corpse(seat) is not None:
+                # Kept on a wreck: it stays there.
+                e.mounted_on, e.mount_slot = seat, slot
+                free = not self.sits_on_wreck(e)
+            else:
+                notes.append(f"⚠️ `{eid}` isn't back in seat `{slot}` of "
+                             f"`{seat}`: {why}")
+        e.map = dest.name
+        self.check_map_nesting(self.carried_body(e), dest,
+                               f"Restoring `{eid}`")
+        ox, oy = x, y
+        if free:
+            x, y = self._restored_spot(e, x, y, dest, held)
+            if (x, y) != (ox, oy):
+                notes.append(f"⚠️ `{eid}` had ({ox},{oy}), which has no room "
+                             f"for it now: it stands at ({x},{y}).")
+        e.x, e.y = x, y
+        dx, dy = x - u.x, y - u.y
+        if e.vars.get("__segment") and eid in was and "__follows" in was[eid][8]:
+            e.vars["__follows"] = was[eid][8]["__follows"]
+        if stay and (x, y) == (ox, oy) and was[eid][8]:
+            for k in ("__seg_path", "__seg_last"):
+                if k in was[eid][8] and k in e.vars:
+                    e.vars[k] = was[eid][8][k]
+        else:
+            Match._shift_snake_path_vars(e.vars, dx, dy)
+        e.mark_changed()
+        # Its parts: a glued one sits on its body, a located one keeps its
+        # place beside it (its own under `here`). Those with room there
+        # first, so one looking for a free cell can't take another's.
+        late: List[Tuple["Entity", int, int]] = []
+        placed = {eid}
+        for t in units[1:]:
+            p = self.entities[t.id]
+            p.map = dest.name
+            if not p.vars.get("__part_located"):
+                over = self.entities[p.part_of]
+                p.x, p.y = over.x, over.y
+                if stay and t.id in was:
+                    p.facing = was[t.id][3]
+                placed.add(t.id)
+                p.mark_changed()
+                continue
+            px, py = t.x + dx, t.y + dy
+            if stay and t.id in was and was[t.id][6]:
+                px, py = was[t.id][0], was[t.id][1]
+                p.facing = was[t.id][3]
+            try:
+                with self.ignoring(held):
+                    self._validate_placement(p, px, py, None, dest)
+            except VTTError:
+                late.append((p, px, py))
+                continue
+            p.x, p.y = px, py
+            placed.add(t.id)
+        for p, px, py in late:
+            p.x, p.y = self._restored_spot(
+                p, px, py, dest, tuple(i for i in held if i not in placed))
+            placed.add(p.id)
+            notes.append(f"⚠️ part `{p.id}` had ({px},{py}), which has no "
+                         f"room for it now: it is at ({p.x},{p.y}).")
+        if src is not None and src is not dest and src.name in self.maps:
+            # Its riders and the auras around it come to this map with it.
+            self._body_to_map(self.carried_body(e), src, dest)
+        self._spatial.reset()
+        for i in held:
+            p = self.entities[i]
+            if i in was and p.facing != was[i][3]:
+                for r in self.vehicle_riders(i):
+                    if self.rider_turns_with_mount(r):
+                        self.turn_unit(r, self._turned_along(
+                            r.facing, was[i][3], p.facing))
+            self._restamp_anchors_for(i)
+            self._restamp_riders_for(i)
+        self._restamp_parts_for(eid)
+        for vid in {e.mounted_on, was[eid][4] if eid in was else None}:
+            if vid in self.entities:
+                self._restamp_riders_for(vid)
+
+    def _turn_place(self, e: "Entity") -> Tuple[Any, ...]:
+        """What the turn order sorts `e` by (and whether it is alive)."""
+        tie = str(self.rules.get("turnorder_tiebreak_var", "") or "")
+        val = _path_resolve(e.vars, tie) if tie else None
+        return (e.is_alive, e.initiative, getattr(e, "team", None), e.name,
+                None if val is _MISSING else jcopy(val))
+
+    @contextmanager
+    def ignoring(self, ids: Tuple[str, ...]):
+        """Placement checks inside also ignore the units `ids`."""
+        token = PLACEMENT_IGNORE.set(PLACEMENT_IGNORE.get() + tuple(ids))
+        try:
+            yield
+        finally:
+            PLACEMENT_IGNORE.reset(token)
+
+    def _restored_spot(self, e: "Entity", x: int, y: int, mp: "Map",
+                       ignore: Tuple[str, ...]) -> Tuple[int, int]:
+        """(x, y) of map `mp` when `e`'s body fits there, else the free
+        anchor nearest it (ties by y then x) that doesn't block a teleport,
+        the units `ignore` not in the way."""
+        with self.ignoring(ignore):
+            try:
+                self._validate_placement(e, x, y, None, mp, standing=True)
+                return x, y
+            except VTTError:
+                pass
+            best: Optional[Tuple[float, int, int]] = None
+            for r in self._ring_radii(x, y, mp.grid_width + mp.grid_height,
+                                      mp):
+                for gx, gy in self._ring_cells(x, y, r, mp):
+                    key = ((gx - x) ** 2 + (gy - y) ** 2, gy, gx)
+                    if best is not None and key >= best:
+                        continue
+                    try:
+                        self._validate_placement(e, gx, gy, "tp", mp,
+                                                 standing=True)
+                    except VTTError:
+                        continue
+                    best = key
+                if best is not None and (r + 1) ** 2 > best[0]:
+                    return best[2], best[1]
+            if best is not None:
+                return best[2], best[1]
+        raise Occupied(f"No free cell of map `{mp.name}` fits `{e.id}`'s "
+                       f"body.")
 
     # ---------- polymorph / transform (identity-preserving statblock swap) -----
     # A transform REPLACES an entity's presented statblock — name, vars (incl.

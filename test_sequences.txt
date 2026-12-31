@@ -74418,3 +74418,415 @@ SCENARIO 1855 — data={...} on a tile template, a zone definition and a system'
 
 Expected: the four commands that make a definition read `data={...}` alike.
 HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1856 — !redo takes an undo back, until something changes the match (#66)
+---------------------------------------------------------------------------------
+!match new rd Rd 8 6
+!match use rd
+!redo
+?? ❌ Nothing to redo: `!redo` takes back an undo (or a `!history restore`)
+!ent add gob Goblin 20 2 2 5
+!ent add ox Ox 30 5 2 4 footprint_w=2 footprint_h=2
+!part add ox horn Horn 6 6
+!ent damage gob 3
+!ent tp ox 5 4
+!ent damage horn 2
+!undo command 3
+!assert "entity[gob].hp == 20 and entity[ox].y == 2 and entity[horn].hp == 6 and entity[horn].y == 2"
+!history list
+?? - Redo: 1 undo(s) `!redo` can take back
+!redo preview
+?? 🔍 **Redo preview** >> `gob`: >> vars.hp: 20 -> 17 >> position: (5,2) -> (5,4)
+!assert "entity[gob].hp == 20"
+!redo
+?? Took back the undo of 3 command(s): the match is as it was before
+!assert "entity[gob].hp == 17 and entity[ox].y == 4 and entity[horn].hp == 4 and entity[horn].y == 4"
+!redo
+?? ❌ Nothing to redo
+!undo command 1
+!undo command 1
+!as restart
+!redo 3
+?? ❌ Cannot redo 3 undo(s): 2 can be taken back.
+!redo
+?? Took back the undo of 1 command(s) >> `!redo` takes back 1 more.
+!assert "entity[ox].y == 4 and entity[horn].hp == 6"
+!redo
+!assert "entity[horn].hp == 4"
+!undo command 1
+!ent damage gob 1
+!redo
+?? ❌ Nothing to redo: `!redo` takes back an undo (or a `!history restore`) as long as nothing has changed the match since.
+!assert "entity[gob].hp == 16 and entity[horn].hp == 6"
+
+Expected: an undo of three commands is one step of `!redo`, two undos of
+one command are two. Undone steps survive a restart. A command that
+changes the match ends them; a preview, a listing or a refused command
+doesn't.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1857 — !redo puts player data forward again, and takes back a restore (#66)
+------------------------------------------------------------------------------------
+!match new rp Rp 8 6
+!match use rp
+!player new ann
+!ent add gob Goblin 20 2 2 5
+!history save start
+!eval "var_set('player:ann', 'xp', 5)"
+!eval "var_add('player:ann', 'xp', 3)"
+!undo command 1
+?? Player data taken back: `ann`.xp.
+!assert "var_get('player:ann', 'xp') == 5"
+!redo preview
+?? `ann` xp 5 -> 8
+!redo
+?? Player data changed again: `ann`.xp.
+!assert "var_get('player:ann', 'xp') == 8"
+!ent damage gob 4
+!history restore start confirm
+!assert "entity[gob].hp == 20"
+!redo
+?? Took back the restore of `start`
+!assert "entity[gob].hp == 16 and var_get('player:ann', 'xp') == 8"
+!undo command 1
+!match pause
+!redo
+!match resume
+!assert "entity[gob].hp == 16"
+!as player ann
+!undo command 1
+?? needs host approval
+!redo
+?? ❌ Nothing to redo
+!as host
+!approve r1
+!as player ann
+!redo
+?? `!redo` (takes back the undo of 1 command(s)) needs host approval
+!as host
+!approve r2
+?? Took back the undo of 1 command(s)
+!system set default redo_steps 0
+!undo command 1
+!redo
+?? ❌ This match keeps no undone steps for `!redo` (redo_steps is 0).
+
+Expected: `!redo` gives player data back with the match, and takes back a
+`!history restore` as it does an undo. A player's `!redo` waits for a host
+as `!undo` does. redo_steps says how many undos are kept (0 = none).
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1858 — !retry runs the newest command again with the same dice (#657)
+------------------------------------------------------------------------------
+!match new rt Rt 8 6
+!match use rt
+!match rng set abc 0
+!ent add gob Goblin 20 2 2 5
+!ent add hero Hero 40 3 2 4
+!ent add ogre Ogre 40 5 2 3 footprint_w=2 footprint_h=2
+!ent set_var gob actions.slash.target entity
+!ent set_var gob actions.slash.body "d = roll('2d6')\nentity[self].rolled = d\nentity[self].total = var_get(self, 'total', 0) + d\ndeal_damage(target, d)"
+!retry
+?? ↩️ Took back `!ent set_var gob actions.slash.body
+!action gob slash hero
+!eval "entity[gob].rolled"
+!assert "entity[hero].hp == 40 - entity[gob].rolled and entity[gob].rolled == 9"
+!map
+!retry hero=ogre
+?? ↩️ Took back `!action gob slash hero`, running `!action gob slash ogre`:
+!assert "entity[hero].hp == 40 and entity[ogre].hp == 31 and entity[gob].total == 9"
+!retry ogre=nobody
+?? ❌ Nothing changed: `!action gob slash ogre` stands as it was before the `!retry`.
+!assert "entity[ogre].hp == 31 and entity[gob].total == 9"
+!retry hero=gob
+?? ❌ `hero` isn't one of the arguments of the command `!retry` repeats
+!retry new_dice
+?? with new dice:
+!assert "entity[gob].total == entity[gob].rolled and entity[ogre].hp == 40 - entity[gob].rolled"
+!undo command 1
+!assert "entity[ogre].hp == 40 and entity[hero].hp == 40"
+!batch !ent damage hero 1 ;; !retry
+?? ❌
+!ent set_var gob actions.pick.body "entity[self].got = choose('which', ['a', 'b'])"
+!action gob pick answer=a
+!retry answer=b
+!assert "entity[gob].got == 'b'"
+!retry b=a
+!assert "entity[gob].got == 'a'"
+
+Expected: the corrected slash hits the ogre with the 9 the hero got, and
+the undo history holds one slash. A corrected command that is refused
+leaves the match as it was before the `!retry`. `new_dice` rolls fresh;
+`answer=` gives a choice another answer.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1859 — !retry of a player's command, by the host and by the player (#657)
+----------------------------------------------------------------------------------
+!match new ro Ro 8 6
+!match use ro
+!ent add gob Goblin 20 2 2 5
+!ent add orc Orc 20 3 2 4
+!as player bob
+!ent damage gob 3
+!as host
+!approve r1
+!ent info gob
+!retry gob=orc
+?? ↩️ Took back `!ent damage gob 3` by bob (approved by cli), running `!ent damage orc 3`:
+!assert "entity[gob].hp == 20 and entity[orc].hp == 17"
+!history list commands
+?? before '!ent damage orc 3' >> by bob (approved by cli)
+!as player ann
+!retry orc=gob
+?? ❌ The match's newest command isn't yours: `!ent damage orc 3`, by bob
+!as player bob
+!retry orc=gob
+?? (runs `!ent damage orc 3` again) needs host approval
+!as host
+!ent damage orc 1
+!approve r2
+?? ❌ >> was asked before another command
+!assert "entity[gob].hp == 20 and entity[orc].hp == 16"
+!as player bob
+!retry
+?? ❌ The match's newest command isn't yours
+!as host
+!match new other Other 8 8
+!match use ro
+!ent transfer orc other
+!retry
+?? ❌ `!ent transfer orc other` reached another match too
+!as restart
+!match use ro
+!ent damage gob 1
+!as restart
+!match use ro
+!retry
+?? which `!retry` can't run again
+!undo command 1
+!system set default autosave_command_retention_turns 0
+!ent damage gob 2
+!retry
+?? ❌ This match keeps no command autosaves
+!assert "entity[gob].hp == 18"
+
+Expected: a host's `!retry` of a player's command runs it again as that
+player. A player retries their own newest command, with a host's approval;
+a request asked before another command is refused when approved.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1860 — unit= brings one unit back and leaves the rest of the match (#413)
+----------------------------------------------------------------------------------
+!match new u1 U1 8 6
+!match use u1
+!ent add gob Goblin 20 3 3 5
+!ent add hero Hero 40 5 5 9
+!ent add orc Orc 20 1 1 4
+!ent group add raiders gob
+!status def burn
+!passive add gob seen on_var_changed "var_add('hero', 'hooks', 1)"
+!passive add gob back on_revive "entity[hero].hooks = 100"
+!passive add gob made on_entity_spawned "entity[hero].hooks = 100"
+!status apply gob burn 2 3
+!turn next
+!history save start
+!ent damage gob 4
+!ent status gob remove burn
+!ent damage hero 5
+!ent tp gob 4 4
+!undo command 4 unit=gob preview
+?? 🔍 **Undo preview** — `gob` back before `!ent damage gob 4` would make these changes >> position: (4,4) -> (3,3) >> vars.hp: 16 -> 20
+!undo command 4 unit=gob
+?? ↩️ `gob` is back as it was before `!ent damage gob 4`: at (3,3).
+!assert "entity[gob].hp == 20 and status_get('gob', 'burn', 'level') == 2 and entity[hero].hp == 35 and entity[hero].hooks == 1"
+!undo command 1
+!assert "entity[gob].hp == 16 and entity[gob].x == 4 and not status_has('gob', 'burn')"
+!undo command 4 unit=gob here
+?? ↩️ `gob` is back as it was before `!ent damage gob 4`: at (4,4).
+!assert "entity[gob].hp == 20 and entity[gob].x == 4 and entity[gob].y == 4"
+!ent kill gob
+!ent tp orc 3 3
+!assert "not exists('gob') and entity[hero].hooks == 2"
+!history restore start unit=gob
+?? ↩️ `gob` is back as it was in `start` (round 1): at (3,2). >> ⚠️ `gob` had (3,3), which has no room for it now: it stands at (3,2).
+!assert "exists('gob') and is_alive('gob') and entity[gob].hp == 20 and entity[hero].hooks == 2 and len(all_corpses()) == 0 and entity_groups('gob') == ['raiders']"
+!history restore start unit=gob
+?? `gob` is as it was in `start` (round 1) already.
+!undo command 1
+!assert "not exists('gob')"
+!redo
+!assert "exists('gob')"
+!undo command 1 unit=nobody
+?? ❌ That state holds no unit `nobody`.
+!undo command 1 here
+?? ❌ `here` goes with `unit=<eid>`
+!undo command 1 unit=gob bindings=keep
+?? ❌ `bindings=` doesn't go with `unit=`
+!ent remove gob
+!history restore start unit=gob here
+?? ❌ `here` is where the unit is now, and `gob` is gone
+!undo to round 1 unit=gob
+?? ↩️ `gob` is back as it was at the start of round 1
+
+Expected: the goblin's hp, status and cell come back while the hero keeps
+its damage, and none of the goblin's passives fire (hooks counts its two
+real changes of hp only). Its corpse goes when it lives again, into its
+group and the turn order. It is one undo step.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1861 — unit= with a big body: its parts come back with it (#413)
+-------------------------------------------------------------------------
+!match new u2 U2 14 12
+!match use u2
+!ent add drake Drake 40 4 4 8 team=red footprint_w=2 footprint_h=2
+!part add drake head Head 8 8
+!part add drake tail Tail 9 9
+!part locate tail 4 7
+!part add drake wing Wing 6 6
+!ent add imp Imp 5 10 10 2 team=red
+!ent add hero Hero 20 8 8 9
+!zone create heat
+!zone anchor heat drake 1
+!history save s0
+!ent damage tail 3
+!ent damage wing 9
+!ent tp drake 9 3
+!part add drake horn Horn 3 3
+!part attach drake imp
+!history restore s0 unit=drake
+?? at (4,4). >> `imp` wasn't part of `drake` then: it is a unit of its own again. >> `horn`, a part added since, is gone.
+!assert "entity[drake].x == 4 and entity[drake].y == 4 and entity[tail].hp == 9 and entity[tail].x == 4 and entity[tail].y == 7 and entity[wing].hp == 6 and is_alive('wing') and entity[wing].x == 4 and not exists('horn') and exists('imp') and part_of('imp') == ''"
+!assert "len(zone_cells('heat')) == 16 and [3, 3] in zone_cells('heat')"
+!undo command 1
+!assert "entity[drake].x == 9 and part_of('imp') == 'drake' and exists('horn') and entity[tail].hp == 6"
+!ent kill drake
+!ent tp hero 4 4
+!history restore s0 unit=tail
+?? ❌ `tail` was a part of `drake`, which isn't on the board: restore `drake`, its parts come along.
+!history restore s0 unit=drake
+?? ⚠️ `drake` had (4,4), which has no room for it now
+!assert "is_alive('drake') and part_of('head') == 'drake' and part_of('wing') == 'drake' and entity[tail].x - entity[drake].x == 0 and entity[tail].y - entity[drake].y == 3"
+!ent hp head 1
+!history restore s0 unit=head
+?? ↩️ `head` is back as it was in `s0`
+!assert "entity[head].hp == 8 and entity[head].x == entity[drake].x and entity[head].y == entity[drake].y"
+
+Expected: the drake's four cells, its glued head and wing, and the tail
+that stands on a cell of its own come back together; the zone around it
+follows. A part it got since goes, a unit joined to it since stands beside
+it again. A part alone needs its body on the board.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1862 — unit= with a vehicle, a snake and a carried map (#413)
+----------------------------------------------------------------------
+!match new u3 U3 14 12
+!match use u3
+!map new yard 8 8
+!map new hold 4 4
+!ent add car Car 30 4 4 3 map=main
+!ent set_vars car footprint_w=2 slots.driver.capacity=1 slots.driver.controls_movement=true slots.back.capacity=2 slots.back.region=left
+!ent add gob Goblin 10 1 1 5 map=main
+!ent add hero Hero 20 8 8 9 map=main
+!ent add rat Rat 3 1 1 2 map=hold
+!map attach hold car
+!mount gob car driver
+!history save s0
+!mount hero car back
+!ent damage car 5
+!ent damage gob 4
+!ent tp car 6 6 map=yard
+!history restore s0 unit=gob
+?? ↩️ `gob` is back as it was in `s0` (round 1): at (6,6) on `yard`, in seat `driver` of `car`.
+!assert "entity[gob].hp == 10 and mount_of('gob') == 'car' and entity[car].hp == 25"
+!history restore s0 unit=car
+?? at (4,4) on `main`.
+!assert "entity[car].hp == 30 and map_of('car') == 'main' and map_of('hero') == 'main' and mount_of('hero') == 'car' and map_of('rat') == 'hold'"
+!ent kill car
+!history restore s0 unit=gob
+?? ⚠️ `gob` isn't back in seat `driver` of `car`: `car` isn't on the board.
+!history restore s0 unit=car
+?? ⚠️ Map `hold`, which `car` carried, is gone and stays gone.
+!assert "exists('car') and mount_of('gob') == ''"
+!ent add worm Worm 30 6 10 1 map=main
+!part segment worm w1 W1 5 5
+!part segment worm w2 W2 5 5
+!part segment worm w3 W3 5 5
+!ent move worm 2 right
+!history save s1
+!ent move worm 2 down
+!ent damage w2 3
+!part remove w1
+!history restore s1 unit=w1
+?? ❌ `w1` was a segment of `worm`: restore `worm`, its segments come along.
+!history restore s1 unit=w2
+!assert "entity[w2].hp == 5"
+!history restore s1 unit=worm
+!ent move worm 1 up
+!assert "entity[worm].x == 8 and entity[worm].y == 9 and entity[w1].x == 8 and entity[w1].y == 10 and entity[w2].x == 7 and entity[w3].x == 6"
+
+Expected: a rider back in its seat sits where the vehicle is now; a
+vehicle back on another map takes its riders along. The snake's body lies
+behind its head as it did, and follows it on.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1863 — unit= in a side's turn, in a fogged channel and for a player (#413)
+-----------------------------------------------------------------------------------
+!match new u4 U4 10 8
+!match use u4
+!system set default turn_mode team
+!system set default side_joiner_turn_start true
+!ent add ann Ann 20 1 1 5 team=red
+!ent add bob Bob 20 2 1 4 team=red
+!ent add spy Spy 20 9 7 3 team=blue
+!passive add bob start on_turn_start "entity[self].starts = var_get(self, 'starts', 0) + 1"
+!turn next
+!assert "entity[bob].starts == 1"
+!ent damage bob 3
+!ent kill bob
+!undo command 1 unit=bob
+!assert "entity[bob].hp == 17 and entity[bob].starts == 1 and 'bob' in side_units()"
+!system set default turn_mode unit
+!match fog on
+!match bind pov=red
+!ent damage spy 5
+!undo command 1 unit=spy
+?? ↩️ `spy` is back as it was before `!ent damage spy 5`.
+?! (9,7)
+!match bind pov=omniscient
+!assert "entity[spy].hp == 20"
+!ent damage ann 4
+!as player bo
+!undo command 1 unit=ann
+?? (`ann` as it was before `!ent damage ann 4`) needs host approval
+!as host
+!approve r1
+?? ↩️ `ann` is back as it was before `!ent damage ann 4`: at (1,1).
+!assert "entity[ann].hp == 20"
+!status def charm
+!status team_while charm @source
+!status if_source_lost charm remove
+!zone new fire
+!zone fill fire 1 1 2 2
+!status def chill
+!zone grant fire chill
+!status apply ann charm 1 5 source=spy
+!history save s
+!ent tp ann 5 5
+!ent status ann remove charm
+!assert "entity[ann].team == 'red' and not status_has('ann', 'chill')"
+!history restore s unit=ann
+!assert "entity[ann].team == 'blue' and home_team('ann') == 'red' and status_has('ann', 'chill')"
+!ent tp ann 5 5
+!ent status ann remove charm
+!ent remove spy
+!history restore s unit=ann
+?? `ann`'s `charm` is left out: `spy`, who applied it, is gone.
+!assert "entity[ann].team == 'red'"
+?tab "!undo command 1 unit=a"
+?? unit=ann
+
+Expected: bob, back in the turn it died in, takes part in it again without
+its turn start running twice. The reply leaves out where a hidden unit
+stands. A charm comes back with its team only while its source is here;
+what a zone holds follows where the unit stands.
+HARNESS-ALLOWS-ERRORS

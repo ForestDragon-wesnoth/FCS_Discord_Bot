@@ -53,7 +53,7 @@ import formula_index
 import player_data
 from formula_index import (_function_or_none, _status_level_formulas,
                            _system_formula_slots)
-from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, known_systems, maybe_roll, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
+from journal import UNDO_IGNORED, JOURNAL_IGNORED, Journal, journal_limit, journal_state, state_hash, effective_seed, ensure_journal, known_systems, maybe_roll, redo_mark, bundle as journal_bundle, entry_text as journal_entry_text, chain_systems, JOURNAL_FORMAT, prefab_reads as journal_prefab_reads, replay_prefabs as journal_replay_prefabs, entry_state as journal_entry_state
 from logic import reserved_var_path_error, file_refs, _check_template_passives_clamps, reserved_path_meaning
 from logic import WATCHERS_KEY, near_rules, checked_new_var, check_template_looks, checked_glyph_write, checked_lifetime_when, cell_of_word, join_cell_words, is_zone_hook, store_clamp_key_error, parse_store_ref, STORE_CLAMPS_KEY, ClampSpec as _ClampSpec, WARNED_ONCE, warn_once, near_names, numbered_id, jcopy, STORE_DEPTH_LIMIT, same_value, same_entry, CROSS_MATCH_GUARD, check_id, check_zone_name, default_maps, Map, DEFAULT_MAP_NAME, _own_value, MAP_RESERVED_NAMES, MAP_VAR_NAME_RULES, new_rng_seed, ClampSpec, GameSystem, SpecialTileTemplate, FormulaFunction, check_formula_function, TILE_HOOK_NAMES, TILE_RESERVED_KEYS, ZONE_HOOK_NAMES, ZONE_LOOK_FIELDS, check_zone_def_name, normalize_tags, check_tag, normalize_zone_def, ACTION_RESTRICTION_FIELDS, ACTION_FORBID_FIELDS, ACTION_SOURCE_FIELDS, STATUS_UNLESS_FIELDS, action_source_covers, UNLESS_SUFFIX, check_tag_filter, tag_filter_matches, tag_filter_empty, checked_tag_list, GRANTS_UNIT_TAGS, STATUS_UNIT_TAG_BLOCK, note_stored_tags, tag_words, STORED_TAGS, TAG_FIELD_KEYS, ENGINE_TAGS, checked_facing_data, FACING_FIELD, merge_layer, STATUS_LEVELS_FIELD, STATUS_LEVEL_EXCLUDED, check_level_spec, matching_level_entries, ZONE_GRANT_FIELDS, ZONE_GRANT_BODIES, check_zone_grant, RESIST_ROUNDINGS, RESIST_AFFECTS, check_status_self_grant, watcher_definition, watcher_add_args, watcher_spec_problem, STATUS_VISIBILITY_FIELD, FORMULAS_KEY, TEMPLATE_DEFINITIONS_KEY, TEMPLATE_DEFINITION_MODES
 
@@ -76,6 +76,7 @@ import shlex
 import math
 import random
 import copy
+from dataclasses import replace as _dc_replace
 import time
 
 # ---- Context abstraction -----------------------------------------------------
@@ -988,6 +989,11 @@ class CommandRegistry:
                            "own: here it would rerun the command that "
                            "contains it.")
             return
+        if name == "retry":
+            await refuse(ctx, "❌ `!retry` only works as a command typed on "
+                              "its own: here the newest command is the one "
+                              "that contains it.")
+            return
         if name == "server":
             await ctx.send(_SERVER_TYPED_ONLY)
             return
@@ -1363,9 +1369,21 @@ class CommandRegistry:
                 return await ctx.send(_NOTHING_TO_UNDO)
             args = ["command", "1"]
         undone = _undo_scope(name, args)
+        if name in ("redo", "retry"):
+            # Refused now what would be refused once approved.
+            no = (_redo_refusal(m) if name == "redo"
+                  else _retry_refusal(ctx, mgr, m, args, asked=True))
+            if no:
+                await refuse(ctx, no)
+                return
+            takes = (f" (takes back the {_redo_label(m)})" if name == "redo"
+                     else " (runs " + _last_step_label(
+                         ctx, m, m.history.command_saves[-1]) + " again)")
         if undone == ("command", 1) and m.history.command_saves:
-            takes = " (takes back " + _last_step_label(
-                ctx, m, m.history.get_command_nth_back(1)) + ")"
+            one = _unit_words([str(a) for a in args])[0]
+            label = _last_step_label(ctx, m, m.history.get_command_nth_back(1))
+            takes = (f" (takes back {label})" if one is None else
+                     f" (`{one}` as it was before {label})")
         req = m.add_pending_request(
             user=ctx_user(ctx), user_name=ctx_user_name(ctx),
             name=name, args=list(args), channel_key=ctx.channel_key,
@@ -1545,11 +1563,14 @@ class CommandRegistry:
             # the last command made `!again` rerun itself forever.
             if (_RUN_DEPTH.get() == 1
                     and self._resolve_alias(name, args, mgr, ctx)[0].lower()
-                    not in ("again", "as", "server")):
+                    not in ("again", "as", "server", "retry")):
                 _remember_command(mgr, ctx, name, args)
             follow = False
             try:
                 result = await self._run(name, args, ctx, mgr)
+                for um in mgr.matches.values():
+                    if um.history.redo_fresh:
+                        _mark_redo(um)
                 # X41: only after a command that may change a match (a
                 # read moves no team).
                 follow = (outer and not _DRY_ACTIVE.get()
@@ -1811,6 +1832,11 @@ class CommandRegistry:
                     steps.append((m_pre.history, m_pre.history.begin_command(
                         pre_state, _command_label(name, args),
                         _command_author())))
+            elif getattr(m_pre, "_action_depth", 0) == 0 \
+                    and m_pre.history.command_saves:
+                # No autosave tells what this command changes, so the newest
+                # one isn't the newest command any more (`!retry`).
+                m_pre.history.command_saves[-1].run = None
         # The command journal (journal.py): the channel's match before the
         # command, to tell after it (and its watchers) whether it changed.
         jm = mgr.matches.get(pre_active_mid) if pre_active_mid else None
@@ -2072,6 +2098,7 @@ class CommandRegistry:
                         hidden_label += _TRANSFER_OUT_MARK
                 snap_ = m_post.history.settle_command(
                     m_post, label, pre_state, by=_command_author())
+                snap_.run = _retry_record(ctx, name, typed, typed_args)
                 m_seq = snap_.sequence
                 if hidden_label and hidden_label != label:
                     snap_.hidden_label = hidden_label
@@ -2171,6 +2198,11 @@ class CommandRegistry:
                     by=_command_author(), changed=changed)
                 if step is not None:
                     other_seqs[omid] = step.sequence
+                    if m_seq and pre_active_mid in mgr.matches:
+                        for s_ in mgr.matches[
+                                pre_active_mid].history.command_saves[-1:]:
+                            if s_.sequence == m_seq and s_.run:
+                                s_.run["other"] = omid
                 if changed:
                     if om.has_watchers():
                         hide_tok = FORMULA_TEXT_HIDDEN.set(text_hidden)
@@ -2356,7 +2388,7 @@ _REPLAYING: "contextvars.ContextVar[Optional[str]]" = contextvars.ContextVar(
 
 # Roots whose change to the match is journaled as a stored state: what they
 # do depends on more than the match (its undo history, a file).
-_JOURNAL_STATE_ROOTS = frozenset({"undo", "history", "run"})
+_JOURNAL_STATE_ROOTS = frozenset({"undo", "redo", "history", "run"})
 # ... and subcommands: a transfer and a link need the other match (and
 # deleting another match drops it from this one's links), a resume runs
 # the commands held while paused.
@@ -2831,10 +2863,14 @@ _SNAPSHOT_SUBS = frozenset({("turn", "next"), ("turn", "set"),
 
 def _snapshot_by_args(name: str, args: List[str]) -> bool:
     """A command registered without undo snapshots whose words make it
-    change the match: `!search ... replace=<new> confirm` (#493)."""
+    change the match: `!search ... replace=<new> confirm` (#493), and an
+    undo or a restore of one unit (`unit=<eid>`, #413)."""
+    low = [str(a).lower() for a in args[1:]]
+    if name.lower() in ("undo", "history"):
+        return "preview" not in low and any(
+            a.startswith("unit=") for a in low)
     if name.lower() != "search":
         return False
-    low = [str(a).lower() for a in args[1:]]
     return "confirm" in low and any(a.startswith("replace=") for a in low)
 
 
@@ -3059,7 +3095,7 @@ def _settles_nothing(name: str, args: List[str]) -> bool:
     if root in _JOURNAL_READS:
         return True
     if any(str(a).lower() == "preview" for a in args) \
-            and root in ("undo", "history"):
+            and root in ("undo", "redo", "history"):
         return True
     if sub is None and root in READ_ONLY_BARE_ROOTS:
         return True
@@ -4351,8 +4387,6 @@ _CROSS_REFS: Dict[Tuple[str, ...], str] = {
     ("r",): "to roll dice: `!roll 2d6+3`",
     ("dice",): "to roll dice: `!roll 2d6+3`",
     ("resize",): "to resize the map: `!map resize <w> <h>`",
-    ("redo",): ("there is no redo; `!again` runs your last command once "
-                "more, and `!history list` shows the restore points"),
     ("stats",): "to read a unit: `!ent info <id>`",
     ("sheet",): "to read a unit: `!ent info <id>`",
     ("inventory",): "to read one of a unit's vars: `!ent get <id> inventory`",
@@ -5003,7 +5037,7 @@ def _stray_check(registry: "CommandRegistry", name: str,
                  args: List[str]) -> Tuple[Optional[str], Optional[List[str]]]:
     """_stray_words_error with the reordered args it suggests (#562), or
     None beside it."""
-    if name == "again":
+    if name in ("again", "retry"):
         return None, None       # `!again 5=8`: it reads each word itself
     meta = registry._help.get(name) or {}
     subs = meta.get("subs") or {}
@@ -5368,7 +5402,7 @@ _FLAG_WORDS = frozenset({
     "overwrite", "quiet", "reapply", "reset", "short", "strict", "trust",
     "verbose", "dealt", "given", "side", "preview", "off", "cover",
     "blocked", "i", "system", "templates", "prefabs", "server", "spread",
-    "add"})
+    "add", "new_dice", "here"})
 
 
 def _named_slots(tail: str) -> Set[str]:
@@ -6033,7 +6067,7 @@ def _pause_control(name: str, args: List[str]) -> bool:
         return True
     if root in ("dry", "simulate", "at"):
         return True
-    if root in ("undo", "history") and any(
+    if root in ("undo", "redo", "history") and any(
             str(a).lower() == "preview" for a in args):
         return True
     if _host_read_form(root, args):
@@ -17348,7 +17382,8 @@ async def again_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
 
 
 def _again_swapped(name: str, cargs: List[str],
-                   swaps: List[Tuple[str, str]]) -> List[str]:
+                   swaps: List[Tuple[str, str]],
+                   root: str = "!again") -> List[str]:
     """`cargs` with each swap applied (#499): an argument equal to the word,
     or the value side of a `key=<word>` argument, all read from the command
     as it was typed (`hero=orc orc=hero` trades the two). Refuses a swap
@@ -17369,9 +17404,256 @@ def _again_swapped(name: str, cargs: List[str],
         if not hit:
             shown = " ".join(["!" + name] + [str(c) for c in cargs])
             raise VTTError(f"`{old_w}` isn't one of the arguments of the "
-                           f"command `!again` repeats (`{shown}`), so "
+                           f"command `{root}` repeats (`{shown}`), so "
                            f"`{old_w}={new_w}` swaps nothing.")
     return out
+
+
+class _ErrorWatchCtx:
+    """A reply context that passes everything through to `inner` and notes
+    whether a reply was a refusal (#583) — how `!batch strict` tells that
+    a line failed. Attribute writes (`!as host`, `!as view`) reach the
+    real context."""
+
+    def __init__(self, inner: Any):
+        object.__setattr__(self, "_inner", inner)
+        object.__setattr__(self, "error_seen", False)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_inner"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name == "error_seen":
+            object.__setattr__(self, name, value)
+        else:
+            setattr(object.__getattribute__(self, "_inner"), name, value)
+
+    async def send(self, message: str, *a: Any, **k: Any) -> Any:
+        # A refusal (#583: by its type, whatever its text; an unknown
+        # command is one too, so a typo'd line of a strict batch stops it).
+        if is_refusal(message):
+            object.__setattr__(self, "error_seen", True)
+        return await object.__getattribute__(self, "_inner").send(
+            message, *a, **k)
+
+
+# ---- !retry (#657) ---------------------------------------------------------
+def _retry_record(ctx: ReplyContext, name: str, typed: str,
+                  args: List[str]) -> Dict[str, Any]:
+    """The command just run as `!retry` runs it again: the words as they
+    were typed (an answer picked at a prompt after them), who ran it and
+    in which channel."""
+    words = list(args)
+    answers = _INTERACTIVE_ANSWERS.get()
+    if answers and name in ("action", "template"):
+        at = len(words) - (1 if words and isinstance(words[-1], Reason)
+                           else 0)
+        words[at:at] = [answer_token(a) for a in answers]
+    return {"name": typed, "args": words, "by": COMMAND_USER.get() or "",
+            "uid": ME_USER.get(), "ch": ctx.channel_key,
+            "why": COMMAND_REASON.get()}
+
+
+def _retry_words(args: List[str]) -> Tuple[List[Tuple[str, str]], bool]:
+    """(the swaps, whether `new_dice` was given) of a `!retry`."""
+    swaps: List[Tuple[str, str]] = []
+    fresh = False
+    for a in args:
+        a = str(a)
+        if a.lower() in ("new_dice", "new-dice"):
+            fresh = True
+            continue
+        old_w, eq, new_w = a.partition("=")
+        if not eq or not old_w or not new_w:
+            raise VTTError(f"`{a}` is no swap: `!retry [<word>=<new> ...] "
+                           f"[new_dice]` (`!retry gob1=gob2`).")
+        swaps.append((old_w, new_w))
+    return swaps, fresh
+
+
+def _retry_swapped(run: Dict[str, Any], swaps: List[Tuple[str, str]]
+                   ) -> List[str]:
+    """The command's words with the swaps in place; `answer=<option>` gives
+    (or replaces) the answer to its choice."""
+    args = list(run["args"])
+    plain = [s for s in swaps if s[0].lower() != "answer"
+             or any(str(a) == s[0] for a in args)]
+    answers = [answer_token(s[1]) for s in swaps if s not in plain]
+    if answers:
+        args = [a for a in args if isinstance(a, Reason)
+                or not str(a).lower().startswith("answer=")]
+        at = len(args) - (1 if args and isinstance(args[-1], Reason) else 0)
+        args[at:at] = answers
+    if plain:
+        args = _again_swapped(run["name"], args, plain, "!retry")
+    return args
+
+
+def _retry_refusal(ctx: ReplyContext, mgr: MatchManager, m: Match,
+                   args: List[str], asked: bool = False) -> Optional[str]:
+    """Why `!retry <args>` can't run the match's newest command again, else
+    None; nothing has changed yet. `asked`: a player's request, which runs
+    with the authority of the host who approves it."""
+    saves = m.history.command_saves
+    if int(m.rules.get("autosave_command_retention_turns", 10)) == 0:
+        return ("❌ This match keeps no command autosaves "
+                "(autosave_command_retention_turns is 0), so `!retry` has "
+                "nothing to go back to.")
+    if not saves:
+        return ("❌ Nothing to retry: no command autosave is kept "
+                "(`!history list` shows what is).")
+    snap = saves[-1]
+    run = snap.run
+    what = _last_step_label(ctx, m, snap)
+    by = f", by {snap.by}" if snap.by else ""
+    if run is None:
+        return (f"❌ The match's newest change is {what}{by}, which `!retry` "
+                f"can't run again: it ran from another match or before the "
+                f"bot's last restart, or a command without an autosave came "
+                f"after it. `!undo command 1` takes it back.")
+    if run["uid"] != ctx_user(ctx) and not _acts_as_host(ctx, m):
+        return (f"❌ The match's newest command isn't yours: {what}{by}. "
+                f"`!retry` runs the newest one again, so a host can retry "
+                f"it.")
+    if run.get("other") or _is_transfer_label(snap.label) \
+            or str(snap.label).endswith(_EVENT_OUT_MARK):
+        return (f"❌ {what} reached another match too, and `!retry` takes "
+                f"back this match's side only: `!undo command 1` on each, "
+                f"then type it again.")
+    if run["ch"] != ctx.channel_key and _view_pov(ctx, m, []) is not None:
+        return (f"❌ {what} was typed in another channel, and this one shows "
+                f"a team's view: `!retry` it there.")
+    try:
+        cargs = _retry_swapped(run, _retry_words(args)[0])
+    except VTTError as ex:
+        return f"❌ {ex}"
+    name, words = registry._resolve_alias(run["name"], cargs, mgr, ctx)
+    if not asked and registry._gate_decision(
+            name, _canonical_sub(name, words), ctx, mgr) != "allow":
+        return (f"❌ {what} itself needs a host here, so a host has to "
+                f"`!retry` it.")
+    return None
+
+
+class _RetryCtx(_ErrorWatchCtx):
+    """The context a `!retry` runs its command in: it notes a refusal or a
+    crash, and offers no menu or correction (its pick would run the command
+    on top of the one that is back)."""
+
+    def __init__(self, inner: Any):
+        super().__init__(inner)
+        for k in ("offer_choice", "offer_suggestions"):
+            object.__setattr__(self, k, None)
+
+    async def send(self, message: str, *a: Any, **k: Any) -> Any:
+        if str(message).lstrip().startswith("💥"):
+            self.error_seen = True
+        return await super().send(message, *a, **k)
+
+
+@registry.command(
+    "retry", snapshot=False, raw_args=True,
+    usage="!retry [<word>=<new> ...] [new_dice]",
+    desc=(
+        "Take back the match's newest command and run it again with the "
+        "same dice (#657), a word of it swapped: after `!action gob1 slash "
+        "hero`, `!retry hero=orc` slashes the orc with the rolls the hero "
+        "got. A swap replaces an argument that is exactly the word, or the "
+        "value of a `key=<word>` argument, as `!again`'s does; "
+        "`answer=<option>` gives a choice another answer. `new_dice` rolls "
+        "fresh. Reads typed since (`!map`) don't matter. A host may retry a "
+        "player's newest command, which runs again as theirs; a player "
+        "retries their own only, with a host's approval as for `!undo`. "
+        "When the corrected command is refused, the match is as it was "
+        "before the `!retry`. It leaves one undo step: `!undo command 1` "
+        "goes back to before the command. Only works typed on its own, and "
+        "on commands run since the bot started."
+    ),
+)
+async def retry_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
+    m = active_match(mgr, ctx)
+    mid, me = m.id, ctx_user(ctx)
+    no = _retry_refusal(ctx, mgr, m, args)
+    if no:
+        return await refuse(ctx, no)
+    swaps, fresh = _retry_words(args)
+    snap = m.history.command_saves[-1]
+    run = snap.run
+    cargs = _retry_swapped(run, swaps)
+    old_text = _last_step_label(ctx, m, snap)
+    # The match as it is, for a corrected command that is refused.
+    pre = _snapshot_all_matches(mgr)
+    dice = m.rng_position()
+    old, hist = m, m.history
+    pending = m.pending_requests
+    people = [c for c in hist.player_log if c["seq"] >= snap.sequence][::-1]
+    notes: List[str] = []
+    new = _restore_snapshot(mgr, mid, snap, "keep", notes,
+                            "undo of 1 command(s)", dice=not fresh)
+    _settle_players(mgr, {})
+    done = _JOURNALED_IN.get()
+    if new.journal is not None and new.id != _REPLAYING.get():
+        # Two entries: the undo, then the command (its run records it).
+        post = new.to_dict(include_history=False)
+        new.journal.add_state({
+            "kind": "state", "at": _now_iso(),
+            "by": COMMAND_USER.get() or "", "uid": me,
+            "ch": ctx.channel_key, "cmd": ["undo", "command", "1"],
+            "rng": [effective_seed(new), new.rng_position(),
+                    new.rng_position()],
+            "hash": state_hash(post, new), "auth": _auth_record(ctx)}, post)
+        if done is not None:
+            done.add(mid)
+        handled = getattr(mgr, "_journal_handled", None)
+        if handled is not None:
+            handled.add(mid)
+    # As the one who ran it, in its channel; the replies go there too.
+    theirs = run["uid"] != me
+    run_ctx: Any = ctx
+    if run["ch"] != ctx.channel_key:
+        there = _said_there(ctx, run["ch"])
+        if there is not None:
+            run_ctx = _BothChannelsCtx(there, ctx)
+    if theirs or run["ch"] != ctx.channel_key:
+        run_ctx = _RequesterChannelCtx(run_ctx, run["ch"], run["by"],
+                                       me_user=run["uid"])
+    watch = _RetryCtx(run_ctx)
+    who = f" by {snap.by}" if theirs and snap.by else ""
+    # Its words may name units this channel's view hides.
+    hidden = not old_text.startswith("`")
+    await run_ctx.send(
+        f"↩️ Took back {old_text}{who}"
+        + ("" if hidden else ", running `"
+           + _command_label(run["name"], [str(c) for c in cargs]) + "`")
+        + (" with new dice" if fresh else "") + ":" + _bindings_suffix(notes))
+    why = COMMAND_REASON.get() or run["why"]
+    if why:
+        if cargs and isinstance(cargs[-1], Reason):
+            cargs = cargs[:-1]
+        cargs = cargs + [Reason(why)]
+    top = max([s.sequence for s in hist.command_saves], default=0)
+    ab_token = (APPROVED_BY.set(ctx_user_name(ctx))
+                if theirs and not APPROVED_BY.get() else None)
+    try:
+        with _channel_pointed_at(mgr, run["ch"], mid):
+            await registry.run(run["name"], cargs, watch, mgr)
+    finally:
+        if ab_token is not None:
+            APPROVED_BY.reset(ab_token)
+    now = mgr.matches.get(mid)
+    if watch.error_seen and now is not None and not any(
+            s.sequence > top for s in now.history.command_saves):
+        # Refused: the command taken back stands again (user call).
+        _restore_all_matches(mgr, pre, {mid})
+        old.set_rng(pos=dice)
+        old.pending_requests = pending
+        player_data.put_forward(old, people)
+        invalidate_partial_cache()
+        return await refuse(ctx, f"❌ Nothing changed: {old_text} stands as "
+                                 f"it was before the `!retry`.")
+    if not theirs:
+        _remember_command(mgr, ctx, run["name"], cargs)
+    return None
 
 
 # ---- approval queue (host approves / denies player commands) -----
@@ -18955,6 +19237,12 @@ class _RequesterChannelCtx:
         return getattr(self._inner, name)
 
 
+def _said_there(ctx: ReplyContext, ch: str) -> Optional[ReplyContext]:
+    """This context posting in channel `ch`, where the surface can."""
+    go_there = getattr(ctx, "in_channel", None)
+    return go_there(ch) if callable(go_there) else None
+
+
 class _BothChannelsCtx:
     """A run whose text goes to two channels (#708): `there`, which also
     gets its menus and images, and the GM channel it was approved in."""
@@ -18979,6 +19267,10 @@ def _undo_scope(name: str, args: List[str]) -> Optional[Tuple[str, int]]:
     """(scope, n) of an undo that counts back from now (`!undo command 2`,
     `!history undo turn`), else None."""
     words = [str(a).lower() for a in args if not _OPTION_WORD.match(str(a))]
+    if name == "redo":
+        return "redo", int(words[0]) if words and words[0].isdigit() else 1
+    if name == "retry":
+        return "retry", 1
     if name == "history" and words[:1] == ["undo"]:
         words = words[1:]
     elif name != "undo":
@@ -18995,6 +19287,8 @@ def _undo_stamp(m: Match, scope: str) -> int:
         return m.turns_elapsed
     if scope == "round":
         return m.round_number
+    if scope == "redo":
+        return m.history.redo[-1].state.sequence if m.history.redo else 0
     saves = m.history.command_saves
     return saves[-1].sequence if saves else 0
 
@@ -19032,10 +19326,12 @@ async def run_approved_request(req: dict, ctx: ReplyContext,
     if m is not None and undone is not None and "counts_from" in req \
             and req["counts_from"] != _undo_stamp(m, undone[0]):
         # The same for an undo, which counts back from the newest one.
-        await refuse(ctx, f"❌ `!{req['name']} {' '.join(req['args'])}` "
+        other = {"redo": "undo", "retry": "command"}.get(undone[0],
+                                                          undone[0])
+        await refuse(ctx, f"❌ `{_request_cmd(req)}` "
                        f"(request `{req.get('id')}`, by "
                        f"{req.get('user_name')}) was asked before another "
-                       f"{undone[0]}, and it counts back from the newest: it "
+                       f"{other}, and it counts back from the newest: it "
                        f"would undo something else, so it doesn't run.")
         return
     said_in = None
@@ -19043,8 +19339,7 @@ async def run_approved_request(req: dict, ctx: ReplyContext,
             and ctx.channel_key in m.gm_channels():
         # #708: approved in the GM channel, its replies, menus and images
         # go to the channel it was asked in; the hosts read the text too.
-        go_there = getattr(ctx, "in_channel", None)
-        said_in = go_there(ch) if callable(go_there) else None
+        said_in = _said_there(ctx, ch)
         if said_in is not None:
             await said_in.send(f"✅ {ctx_user_name(ctx) or 'A host'} approved "
                                f"`{_request_cmd(req)}` (by "
@@ -34320,8 +34615,15 @@ registry.annotate_sub(
 # clutter the history.
 def _restore_snapshot(mgr: MatchManager, mid: str, snapshot: Snapshot,
                       bindings: str = "keep",
-                      notes: Optional[List[str]] = None) -> Match:
+                      notes: Optional[List[str]] = None,
+                      undone: str = "", redo: bool = False,
+                      dice: bool = False) -> Match:
     """Replace mgr.matches[mid] with a Match restored from `snapshot`.
+
+    `undone` names what this takes back ("undo of 2 command(s)"): kept for
+    `!redo` (the redo_steps rule). `redo`: `snapshot` is the newest redo
+    step's state, whose autosaves come back too. `dice`: the dice go back to
+    where the snapshot had them (`!retry`).
 
     The previous Match's MatchHistory is moved onto the new Match and
     truncated to drop autosaves with sequence > snapshot.sequence —
@@ -34341,17 +34643,29 @@ def _restore_snapshot(mgr: MatchManager, mid: str, snapshot: Snapshot,
     old = mgr.matches[mid]
     # A transfer is two undo steps, one per match: undoing either side
     # leaves the other match as it is.
-    if notes is not None and any(
+    if notes is not None and not redo and any(
             x.sequence >= snapshot.sequence
             and _is_transfer_label(x.label)
             for x in old.history.command_saves):
         notes.append(_TRANSFER_UNDO_NOTE)
-    if notes is not None and any(
+    if notes is not None and not redo and any(
             x.sequence >= snapshot.sequence and (
                 _EVENT_OUT_MARK in str(x.label)
                 or _EVENT_IN_RE.fullmatch(str(x.label)))
             for x in old.history.command_saves):
         notes.append(_EVENT_UNDO_NOTE)
+    hist = old.history
+    keep = 0 if redo else int(old.rules.get("redo_steps", 10))
+    step = None
+    if keep > 0 and undone:
+        if hist.redo and hist.redo[-1].left != redo_mark(
+                old.to_dict(include_history=False), old):
+            # Something has changed the match since the undo before (no
+            # autosave tells, autosave_command_retention_turns 0).
+            hist.drop_redo()
+        step = hist.redo_step(old, undone, bindings)
+    elif not redo:
+        hist.drop_redo()
     new_match = Match.from_dict(snapshot.state)
     # A link to a match deleted since stays gone (deleting a match drops
     # it from every match's links).
@@ -34361,9 +34675,17 @@ def _restore_snapshot(mgr: MatchManager, mid: str, snapshot: Snapshot,
     new_match.history = old.history
     # What the undone commands changed in player data (#710), read before
     # the truncation joins changes no snapshot tells apart any more.
-    people = new_match.history.take_player_log(snapshot.sequence)
-    new_match.history.truncate_after(snapshot)
-    people_notes = player_data.take_back(new_match, people)
+    if redo:
+        people = hist.redo[-1].player
+        hist.take_redo()
+        people_notes = player_data.put_forward(new_match, people)
+    else:
+        people = hist.take_player_log(snapshot.sequence)
+        hist.truncate_after(snapshot, step)
+        people_notes = player_data.take_back(new_match, people)
+        if step is not None:
+            step.player = people
+            hist.keep_redo(step, keep)
     if notes is not None:
         notes.extend(people_notes)
     # The approval queue is runtime-only (never in a snapshot), so a fresh
@@ -34380,9 +34702,10 @@ def _restore_snapshot(mgr: MatchManager, mid: str, snapshot: Snapshot,
     new_match.held_commands = old.held_commands
     # The RNG keeps rolling from where it is: an undo followed by the same
     # roll gets new numbers, as before the RNG had a saved position.
-    new_match.rng_seed = old.rng_seed
-    new_match.rng_pos = old.rng_position()
-    new_match._rng, new_match._rng_seed = old._rng, old._rng_seed
+    if not dice:
+        new_match.rng_seed = old.rng_seed
+        new_match.rng_pos = old.rng_position()
+        new_match._rng, new_match._rng_seed = old._rng, old._rng_seed
     # The journal records the restore as a stored state (see _run).
     new_match.journal = old.journal
     # Each channel's camera and `!map use` choice are display state, not
@@ -34445,7 +34768,25 @@ def _restore_snapshot(mgr: MatchManager, mid: str, snapshot: Snapshot,
     else:
         new_match.bound_channels = copy.deepcopy(old.bound_channels)
     mgr.matches[mid] = new_match
+    if step is not None or hist.redo:
+        # Marked anew once the command is over (_mark_redo): settling and
+        # watchers belong to the undo.
+        hist.redo_fresh = True
+        _mark_redo(new_match, keep_fresh=True)
     return new_match
+
+
+def _mark_redo(m: Match, keep_fresh: bool = False) -> None:
+    """Note the match as the undo or redo that just ran left it: a `!redo`
+    needs it unchanged."""
+    h = m.history
+    if not getattr(h, "redo_fresh", False):
+        return
+    if not keep_fresh:
+        h.redo_fresh = False
+    if h.redo:
+        h.redo = h.redo[:-1] + [_dc_replace(h.redo[-1], left=redo_mark(
+            m.to_dict(include_history=False), m))]
 
 
 def _bindings_token(args: List[str]) -> Optional[str]:
@@ -34571,7 +34912,8 @@ def _check_overwrite(full: str, shown: str, overwrite: bool) -> None:
 def _bindings_suffix(notes: List[str]) -> str:
     def side(n: str) -> bool:
         return n in (_TRANSFER_UNDO_NOTE, _EVENT_UNDO_NOTE) or n.startswith(
-            (player_data.TAKEN_BACK, player_data.LEFT_ALONE))
+            (player_data.TAKEN_BACK, player_data.PUT_FORWARD,
+             player_data.LEFT_ALONE))
     warn = [n for n in notes if side(n)]
     rest = [n for n in notes if not side(n)]
     return ((" Channels: " + "; ".join(rest) + ".") if rest else "") + \
@@ -34604,7 +34946,7 @@ def _confirm_message(action_label: str, n: int, scope: str,
     return (
         f"⚠️ {action_label} would undo **{n} {scope}**. This will "
         f"discard the {removed_estimate} autosave(s) taken after that "
-        f"restore point.\n"
+        f"restore point (`!redo` takes it back until the match changes).\n"
         f"• To proceed:  `!undo {re_run_args} confirm`\n"
         f"• To bookmark current state first:  "
         f"`!history save <name>`  then re-run the undo command."
@@ -34711,6 +35053,9 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             lines.append(f"- Manual: {len(m.history.manual_saves)} ({names})")
         else:
             lines.append("- Manual: none")
+        if m.history.redo and _redo_refusal(m) is None:
+            lines.append(f"- Redo: {len(m.history.redo)} undo(s) `!redo` can "
+                         f"take back")
         lines.append("Use `!history list <rounds|turns|commands|manual>` for detail.")
         return await ctx.send("\n".join(lines))
 
@@ -34764,6 +35109,13 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if await return_help_if_not_enough_args(ctx, args, 2, "history", "restore"):
             return
         name = args[1]
+        unit, here, words = _unit_words(args[2:])
+        if unit is not None:
+            _check_options(words, {"unit"}, "restore of one unit")
+            snap = m.history.get_manual(name)
+            return await _unit_back(
+                ctx, m, snap, unit, here, words,
+                f"in `{name}` (round {snap.round_at_snapshot})")
         confirmed = "confirm" in (a.lower() for a in args[2:])
         snap = m.history.get_manual(name)
         if not confirmed:
@@ -34782,7 +35134,8 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
         if bmode is None:
             return
         notes: List[str] = []
-        _restore_snapshot(mgr, mid, snap, bmode, notes)
+        _restore_snapshot(mgr, mid, snap, bmode, notes,
+                          f"restore of `{name}`")
         return await ctx.send(
             f"Restored manual `{name}` (now at round {snap.round_at_snapshot})."
             + _bindings_suffix(notes)
@@ -34796,6 +35149,10 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             title, body = registry.help_for(["history", "undo"])
             return await ctx.send(f"**{title}**\n{body}")
         scope = args[1].lower()
+        unit, here, words = _unit_words(args[2:])
+        args = args[:2] + words
+        if unit is not None:
+            _check_options(words, {"unit"}, "undo of one unit")
 
         # ---- undo to round X ----
         if scope == "to":
@@ -34816,9 +35173,13 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if bad:
                 return await refuse(ctx,
                     f"❌ Unexpected `{' '.join(bad)}` — usage: `!history undo "
-                    f"to round <X> [confirm|preview]`.")
+                    f"to round <X> [confirm|preview] [unit=<eid>] [here]`.")
             confirmed = "confirm" in (a.lower() for a in args[4:])
             snap = m.history.get_round_with_number(target_round)
+            if unit is not None:
+                return await _unit_back(
+                    ctx, m, snap, unit, here, words,
+                    f"at the start of round {target_round}")
             if "preview" in (a.lower() for a in args[4:]):
                 return await _undo_preview(ctx, m, snap,
                                            f"undo to round {target_round}")
@@ -34840,7 +35201,8 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if bmode is None:
                 return
             notes = []
-            _restore_snapshot(mgr, mid, snap, bmode, notes)
+            _restore_snapshot(mgr, mid, snap, bmode, notes,
+                              f"undo to round {target_round}")
             return await ctx.send(f"Restored start of round {target_round}."
                                   + _bindings_suffix(notes))
 
@@ -34854,11 +35216,17 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if bad:
                 return await refuse(ctx,
                     f"❌ Unexpected `{' '.join(bad)}` — usage: `!history undo "
-                    f"{scope} [N] [confirm|preview]` (N a whole number).")
+                    f"{scope} [N] [confirm|preview] [unit=<eid>] [here]` (N a "
+                    f"whole number).")
         if scope in ("turn", "turns"):
             n = _parse_int_or(1, args[2] if len(args) >= 3 else None)
             confirmed = "confirm" in (a.lower() for a in args[2:])
             snap = m.history.get_turn_nth_back(n)
+            if unit is not None:
+                return await _unit_back(
+                    ctx, m, snap, unit, here, words,
+                    f"at the start of {_snap_turn_name(snap, ctx, m)}'s turn "
+                    f"(round {snap.round_at_snapshot})")
             if "preview" in (a.lower() for a in args[2:]):
                 return await _undo_preview(ctx, m, snap, f"undo turn {n}")
             threshold = int(m.rules.get("undo_confirmation_turn_threshold", 3))
@@ -34891,7 +35259,8 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if bmode is None:
                 return
             notes = []
-            _restore_snapshot(mgr, mid, snap, bmode, notes)
+            _restore_snapshot(mgr, mid, snap, bmode, notes,
+                              f"undo of {n} turn(s)")
             # Under ATB the round number is frozen: name the turn count
             # (turns_elapsed), which formulas can read (L30).
             rm = mgr.matches.get(mid)
@@ -34908,6 +35277,10 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             n = _parse_int_or(1, args[2] if len(args) >= 3 else None)
             confirmed = "confirm" in (a.lower() for a in args[2:])
             snap = m.history.get_round_nth_back(n)
+            if unit is not None:
+                return await _unit_back(
+                    ctx, m, snap, unit, here, words,
+                    f"at the start of round {snap.round_at_snapshot}")
             if "preview" in (a.lower() for a in args[2:]):
                 return await _undo_preview(ctx, m, snap, f"undo round {n}")
             threshold = int(m.rules.get("undo_confirmation_round_threshold", 1))
@@ -34937,7 +35310,8 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if bmode is None:
                 return
             notes = []
-            _restore_snapshot(mgr, mid, snap, bmode, notes)
+            _restore_snapshot(mgr, mid, snap, bmode, notes,
+                              f"undo of {n} round(s)")
             return await ctx.send(
                 f"Undid {n} round(s). Now at start of round "
                 f"{snap.round_at_snapshot}."
@@ -34948,6 +35322,10 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             n = _parse_int_or(1, args[2] if len(args) >= 3 else None)
             confirmed = "confirm" in (a.lower() for a in args[2:])
             snap = m.history.get_command_nth_back(n)
+            if unit is not None:
+                return await _unit_back(
+                    ctx, m, snap, unit, here, words,
+                    f"before {_undone_label(ctx, m, snap)}")
             if "preview" in (a.lower() for a in args[2:]):
                 return await _undo_preview(ctx, m, snap, f"undo command {n}")
             threshold = int(m.rules.get("undo_confirmation_command_threshold", -1))
@@ -34963,17 +35341,10 @@ async def history_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
             if bmode is None:
                 return
             notes = []
-            # The label quotes the command as typed; where the board's
-            # history is withheld from this channel (fog, or private vars
-            # in a channel players read), the reply names it by its round
-            # (L49).
-            label = (f"a command of round {snap.round_at_snapshot}"
-                     if _whole_board_read_blocked(ctx, m)
-                     or _host_private_read_refusal(ctx, m, "x")
-                     else f"`{snap.shown_label()}`"
-                     + (f" ({snap.why})" if snap.why else ""))
+            label = _undone_label(ctx, m, snap)
             back = _undo_turns_back(ctx, m, snap)
-            _restore_snapshot(mgr, mid, snap, bmode, notes)
+            _restore_snapshot(mgr, mid, snap, bmode, notes,
+                              f"undo of {n} command(s)")
             return await ctx.send(
                 f"Undid {n} command(s). Reverted past {label}.{back}"
                 + _bindings_suffix(notes)
@@ -35210,19 +35581,114 @@ async def _offer_further(ctx, m: Match, kind: str, n: int,
     return None
 
 
-async def _undo_preview(ctx, m: Match, snap: Snapshot, what: str):
-    """`!undo ... preview`: show what the undo would change — the diff from
+def _unit_words(args: List[str]) -> Tuple[Optional[str], bool, List[str]]:
+    """(unit, here, the other words) of an undo or a restore's words: its
+    `unit=<eid>` (#413) and the `here` that goes with it."""
+    unit, here, rest = None, False, []
+    for a in args:
+        low = str(a).lower()
+        if low.startswith("unit="):
+            unit = str(a)[5:].strip()
+            if not unit:
+                raise VTTError("`unit=` names the unit to bring back "
+                               "(`unit=gob`).")
+        elif low == "here":
+            here = True
+        else:
+            rest.append(a)
+    if here and unit is None:
+        raise VTTError("`here` goes with `unit=<eid>`: that unit comes back "
+                       "where it is now.")
+    if unit is not None and any(str(a).lower().startswith("bindings=")
+                                for a in rest):
+        raise VTTError("`bindings=` doesn't go with `unit=`: bringing one "
+                       "unit back leaves the channels as they are.")
+    return unit, here, rest
+
+
+def _undo_preview_refusal(ctx: ReplyContext, m: Match) -> Optional[str]:
+    """Why this channel can't read an undo preview (it reports hidden
+    units' changes), or None."""
+    return _host_private_read_refusal(ctx, m, "An undo preview") or (
+        "❌ An undo preview is host-only while this channel's view is "
+        "fogged, filtered or holds private vars — it would report hidden "
+        "units' changes (pov_filters_queries)."
+        if _whole_board_read_blocked(ctx, m) else None)
+
+
+def _undone_label(ctx: ReplyContext, m: Match, snap: Snapshot) -> str:
+    """The command an undo goes back past, as this channel may read it. The
+    label quotes the command as typed; where the board's history is withheld
+    (fog, or private vars in a channel players read), the reply names it by
+    its round (L49)."""
+    if _whole_board_read_blocked(ctx, m) \
+            or _host_private_read_refusal(ctx, m, "x"):
+        return f"a command of round {snap.round_at_snapshot}"
+    return f"`{snap.shown_label()}`" + (f" ({snap.why})" if snap.why else "")
+
+
+async def _unit_back(ctx: ReplyContext, m: Match, snap: Snapshot, token: str,
+                     here: bool, words: List[str], when: str):
+    """`!undo ... unit=<eid>` / `!history restore <save> unit=<eid>` (#413):
+    the one unit back as `snap` has it (`when`: said in the reply), an undo
+    step of its own; with `preview` in `words`, what that would change."""
+    held = snap.state.get("entities") or {}
+    eid = token
+    if eid not in held:
+        eid = _resolve_eid(m, token, view=False)
+    if eid not in held:
+        near = [i for i in held if i.lower() == token.lower()] or [
+            i for i, d in held.items()
+            if str((d or {}).get("name", "")).lower() == token.lower()]
+        eid = near[0] if len(near) == 1 else eid
+    if "preview" in (str(a).lower() for a in words):
+        no = _undo_preview_refusal(ctx, m)
+        if no:
+            return await refuse(ctx, no)
+        now = m.to_dict(include_history=False)
+        after = Match.from_dict(now)
+        sink = FORMULA_LOG_SINK.set([])
+        try:
+            notes = after.restore_unit(eid, snap.state, here)
+        finally:
+            FORMULA_LOG_SINK.reset(sink)
+        from types import SimpleNamespace
+        lines = _format_snapshot_diff(
+            SimpleNamespace(state=now),
+            SimpleNamespace(state=after.to_dict(include_history=False)),
+            "now", when, _diff_rule_text(ctx, m))
+        lines[0] = (f"🔍 **Undo preview** — `{eid}` back {when} would make "
+                    f"these changes (nothing restored yet):")
+        return await ctx.send("\n".join(lines + notes))
+    before = {k: m.entities[k].to_dict() for k in m.entities
+              if k == eid or m.body_root(m.entities[k]).id == eid}
+    dead = eid not in m.entities
+    notes = m.restore_unit(eid, snap.state, here)
+    e = m.entities[eid]
+    same = not dead and same_value(before, {
+        k: m.entities[k].to_dict() for k in m.entities
+        if k == eid or m.body_root(m.entities[k]).id == eid})
+    # Where it stands is left out where the channel's view hides the unit,
+    # and so are the notes.
+    where = "" if _pov_hides(m, _query_pov(ctx, m), eid) else (
+        f": at ({e.x},{e.y}){_on_map(m, m.map_of(e))}"
+        + (f", in seat `{e.mount_slot}` of `{e.mounted_on}`"
+           if e.is_mounted else ""))
+    text = (f"`{eid}` is as it was {when} already." if same else
+            f"↩️ `{eid}` is back as it was {when}{where}.")
+    await ctx.send("\n".join([text] + m.tag_lines(m.unit_tag(eid), notes)))
+
+
+async def _undo_preview(ctx, m: Match, snap: Snapshot, what: str,
+                        people: Optional[List[Dict[str, Any]]] = None):
+    """`!undo ... preview` (`!redo preview` with `people`, the player-data
+    changes it makes again): show what the undo would change — the diff from
     the CURRENT state to the snapshot it would restore — without restoring
     anything (no confirm needed). Host-only under a fogged / filtered view,
     like `!history diff`, since it reports hidden units' changes."""
-    hp = _host_private_read_refusal(ctx, m, "An undo preview")
-    if hp:
-        return await ctx.send(hp)
-    if _whole_board_read_blocked(ctx, m):
-        return await refuse(ctx,
-            "❌ undo preview is host-only while this channel's view is "
-            "fogged, filtered or holds private vars — it would report hidden units' changes "
-            "(pov_filters_queries).")
+    no = _undo_preview_refusal(ctx, m)
+    if no:
+        return await refuse(ctx, no)
     from types import SimpleNamespace
     now = SimpleNamespace(state=m.to_dict(include_history=False))
     # The restore moves the snapshot's units to the var names the rules give
@@ -35233,8 +35699,14 @@ async def _undo_preview(ctx, m: Match, snap: Snapshot, what: str):
     lines = _format_snapshot_diff(
         now, SimpleNamespace(state=after.to_dict(include_history=False)),
         "now", what, _diff_rule_text(ctx, m))
-    lines[0] = (f"🔍 **Undo preview** — `{what}` would make these changes "
+    word = "Undo" if people is None else "Redo"
+    lines[0] = (f"🔍 **{word} preview** — `{what}` would make these changes "
                 f"(nothing restored yet):")
+    if people is not None:
+        said = player_data.change_lines(m, people)
+        return await ctx.send("\n".join(
+            [ln for ln in lines if not said or ln != "(no differences)"]
+            + said))
     if snap.note:
         lines.insert(1, f"📝 {snap.note}")
     people = player_data.back_lines(m, snap.sequence)
@@ -35746,23 +36218,27 @@ registry.annotate_sub(
 )
 registry.annotate_sub(
     "history", "restore",
-    usage="!history restore <name> [confirm] [bindings=keep|revert]",
+    usage=("!history restore <name> [confirm] [bindings=keep|revert] | "
+           "!history restore <name> unit=<eid> [here] [preview]"),
     desc=(
         "Replace the active match state with the named manual save's "
         "state. Always requires `confirm` because the autosaves taken "
         "after the manual save's point will be erased. Channel bindings "
         "follow the undo_channel_bindings_mode rule unless `bindings=` "
-        "overrides it."
+        "overrides it. `unit=<eid>` brings back one unit and its body parts "
+        "and leaves the rest of the match as it is (see `!help undo`)."
     ),
 )
 registry.annotate_sub(
     "history", "undo",
     usage=(
-        "!history undo turn [N] [confirm|preview] [bindings=<keep|revert>] | "
+        "!history undo turn [N] [confirm|preview] [bindings=<keep|revert>] "
+        "[unit=<eid>] [here] | "
         "!history undo round [N] [confirm|preview] [bindings=<keep|revert>] "
-        "| !history undo command [N] [confirm|preview] "
-        "[bindings=<keep|revert>] | !history undo to round <X> "
-        "[confirm|preview] [bindings=<keep|revert>]"
+        "[unit=<eid>] [here] | !history undo command [N] [confirm|preview] "
+        "[bindings=<keep|revert>] [unit=<eid>] [here] | !history undo to "
+        "round <X> [confirm|preview] [bindings=<keep|revert>] [unit=<eid>] "
+        "[here]"
     ),
     desc=(
         "Roll the match back to an earlier autosave. Add `preview` to see "
@@ -35772,7 +36248,9 @@ registry.annotate_sub(
         "directly to that round's start. Confirmation thresholds are "
         "configurable via the undo_confirmation_* rules. Channel "
         "bindings follow the undo_channel_bindings_mode rule; add "
-        "`bindings=keep` or `bindings=revert` to override it for one undo."
+        "`bindings=keep` or `bindings=revert` to override it for one undo. "
+        "`unit=<eid>` takes one unit back instead of the match (see `!help "
+        "undo`)."
     ),
 )
 registry.annotate_sub(
@@ -35833,10 +36311,14 @@ def undo_offer_stale(m: Optional["Match"], stamp: Any) -> Optional[str]:
 @registry.command(
     "undo",
     usage=(
-        "!undo turn [N] [confirm|preview] [bindings=<keep|revert>] | "
-        "!undo round [N] [confirm|preview] [bindings=<keep|revert>] | "
-        "!undo command [N] [confirm|preview] [bindings=<keep|revert>] | "
-        "!undo to round <X> [confirm|preview] [bindings=<keep|revert>]"
+        "!undo turn [N] [confirm|preview] [bindings=<keep|revert>] "
+        "[unit=<eid>] [here] | "
+        "!undo round [N] [confirm|preview] [bindings=<keep|revert>] "
+        "[unit=<eid>] [here] | "
+        "!undo command [N] [confirm|preview] [bindings=<keep|revert>] "
+        "[unit=<eid>] [here] | "
+        "!undo to round <X> [confirm|preview] [bindings=<keep|revert>] "
+        "[unit=<eid>] [here]"
     ),
     desc=(
         "Shortcut for `!history undo ...`. Forwards every arg to the "
@@ -35847,14 +36329,20 @@ def undo_offer_stale(m: Optional["Match"], stamp: Any) -> Optional[str]:
         "operation and typing it out four times in a row gets old. A "
         "bare `!undo` (#584) asks whether to undo the last command, "
         "naming it (Discord: Yes / No buttons; the CLI and GUI ask "
-        "inline; elsewhere it names `!undo command 1`): there is no redo."
+        "inline; elsewhere it names `!undo command 1`). `!redo` takes an "
+        "undo back. `unit=<eid>` (#413) brings back one unit as it was then "
+        "and leaves the rest of the match as it is: its vars, statuses, "
+        "passives and body parts, on the cell it had (the nearest free one "
+        "with a ⚠️), or with `here` where it is now. No hooks fire. A unit "
+        "that died since lives again, in its old groups. Its riders, zones, "
+        "auras and schedules stay as they are. It is an undo step of its "
+        "own: `!undo command 3 unit=gob`."
     ),
     snapshot=False,
 )
 async def undo_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     if not args:
-        # #584: a bare `!undo` means the last command, asked first (there
-        # is no redo).
+        # #584: a bare `!undo` means the last command, asked first.
         m = active_match(mgr, ctx)
         saves = m.history.command_saves
         if not saves:
@@ -35882,6 +36370,85 @@ async def undo_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
     # keeps the two paths interchangeable from the user's POV but
     # avoids double-bookkeeping under the hood.
     return await history_cmd(ctx, ["undo"] + list(args), mgr)
+
+
+def _redo_label(m: Match) -> str:
+    """What the next `!redo` takes back: "undo of 2 command(s)"."""
+    return str(m.history.redo[-1].state.label)
+
+
+def _redo_refusal(m: Match) -> Optional[str]:
+    """Why there is nothing for `!redo` to take back, else None. An undo
+    something has changed the match since is forgotten."""
+    h = m.history
+    if int(m.rules.get("redo_steps", 10)) <= 0:
+        return ("❌ This match keeps no undone steps for `!redo` "
+                "(redo_steps is 0).")
+    if h.redo and h.redo[-1].left != redo_mark(
+            m.to_dict(include_history=False), m):
+        h.drop_redo()
+    if not h.redo:
+        return ("❌ Nothing to redo: `!redo` takes back an undo (or a "
+                "`!history restore`) as long as nothing has changed the "
+                "match since.")
+    return None
+
+
+@registry.command(
+    "redo",
+    usage="!redo [N] [preview]",
+    desc=(
+        "Take back the last undo (#66): the match, its autosaves and the "
+        "player data are as they were before it. An undo of three commands "
+        "is one step, so one `!redo` returns all three; `!redo 2` takes back "
+        "two undos. A `!history restore` counts as an undo. It works until "
+        "something changes the match, after a restart too (redo_steps says "
+        "how many are kept; 0 = none). `preview` shows what it would change "
+        "without doing it. The dice go on from where they are, as after an "
+        "undo."
+    ),
+    snapshot=False,
+)
+async def redo_cmd(ctx: ReplyContext, args: List[str], mgr: MatchManager):
+    m = active_match(mgr, ctx)
+    words = [str(a).lower() for a in args]
+    preview = "preview" in words
+    words = [w for w in words if w not in ("preview", "confirm")]
+    n = 1
+    if words:
+        if len(words) > 1 or not words[0].isdigit() or int(words[0]) < 1:
+            return await refuse(ctx, "❌ Usage: `!redo [N] [preview]` (N a "
+                                     "whole number from 1).")
+        n = int(words[0])
+    no = _redo_refusal(m)
+    if no:
+        return await refuse(ctx, no)
+    h = m.history
+    if n > len(h.redo):
+        return await refuse(
+            ctx, f"❌ Cannot redo {n} undo(s): {len(h.redo)} can be taken "
+                 f"back.")
+    if preview:
+        return await _undo_preview(ctx, m, h.redo[-n].state,
+                                   f"redo {n}" if n > 1 else "redo",
+                                   people=[c for st in h.redo[-n:][::-1]
+                                           for c in st.player[::-1]])
+    done, notes = [], []
+    for _ in range(n):
+        step = h.redo[-1]
+        done.append(step.state.label)
+        snap = step.state
+        m = _restore_snapshot(mgr, m.id, snap, step.bindings, notes,
+                              redo=True)
+    when = (f"turn {m.turns_elapsed}" if m.rules.get("turn_mode") == "atb"
+            else f"round {m.round_number}")
+    who = _snap_turn_name(snap, ctx, m)
+    if who != "no-active":
+        when += f", {who}'s turn"
+    more = (f" `!redo` takes back {len(h.redo)} more." if h.redo else "")
+    return await ctx.send(f"Took back the {' and the '.join(done)}: the match "
+                          f"is as it was before ({when}).{more}"
+                          + _bindings_suffix(notes))
 
 
 # Every command that touches the host's disk (!store save/load, !run,
@@ -45428,34 +45995,6 @@ def _pos_ctx(ctx: Any, where: str, cmd: Any, many: bool) -> Any:
     return _PosCtx(ctx, f"{where} (`{_shown_cmd(cmd)}`)", where)
 
 
-class _ErrorWatchCtx:
-    """A reply context that passes everything through to `inner` and notes
-    whether a reply was a refusal (#583) — how `!batch strict` tells that
-    a line failed. Attribute writes (`!as host`, `!as view`) reach the
-    real context."""
-
-    def __init__(self, inner: Any):
-        object.__setattr__(self, "_inner", inner)
-        object.__setattr__(self, "error_seen", False)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(object.__getattribute__(self, "_inner"), name)
-
-    def __setattr__(self, name: str, value: Any) -> None:
-        if name == "error_seen":
-            object.__setattr__(self, name, value)
-        else:
-            setattr(object.__getattribute__(self, "_inner"), name, value)
-
-    async def send(self, message: str, *a: Any, **k: Any) -> Any:
-        # A refusal (#583: by its type, whatever its text; an unknown
-        # command is one too, so a typo'd line of a strict batch stops it).
-        if is_refusal(message):
-            object.__setattr__(self, "error_seen", True)
-        return await object.__getattribute__(self, "_inner").send(
-            message, *a, **k)
-
-
 class _PairsCtx(_ErrorWatchCtx):
     """Gathers the replies of a write of several pairs into one."""
 
@@ -45611,7 +46150,8 @@ def _restore_all_matches(mgr: MatchManager, snap: Dict[str, Any],
 # history and the approval queue (kept across a rollback), pause state, the
 # channel's identity.
 _DRY_REFUSED_ROOTS = frozenset({
-    "undo", "history", "store", "run", "dry", "again", "server", "owner",
+    "undo", "redo", "retry", "history", "store", "run", "dry", "again",
+    "server", "owner",
     "as", "approve", "deny", "cancel"})
 # The `!template` forms that change only the match, and its reads.
 _DRY_TEMPLATE_OK = frozenset({"spawn", "give", "take", "resync",
@@ -45805,7 +46345,7 @@ _READING_PAST: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
 _PAST_ELSEWHERE = frozenset({
     "again", "approve", "as", "cancel", "deny", "dry", "help", "history",
     "host", "match_toplevel", "mod", "owner", "pending", "player", "prefab",
-    "roll",
+    "redo", "retry", "roll",
     "run", "say", "search", "selector", "server", "simulate", "store",
     "system", "template", "undo", "whoami"})
 # Reads that set how the channel shows the live match.

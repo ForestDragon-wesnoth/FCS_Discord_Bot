@@ -42,6 +42,7 @@ SERIAL, UID, PATH, HAS, VALUE, SEQ, MARK = range(7)
 # The first words of the undo reply's line about player data.
 TAKEN_BACK = "Player data taken back: "
 LEFT_ALONE = "⚠️ Player data changed since, left as it is: "
+PUT_FORWARD = "Player data changed again: "
 
 _MENTION = re.compile(r"<@!?(\d+)>")
 _NAME_MAX = 100
@@ -554,7 +555,17 @@ def _back(m: "Match", c: Dict[str, Any], write_it: bool
             "has": has, "new": value}
 
 
-def take_back(m: "Match", changes: List[Dict[str, Any]]) -> List[str]:
+def put_forward(m: "Match", changes: List[Dict[str, Any]]) -> List[str]:
+    """Make the changes an undo took back again (`changes`, newest first),
+    for `!redo`: each one's opposite taken back, oldest first."""
+    return take_back(m, [
+        {"uid": c["uid"], "path": c["path"], "had": c["has"],
+         "old": c["new"], "has": c["had"], "new": c["old"]}
+        for c in reversed(changes)], PUT_FORWARD)
+
+
+def take_back(m: "Match", changes: List[Dict[str, Any]],
+              said: str = TAKEN_BACK) -> List[str]:
     """Take back what undone commands changed in player data (`changes`,
     newest first: MatchHistory.take_player_log). The lines for the reply
     name the paths only (players may read them)."""
@@ -571,9 +582,22 @@ def take_back(m: "Match", changes: List[Dict[str, Any]]) -> List[str]:
             left.append(word)
         else:
             done.append(word)
-    return ([TAKEN_BACK + ", ".join(dict.fromkeys(done)) + "."]
+    return ([said + ", ".join(dict.fromkeys(done)) + "."]
             if done else []) + (
         [LEFT_ALONE + ", ".join(dict.fromkeys(left)) + "."] if left else [])
+
+
+def change_lines(m: "Match", changes: List[Dict[str, Any]]) -> List[str]:
+    """Noted `changes`, oldest first, one line per path, for a redo's
+    preview."""
+    ws = workspace()
+    net: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for c in changes:
+        f = net.setdefault((c["uid"], c["path"]), dict(c))
+        f.update(has=c["has"], new=c["new"])
+    return ["- Player data:"] + [
+        f"  `{name_of(ws, m, uid)}` {change_text(c)}"
+        for (uid, _p), c in net.items()] if net else []
 
 
 def back_lines(m: "Match", seq: int) -> List[str]:

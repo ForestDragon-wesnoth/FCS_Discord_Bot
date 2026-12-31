@@ -91,6 +91,27 @@ def state_hash(state: Dict[str, Any], match: Any = None) -> str:
     return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
 
+# Left out of a redo's mark (redo_mark) beside HASH_IGNORED: what `!redo`
+# keeps as it is now, or what a read may hand on in between.
+_REDO_IGNORED = HASH_IGNORED + ("id", "name", "bound_channels",
+                                "held_reminders", "player_writes",
+                                "event_log")
+
+
+def redo_mark(state: Dict[str, Any], match: Any = None) -> str:
+    """A hash of the match as an undo left it, to tell whether anything has
+    changed it since (`!redo`, #66). The line a refused action leaves in the
+    event log is no change (vtt_commands._changed_for_undo), so the log
+    counts by its newest other entries."""
+    from logic import state_text
+    body = {k: v for k, v in state.items() if k not in _REDO_IGNORED}
+    log = [e for e in (state.get("event_log") or [])[-60:]
+           if e.get("type") != "action_failed"]
+    text = state_text(body, match, sort=True) + json.dumps(
+        log[-20:], sort_keys=True, ensure_ascii=False)
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
+
+
 def effective_seed(m: Any) -> str:
     return str(m.rules.get("random_seed", "") or "") or m.rng_seed
 

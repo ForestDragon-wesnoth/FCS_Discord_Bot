@@ -397,6 +397,10 @@ class Snapshot:
     depth: int = 0
     _diff: Optional[Dict[str, Any]] = field(default=None, repr=False,
                                             compare=False)
+    # The command a command snapshot comes before, as `!retry` runs it again
+    # (vtt_commands._retry_record). Runtime-only.
+    run: Optional[Dict[str, Any]] = field(default=None, repr=False,
+                                          compare=False)
     # The history's lookup of a snapshot by sequence (the base of a diff).
     _resolve: Optional[Callable[[int], Optional["Snapshot"]]] = field(
         default=None, repr=False, compare=False)
@@ -594,6 +598,48 @@ class Snapshot:
                     f"(round {self.round_at_snapshot}{who})"
                     + (f" 💭 {self.why}" if self.why else ""))
         return f"manual '{self.label}' (round {self.round_at_snapshot}{who})"
+
+
+@dataclass
+class RedoStep:
+    """What an undo or a restore took back, kept for `!redo` (#66) until the
+    match changes: the match before it and the autosaves it dropped (they
+    may be diffs on the ones that stayed, or on those of a later step).
+    Never changed in place: MatchHistory.mark shares them."""
+    # The match before the undo; its label says what was undone.
+    state: Snapshot
+    dropped: Dict[str, List[Snapshot]]      # by kind
+    turn_index: int
+    # The player-data changes the undo took back, newest first (#710).
+    player: List[Dict[str, Any]] = field(default_factory=list)
+    # How the undo treated the channel bindings ("keep" | "revert").
+    bindings: str = "keep"
+    # The match as the undo left it (journal.redo_mark), "" until its
+    # command is over: a redo needs it unchanged.
+    left: str = ""
+
+    def snapshots(self) -> List[Snapshot]:
+        return [self.state] + [s for k in ("round", "turn", "command")
+                               for s in self.dropped.get(k) or []]
+
+    def meta(self) -> Dict[str, Any]:
+        return {"state": self.state.meta(),
+                "dropped": {k: [s.meta() for s in v]
+                            for k, v in self.dropped.items() if v},
+                "turn_index": self.turn_index, "bindings": self.bindings,
+                "left": self.left,
+                **({"player": self.player} if self.player else {})}
+
+    @staticmethod
+    def from_meta(d: Dict[str, Any], mk) -> "RedoStep":
+        return RedoStep(
+            state=mk(d["state"]),
+            dropped={k: [mk(m) for m in v]
+                     for k, v in (d.get("dropped") or {}).items()},
+            turn_index=int(d.get("turn_index", 0)),
+            player=[c for c in d.get("player") or [] if isinstance(c, dict)],
+            bindings=str(d.get("bindings") or "keep"),
+            left=str(d.get("left") or ""))
 
 
 def _state_side(state: Dict[str, Any]) -> str:
@@ -812,6 +858,13 @@ class MatchHistory:
     # clone, a saved server) must not take them back a second time.
     player_log: List[Dict[str, Any]] = field(default_factory=list)
 
+    # What the last undos took back, the newest last (`!redo`, #66). Gone
+    # once the match changes; left out of to_dict, as player_log is.
+    redo: List[RedoStep] = field(default_factory=list)
+    # An undo or a redo of the command under way: the newest step's `left`
+    # is taken when it is over (vtt_commands._mark_redo). Runtime-only.
+    redo_fresh: bool = field(default=False, repr=False, compare=False)
+
     # The newest autosave's state, (sequence, state), kept in memory so the
     # next autosave's diff needs no read back (runtime-only).
     _tail: Optional[Tuple[int, Dict[str, Any]]] = field(
@@ -837,6 +890,10 @@ class MatchHistory:
         for lst in (self.command_saves, self.turn_saves, self.round_saves,
                     self.hidden_bases):
             for x in lst:
+                if x.sequence == seq:
+                    return x
+        for step in reversed(self.redo):
+            for x in step.snapshots():
                 if x.sequence == seq:
                     return x
         return None
@@ -918,7 +975,8 @@ class MatchHistory:
                 snap.depth = prev.depth + 1
             except HistoryError:
                 pass        # the one before is unreadable: a full state
-        self._tail = (snap.sequence, state)
+        if kind != "redo":
+            self._tail = (snap.sequence, state)
         return snap
 
     # ---- keeping the chain whole -------------------------------------
@@ -1009,9 +1067,12 @@ class MatchHistory:
                   f"couldn't be rebuilt; dropped from the undo history.")
         # A hidden base no diff builds on any more goes.
         chain = self.autosaves()
-        needed = {x.base for x in chain if x.base is not None}
+        needed = {x.base for x in chain + [
+            s for step in self.redo for s in step.snapshots()]
+            if x.base is not None}
         self.hidden_bases = [h for h in self.hidden_bases
                              if h.sequence in needed]
+        self._check_redo()
 
     def _swap(self, old: Snapshot, new: Snapshot) -> None:
         for lst in (self.round_saves, self.turn_saves, self.command_saves,
@@ -1031,6 +1092,7 @@ class MatchHistory:
         round's first turn (T12), whose round-start snapshot of the same
         moment is taken first (its sequence before the turn's, so undoing
         to this turn keeps it)."""
+        self.drop_redo()
         self._turn_index += 1
         self._record_command_under_way(match)
         if with_round:
@@ -1053,6 +1115,7 @@ class MatchHistory:
         captures pre-state up front and only calls this if the command
         actually changed the match — read-only commands and no-op
         mutations don't accumulate snapshots."""
+        self.drop_redo()
         s = self._make_snapshot(match, "command", label=cmd_label, state=pre_state)
         s.by = by
         self.command_saves.append(s)
@@ -1108,6 +1171,7 @@ class MatchHistory:
             if snap is not None:
                 self.drop_sequences([snap.sequence])
             return None
+        self.drop_redo()
         if snap is None:
             return self.record_command(match, cmd_label,
                                        pre_state=pre_state, by=by)
@@ -1235,8 +1299,63 @@ class MatchHistory:
 
     # ---- post-restore pruning ----
 
-    def truncate_after(self, snapshot: Snapshot) -> int:
-        """Drop every autosave with sequence > snapshot.sequence.
+    def redo_step(self, match: "Match", label: str,
+                  bindings: str = "keep") -> RedoStep:
+        """What `match` (this history's) is before the undo `label` takes it
+        back: truncate_after moves the autosaves it drops in, keep_redo
+        keeps it."""
+        return RedoStep(state=self._make_snapshot(match, "redo", label=label),
+                        dropped={}, turn_index=self._turn_index,
+                        bindings=bindings)
+
+    def keep_redo(self, step: RedoStep, steps: int) -> None:
+        """Keep `step` as what the next `!redo` brings back, `steps` of them
+        at most (the oldest go: nothing newer builds on them)."""
+        self.redo = (self.redo + [step])[-steps:]
+        self._check_redo()
+
+    def drop_redo(self) -> None:
+        """Forget every undo `!redo` could take back."""
+        if not self.redo:
+            return
+        self.redo = []
+        self.hidden_bases = [h for h in self.hidden_bases if any(
+            x.base == h.sequence for x in self.autosaves())]
+
+    def _check_redo(self) -> None:
+        """Drop the redo steps a snapshot they build on is gone from, and
+        the ones undone before them, which build on them."""
+        have = {s.sequence for lst in (
+            self.round_saves, self.turn_saves, self.command_saves,
+            self.hidden_bases) for s in lst}
+        kept: List[RedoStep] = []
+        for step in reversed(self.redo):
+            have |= {s.sequence for s in step.snapshots()}
+            if any(s.base is not None and s.base not in have
+                   for s in step.snapshots()):
+                break
+            kept.append(step)
+        if len(kept) != len(self.redo):
+            self.redo = kept[::-1]
+
+    def take_redo(self) -> None:
+        """The newest redo step's autosaves, turn counter and player-data
+        log back in their places; the step is used up."""
+        step = self.redo[-1]
+        self.redo = self.redo[:-1]
+        for kind, name in (("round", "round_saves"), ("turn", "turn_saves"),
+                           ("command", "command_saves")):
+            back = step.dropped.get(kind) or []
+            if back:
+                setattr(self, name, sorted(getattr(self, name) + back,
+                                           key=lambda s: s.sequence))
+        self._turn_index = step.turn_index
+        self.player_log = self.player_log + step.player[::-1]
+
+    def truncate_after(self, snapshot: Snapshot,
+                       redo: Optional[RedoStep] = None) -> int:
+        """Drop every autosave with sequence > snapshot.sequence (into
+        `redo`, when the undo can be taken back).
 
         Called after restoring a snapshot. The newer autosaves are now
         a stale "future" — they describe a timeline that didn't happen.
@@ -1249,6 +1368,8 @@ class MatchHistory:
         cut = snapshot.sequence
         before = (len(self.round_saves) + len(self.turn_saves)
                   + len(self.command_saves))
+        was = {"round": self.round_saves, "turn": self.turn_saves,
+               "command": self.command_saves}
         self.round_saves = [s for s in self.round_saves if s.sequence <= cut]
         self.turn_saves = [s for s in self.turn_saves if s.sequence <= cut]
         # A command snapshot is the state BEFORE its command ran, so once it
@@ -1271,7 +1392,18 @@ class MatchHistory:
         self._turn_index = snapshot.turn_index_at_snapshot
         after = (len(self.round_saves) + len(self.turn_saves)
                  + len(self.command_saves))
+        if redo is not None:
+            for kind, now in (("round", self.round_saves),
+                              ("turn", self.turn_saves),
+                              ("command", self.command_saves)):
+                kept = {s.sequence for s in now}
+                redo.dropped[kind] = [s for s in was[kind]
+                                      if s.sequence not in kept]
+            # Its snapshots count as used while the chain is mended.
+            self.redo = self.redo + [redo]
         self._pruned(chain)
+        if redo is not None:
+            self.redo = self.redo[:-1]
         return before - after
 
     # ---- retention pruning ----
@@ -1357,13 +1489,19 @@ class MatchHistory:
                 + list(self.command_saves) + list(self.manual_saves.values())
                 + list(self.hidden_bases))
 
+    def stored_snapshots(self) -> List[Snapshot]:
+        """all_snapshots and those a `!redo` would bring back: the ones with
+        a file on disk."""
+        return self.all_snapshots() + [
+            s for step in self.redo for s in step.snapshots()]
+
     def mark(self) -> Tuple[Any, ...]:
         """The history as it stands, for rewind(): a rollback window
         (`!dry`, `!batch strict`, an action) takes one before it runs."""
         return (self._turn_index, list(self.round_saves),
                 list(self.turn_saves), list(self.command_saves),
                 dict(self.manual_saves), list(self.hidden_bases),
-                list(self.player_log))
+                list(self.player_log), list(self.redo))
 
     def rewind(self, mark: Tuple[Any, ...]) -> None:
         """Back to `mark` (mark()): the snapshots recorded during work that
@@ -1373,9 +1511,9 @@ class MatchHistory:
         so no number is reused."""
         (self._turn_index, self.round_saves, self.turn_saves,
          self.command_saves, self.manual_saves, self.hidden_bases,
-         self.player_log) = (
+         self.player_log, self.redo) = (
             mark[0], list(mark[1]), list(mark[2]), list(mark[3]),
-            dict(mark[4]), list(mark[5]), list(mark[6]))
+            dict(mark[4]), list(mark[5]), list(mark[6]), list(mark[7]))
 
     def drop_sequences(self, seqs, relink: bool = True) -> None:
         """Remove the autosaves with these sequence numbers (the storage
@@ -1400,12 +1538,17 @@ class MatchHistory:
         for x in self.autosaves():
             if x.base is not None and x.base in seqs:
                 seqs.add(x.sequence)
+        for i in range(len(self.redo) - 1, -1, -1):
+            if any(s.sequence in seqs for s in self.redo[i].snapshots()):
+                self.redo = self.redo[i + 1:]
+                break
         self.drop_sequences(seqs, relink=False)
         self.hidden_bases = [h for h in self.hidden_bases
                              if h.sequence not in seqs]
         for name in [n for n, s in self.manual_saves.items()
                      if s.sequence in seqs]:
             del self.manual_saves[name]
+        self._check_redo()
 
     def index(self) -> Dict[str, Any]:
         """The history's shape without any state: what storage writes to
@@ -1419,6 +1562,7 @@ class MatchHistory:
             "_seq": self._seq,
             "_turn_index": self._turn_index,
             **({"player_log": self.player_log} if self.player_log else {}),
+            **({"redo": [s.meta() for s in self.redo]} if self.redo else {}),
         }
 
     @staticmethod
@@ -1433,7 +1577,8 @@ class MatchHistory:
         h.command_saves = [mk(m) for m in d.get("command_saves", [])]
         h.manual_saves = {n: mk(m) for n, m in d.get("manual_saves", {}).items()}
         h.hidden_bases = [mk(m) for m in d.get("hidden_bases", [])]
-        for x in h.all_snapshots():
+        h.redo = [RedoStep.from_meta(s, mk) for s in d.get("redo") or []]
+        for x in h.stored_snapshots():
             h._adopt(x)
             h.index_stale |= x.follow_file()
         h._seq = int(d.get("_seq", 0))
