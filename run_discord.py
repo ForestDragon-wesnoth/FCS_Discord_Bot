@@ -175,6 +175,7 @@ def _picture(file) -> Optional[bytes]:
 class FakeMessage:
     """A posted message: its text, attachment and buttons."""
     count = 0
+    of_board = False        # posted by a board (boards count others only)
 
     def __init__(self, channel, content=None, view=None, file=None) -> None:
         FakeMessage.count += 1
@@ -249,6 +250,7 @@ class FakeChannel:
         except discord.HTTPException as ex:
             self.guild.report(f"a post Discord refuses: {ex.text}")
             raise
+        msg.of_board = self.key in adapter._POSTING
         self.messages.append(msg)
         if "💥 Unexpected" in (content or ""):
             self.guild.report(f"crash: {content[:200]}")
@@ -674,6 +676,7 @@ class Table:
                     ["!list", "!map", "!state", "!turn", "!turn next",
                      "!undo command 1", "!map autoupdate on", "!match list",
                      "!whoami"])))
+        newest = FakeMessage.count
         try:
             for result in await asyncio.gather(*typed, return_exceptions=True):
                 if isinstance(result, Exception):
@@ -684,25 +687,38 @@ class Table:
         await self._check_boards()
         if len(typed) == 1 and not refused:
             self._check_moved(channel)
+            self._check_file(channel, text, newest)
         await self._post_boards()
 
     def _check_moved(self, channel: FakeChannel) -> None:
         """After a command, no board of its match in the channel has
-        board_repost_after messages under it (#688)."""
+        board_repost_after messages under it (#688). Posts of the channel's
+        boards don't count, those of another match and of a board dropped
+        since included."""
         m = self.mgr.matches.get(self.mgr.active_by_channel.get(channel.key))
         limit = int(m.rules.get("board_repost_after", 0)) if m else 0
         entries = [e for e in [adapter._boards.get(channel.key)] + [
             adapter._roster_boards.get((channel.key, k))
             for k in ("list", "state")] if e and e["match_id"] == m.id] \
             if limit else []
-        ids = {x.id for e in entries for x in adapter._entry_messages(e)}
         for entry in entries:
             last = max(x.id for x in adapter._entry_messages(entry))
             under = [x for x in channel.messages
-                     if x.id > last and x.id not in ids]
+                     if x.id > last and not x.of_board]
             if len(under) >= limit:
                 self.report(f"{len(under)} messages under a board "
                             f"(board_repost_after {limit})")
+
+    def _check_file(self, channel: FakeChannel, text: str,
+                    newest: int) -> None:
+        """`!system info <system> full` and `!system rules full` answer with
+        one message and the text attached (`/vtt` shows the line first)."""
+        said = [x for x in channel.messages if x.id > newest
+                and not x.of_board and x.content != f"`{text}`"]
+        if re.match(r"!system (info|rules)\b.* full$", text) and not any(
+                (x.content or "").startswith("❌") for x in said) and not (
+                len(said) == 1 and b"(type: " in (said[0].picture or b"")):
+            self.report(f"{len(said)} messages in place of a text file")
 
     async def _post_boards(self) -> None:
         """A channel with boards for each match that has none yet."""
@@ -942,7 +958,8 @@ class Table:
         out = {}
         for mid, m in self.mgr.matches.items():
             state = dict(m.to_dict(include_history=False))
-            state.pop("channel_views", None)
+            for camera in ("channel_views", "channel_follow"):
+                state.pop(camera, None)
             out[mid] = state_text(state)
         return out
 

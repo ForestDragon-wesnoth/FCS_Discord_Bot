@@ -1,9 +1,9 @@
 <!-- Written by tools/make_reference.py from the bot's own help texts. Edit those, then run the script. -->
 # Commands
 
-70 commands, as `!help <command>` describes them. In a usage, `<x>` is a word you fill in, `[...]` may be left out, `|` separates alternatives and `...` means any number more.
+72 commands, as `!help <command>` describes them. In a usage, `<x>` is a word you fill in, `[...]` may be left out, `|` separates alternatives and `...` means any number more.
 
-[!action](#action) · [!again](#again) · [!alias](#alias) · [!approve](#approve) · [!as](#as) · [!assert](#assert) · [!at](#at) · [!batch](#batch) · [!cancel](#cancel) · [!clamp](#clamp) · [!corpse](#corpse) · [!damage](#damage) · [!defpassive](#defpassive) · [!defvar](#defvar) · [!deny](#deny) · [!dist](#dist) · [!dry](#dry) · [!edit](#edit) · [!emit](#emit) · [!ent](#ent) · [!eval](#eval) · [!find](#find) · [!foreach](#foreach) · [!func](#func) · [!gclamp](#gclamp) · [!gpassive](#gpassive) · [!healing](#healing) · [!help](#help) · [!history](#history) · [!host](#host) · [!list](#list) · [!log](#log) · [!macro](#macro) · [!map](#map) · [!match](#match) · [!match_toplevel](#match_toplevel) · [!mod](#mod) · [!mount](#mount) · [!owner](#owner) · [!part](#part) · [!passive](#passive) · [!pending](#pending) · [!player](#player) · [!prefab](#prefab) · [!react](#react) · [!remind](#remind) · [!reveal_fog](#reveal_fog) · [!roll](#roll) · [!run](#run) · [!say](#say) · [!schedule](#schedule) · [!search](#search) · [!selector](#selector) · [!server](#server) · [!simulate](#simulate) · [!sprite](#sprite) · [!state](#state) · [!status](#status) · [!store](#store) · [!system](#system) · [!table](#table) · [!team](#team) · [!template](#template) · [!tile](#tile) · [!turn](#turn) · [!undo](#undo) · [!var](#var) · [!watch](#watch) · [!whoami](#whoami) · [!zone](#zone)
+[!action](#action) · [!again](#again) · [!alias](#alias) · [!approve](#approve) · [!as](#as) · [!assert](#assert) · [!at](#at) · [!batch](#batch) · [!cancel](#cancel) · [!clamp](#clamp) · [!corpse](#corpse) · [!damage](#damage) · [!defpassive](#defpassive) · [!defvar](#defvar) · [!deny](#deny) · [!dist](#dist) · [!dry](#dry) · [!edit](#edit) · [!emit](#emit) · [!ent](#ent) · [!eval](#eval) · [!find](#find) · [!foreach](#foreach) · [!func](#func) · [!gclamp](#gclamp) · [!gpassive](#gpassive) · [!healing](#healing) · [!help](#help) · [!history](#history) · [!host](#host) · [!list](#list) · [!log](#log) · [!macro](#macro) · [!map](#map) · [!match](#match) · [!match_toplevel](#match_toplevel) · [!mod](#mod) · [!mount](#mount) · [!owner](#owner) · [!part](#part) · [!passive](#passive) · [!pending](#pending) · [!player](#player) · [!prefab](#prefab) · [!react](#react) · [!redo](#redo) · [!remind](#remind) · [!retry](#retry) · [!reveal_fog](#reveal_fog) · [!roll](#roll) · [!run](#run) · [!say](#say) · [!schedule](#schedule) · [!search](#search) · [!selector](#selector) · [!server](#server) · [!simulate](#simulate) · [!sprite](#sprite) · [!state](#state) · [!status](#status) · [!store](#store) · [!system](#system) · [!table](#table) · [!team](#team) · [!template](#template) · [!tile](#tile) · [!turn](#turn) · [!undo](#undo) · [!var](#var) · [!watch](#watch) · [!whoami](#whoami) · [!zone](#zone)
 
 ## !action
 
@@ -291,7 +291,7 @@ A group holds data of its own (#701): `set <group> <path> <value>` / `get <group
   Snapshot `<src_id>` into a summon-ready template dict (id and position stripped) and store it at `<dest_id>`'s vars.&lt;dest_path> (or in a store: `team:red`, `zone:pit`, `map:main`, `match`). The ergonomic way to build a summon blueprint: configure a real entity, then capture it into the summoner's vars (or a tile via formulas). Afterwards a formula can instantiate copies with `summon_from('<dest_path>', x, y)` (template on `self`) or `summon(var_get('<dest_id>','<dest_path>'), x, y)`. Alias: `store_entity`.
 - `!ent swap <id1> <id2>`  
   Atomically exchange the positions of two entities (bypasses the occupancy check, since they occupy each other's cells). Fires on_exit/on_enter/on_stop and on_entity_moved for both. Command equivalent of the swap_entities() formula primitive.
-- `!ent tp <id|group:NAME> <x> <y> [<map>] [near=<r>]`  
+- `!ent tp <id|group:NAME> <x> <y> [<map>] [map=<map>] [near=<r>]`  
   Teleport entity to an absolute cell (requires free cell). A map name (or `map=<name>`) moves it to that map with its whole body (parts, riders, segments, auras); the hooks see from_map / to_map and on_entity_changed_map fires. A `group:NAME` target (#604) keeps the group's shape: the top-left corner of the box around its members' bodies lands on the cell and each member keeps its offset. All or nothing: a member that would land off the map, on a unit that stays or on a tp-blocked cell refuses the whole teleport, naming each such member; `near=<r>` instead takes the nearest corner within r cells where everyone fits. Members ignore each other's cells; riders and body parts follow the group-walk rules (mount_group_move_mode); the members must stand on one map. Formula: group_tp(group, x, y).
 - `!ent transfer <id> <dest_match> [x y] [map=<map>]`  
   Like `!ent copy`, but the unit LEAVES this match (removed, not killed): it moves to the other match with its parts.
@@ -316,7 +316,7 @@ A group holds data of its own (#701): `set <group> <path> <value>` / `get <group
 
 `!eval [--trace] [--as <eid>] "<formula>" | !eval show [--as <eid>] "<formula>" | !eval [--trace] --as-passive <eid> <pid>`
 
-Evaluate a formula against the active match (for testing). `this` = current-turn entity. By default `self` is unbound; pass `--as <eid>` as the first two args to bind `self` (and entity[self]) to that entity, so you can test passive bodies interactively. Or pass `--as-passive <eid> <pid>` to look up an existing passive's formula and run it with `self` bound to `<eid>` — checks the entity's passives first, then global passives. Supports assignments and multi-statement bodies; if the source ends with an expression, its value is returned. Quotes around the formula are optional, here and in every command that ends in a formula: without them it is taken as typed. `--trace` (first) lists what the formula did, in order: each `entity[x].path` / `match.path` read with its value, and every var write and delete the eval caused (old → new), including those made through functions and by the passives they set off (marked ↳). `!eval show "<formula>"` works it out step by step: `roll('1d20') + str + 2`, `14 + 3 + 2`, `19`; of a program, its last line and its locals.
+Evaluate a formula against the active match (for testing). `this` = current-turn entity. By default `self` is unbound; pass `--as <eid>` as the first two args to bind `self` (and entity[self]) to that entity, so you can test passive bodies interactively. Or pass `--as-passive <eid> <pid>` to look up an existing passive's formula and run it with `self` bound to `<eid>` — checks the entity's passives first, then global passives. Supports assignments and multi-statement bodies; if the source ends with an expression, its value is returned. Quotes around the formula are optional, here and in every command that ends in a formula: without them it is taken as typed. `--trace` (first) lists what the formula did, in order: each `entity[x].path` / `match.path` / `zone[x].path` (and the other stores') read with its value, and every var write and delete the eval caused (old → new), including those made through functions and by the passives they set off (marked ↳). `!eval show "<formula>"` works it out step by step: `roll('1d20') + str + 2`, `14 + 3 + 2`, `19`; of a program, its last line and its locals.
 
 ## !find
 
@@ -442,12 +442,12 @@ Per-match save &amp; undo system. Three flavors of autosave are taken automatica
   Label the latest snapshot (an autosave or a manual save) with a note, one line: `!history list` and the undo previews show it beside the snapshot, so a later undo knows what it goes back to ("before the dragon fight"). A new note replaces the old one; `-` clears it.
 - `!history remove <name>`  
   Drop a manual save by name.
-- `!history restore <name> [confirm] [bindings=keep|revert]`  
-  Replace the active match state with the named manual save's state. Always requires `confirm` because the autosaves taken after the manual save's point will be erased. Channel bindings follow the undo_channel_bindings_mode rule unless `bindings=` overrides it.
+- `!history restore <name> [confirm] [bindings=keep|revert] | !history restore <name> unit=<eid> [here] [preview]`  
+  Replace the active match state with the named manual save's state. Always requires `confirm` because the autosaves taken after the manual save's point will be erased. Channel bindings follow the undo_channel_bindings_mode rule unless `bindings=` overrides it. `unit=<eid>` brings back one unit and its body parts and leaves the rest of the match as it is (see `!help undo`).
 - `!history save <name>`  
   Create or overwrite a named manual save bookmarked at the current state. Manual saves never auto-prune; delete them explicitly with `!history remove <name>`.
-- `!history undo turn [N] [confirm|preview] [bindings=<keep|revert>] | !history undo round [N] [confirm|preview] [bindings=<keep|revert>] | !history undo command [N] [confirm|preview] [bindings=<keep|revert>] | !history undo to round <X> [confirm|preview] [bindings=<keep|revert>]`  
-  Roll the match back to an earlier autosave. Add `preview` to see the changes the undo would make (a diff from now to that save) without restoring anything. N defaults to 1 for the turn/round/command forms; `undo to round X` jumps directly to that round's start. Confirmation thresholds are configurable via the undo_confirmation\_\* rules. Channel bindings follow the undo_channel_bindings_mode rule; add `bindings=keep` or `bindings=revert` to override it for one undo.
+- `!history undo turn [N] [confirm|preview] [bindings=<keep|revert>] [unit=<eid>] [here] | !history undo round [N] [confirm|preview] [bindings=<keep|revert>] [unit=<eid>] [here] | !history undo command [N] [confirm|preview] [bindings=<keep|revert>] [unit=<eid>] [here] | !history undo to round <X> [confirm|preview] [bindings=<keep|revert>] [unit=<eid>] [here]`  
+  Roll the match back to an earlier autosave. Add `preview` to see the changes the undo would make (a diff from now to that save) without restoring anything. N defaults to 1 for the turn/round/command forms; `undo to round X` jumps directly to that round's start. Confirmation thresholds are configurable via the undo_confirmation\_\* rules. Channel bindings follow the undo_channel_bindings_mode rule; add `bindings=keep` or `bindings=revert` to override it for one undo. `unit=<eid>` takes one unit back instead of the match (see `!help undo`).
 
 ## !host
 
@@ -494,21 +494,28 @@ Reusable named command sequences (a step up from !batch/!run). `set <name> <comm
 
 - `!macro copy <name> <new_name>`  
   Copy a macro under a new name, to make a variant.
-- `!macro describe <name> [<text ...> | -]`
+- `!macro describe <name> [<text ...> | -]`  
+  Say in words what a macro does; `-` clears it.
 - `!macro edit <place ...>`  
   Open a stored text in an editor: `!edit macro <place ...>` (`!help edit`).
 - `!macro history <name> [<n>]`  
   The earlier versions of a macro, newest first, each with the edit that replaced it, who made it and when; with a number, that version in full beside the definition as it stands. A command that changes or removes one keeps the version it replaced (an undo too), up to definition_history_limit.
-- `!macro list`
-- `!macro remove <name> [confirm]`
+- `!macro list`  
+  The macros of this match.
+- `!macro remove <name> [confirm]`  
+  Delete a macro.
 - `!macro rename <name> <new_name> [templates=yes]`  
   Rename a macro. Other macros and aliases running it (`macro run old`) are rewritten; what could only be guessed is listed and left. `templates=yes` rewrites the server's templates and prefabs too.
 - `!macro revert <name> [<n>]`  
   Bring back an earlier version of a macro (`!macro history <name>` numbers them; the newest one without a number), a removed one too. The version it replaces is kept in its place; an undo step.
-- `!macro run <name> [args ...]`
-- `!macro set <name> <body ...>`
-- `!macro show <name>`
-- `!macro step <name> [status | reset | <n> | args ...]`
+- `!macro run <name> [args ...]`  
+  Run a macro with its arguments, as one undo step.
+- `!macro set <name> <body ...>`  
+  Store commands under a name, one a line, with `$1`, `$name`, `if`, `repeat`, `let` (`!help macro` has them all).
+- `!macro show <name>`  
+  One macro's lines, numbered.
+- `!macro step <name> [status | reset | <n> | args ...]`  
+  Run the next step of a macro used as a cue list; `status` shows it, `reset` or a number moves the pointer.
 
 ## !map
 
@@ -518,43 +525,76 @@ Render the ASCII map for the active match, from this channel's POV. On large map
 
 - `!map attach <map> <eid> [as=<role>]`  
   Make a unit carry a map (a map vehicle: a ship's decks, a building's interior; a unit may carry several). `as=<role>` (#509) names the map's role on the unit (`deck`, `hold`), default the map's name less the unit's `<id>_` prefix; a template or prefab rebuilds the map as `<new unit id>_<role>`, and `inner_map(eid, role)` finds it on any copy. The map moves with it (on_map_vehicle_moved fires for its units), its units are ejected beside it when it leaves, and its death follows map_vehicle_death_map. Boarding is yours to compose: give units a `board` action that checks the distance and calls `move_entity(self, x, y, map=get(inner_maps(target), 0))`, and put a hatch tile on the inner map whose on_enter moves the unit back out: `move_entity(self, free_cell_near(entity[map_carrier()].x, entity[map_carrier()].y, 2, self, map=outer_map()))`. Nesting depth is the owner's map_nesting_depth limit.
-- `!map autoupdate [on|off]`
-- `!map background <key|clear> [stretch|tile|center] [map=<map>]`
-- `!map border <on | off | clear | color <name> | opacity <0-100>> [map=<map>]`
-- `!map cell <x> <y> [full] [for=<eid>] [dir=<dir>] [as=<team>] [map=<map>]`
-- `!map center <eid | <x> <y>> [map=<map>]`
-- `!map color <on|off>`
-- `!map colors`
-- `!map coords [on|off|clear]`
-- `!map copy <map> <new_map>`
+- `!map autoupdate [on|off]`  
+  Keep a board in this channel that redraws after every command (Discord).
+- `!map background <key|clear> [stretch|tile|center] [map=<map>]`  
+  Set the picture behind the map, stretched, tiled or centred; `clear` puts back the default.
+- `!map border <on | off | clear | color <name> | opacity <0-100>> [map=<map>]`  
+  Draw the grid lines of one map or leave them out, with their colour and opacity; `clear` follows the rules again.
+- `!map cell <x> <y> [full] [for=<eid>] [dir=<dir>] [as=<team>] [map=<map>]`  
+  Describe one cell as players read it: its units, the ground's and each zone's description, its corpses. `full` adds the tile data and what blocks movement and sight there (hosts); `for=<eid>` says whether it blocks that unit, `dir=<dir>` for a step entering that way.
+- `!map center <eid | <x> <y>> [map=<map>]`  
+  Move this channel's view of a large map to a unit or a cell.
+- `!map color <on|off>`  
+  Colour the text map of this match, on surfaces that show colour.
+- `!map colors`  
+  List the colour names, with the text colour each one gives.
+- `!map coords [on|off|clear]`  
+  Number the rows and columns of this match's maps; `clear` follows the rule again.
+- `!map copy <map> <new_map>`  
+  Copy a map's ground, zones and vars to a new map; units and corpses stay behind.
 - `!map detach <map>`  
   Make a carried map a map of its own again.
-- `!map effect add <name> <effect> [<field>=<value> ...] [map=<map>] | !map effect remove <name> [map=<map>] | !map effect list [map=<map>] | !map effect clear [map=<map>]`
-- `!map ent_sight <eid> [color=<r,g,b>] [opacity=<0-100>]`
-- `!map follow [<eid> | turn | off]`
-- `!map ground [<template> | none] [map=<map>]`
-- `!map image [full] [as=<team>] [hide=<layers>] [coords=on|off] [legend=on|off] [map=<map>]`
-- `!map layer <list | <name> <on|off>> [map=<map>]`
-- `!map legend <on|off>`
-- `!map list`
-- `!map mode [text|image|default]`
-- `!map new <new_map> <w> <h> | !map new <new_map> from=<prefab> [rotate=<deg>] [flip=<h|v>] [team=<team>] | !map new <new_map> shape=<mask ...>`
-- `!map pan <dir> [n] [map=<map>]`
-- `!map preview <shape ...> [cover] [los] [los=<kind>] [min_cover=<n|any>] [from=<eid>] [width=<n>] [end=<round|flat>] [origin=<cell|edge>] [metric=<metric>] [color=<color>] [opacity=<0-100>] [map=<map>]`
-- `!map random [free] [<x1> <y1> <x2> <y2>] [zone=<name>] [for=<eid>] [fit=<mode>] [map=<map>]`
-- `!map raycast <x1> <y1> <x2> <y2> [for=<eid>] [map=<map>] | !map raycast <<eid> <other_eid> | <eid> <x2> <y2> | <x1> <y1> <other_eid>> [for=<eid>] [map=<map>]`
-- `!map remove <map>`
-- `!map rename <map> <new_map> [templates=yes]`
-- `!map resize <w> <h> [anchor] [map=<map>]`
-- `!map scene [full] [list | describe] [as=<team>] [hide=<layers>] [coords=on|off] [legend=on|off] [map=<map>]`
+- `!map effect add <name> <effect> [<field>=<value> ...] [map=<map>] | !map effect remove <name> [map=<map>] | !map effect list [map=<map>] | !map effect clear [map=<map>]`  
+  Sprite effects on the whole picture of a map, colours only (`!map effect add dusk tint color=#000080 strength=40`); `!help effects` lists them.
+- `!map ent_sight <eid> [color=<r,g,b>] [opacity=<0-100>]`  
+  Mark the cells a unit sees now and list the units it sees. Under a team view players may ask about their own team's units.
+- `!map follow [<eid> | turn | off]`  
+  Keep this channel's view on one unit, or on whoever has the turn (`turn`); `off` stops it.
+- `!map ground [<template> | none] [map=<map>]`  
+  Give every cell of the map a default ground, a tile template (its look, blocks, data and step hooks); a tile placed on a cell covers it.
+- `!map image [full] [as=<team>] [hide=<layers>] [coords=on|off] [legend=on|off] [map=<map>]`  
+  Post the board as an image (Discord). `full` shows everything (hosts), `as=<team>` what that team sees.
+- `!map layer <list | <name> <on|off>> [map=<map>]`  
+  Hide a layer of the map (zones, tiles, entities, fog) for everyone, or show it again.
+- `!map legend <on|off>`  
+  Show a key of the glyphs under this match's maps.
+- `!map list`  
+  The maps of the match with their sizes and units.
+- `!map mode [text|image|default]`  
+  Whether a plain `!map` and the auto-updating board are text or an image in this match.
+- `!map new <new_map> <w> <h> | !map new <new_map> from=<prefab> [rotate=<deg>] [flip=<h|v>] [team=<team>] | !map new <new_map> shape=<mask ...>`  
+  Add a map to the match: empty, from a prefab, or drawn as a mask of rows (`shape=`: rows parted by `/` or line breaks, a space for a cell that doesn't exist).
+- `!map pan <dir> [n] [map=<map>]`  
+  Move this channel's view of a large map by n cells.
+- `!map preview <shape ...> [cover] [los] [los=<kind>] [min_cover=<n|any>] [from=<eid>] [width=<n>] [end=<round|flat>] [origin=<cell|edge>] [metric=<metric>] [color=<color>] [opacity=<0-100>] [map=<map>]`  
+  Show the cells an area shape covers and the visible units inside it; nothing happens to them. The options are those of the shape functions (`cover`, `los`, `min_cover=`, `end=`, ...).
+- `!map random [free] [<x1> <y1> <x2> <y2>] [zone=<name>] [for=<eid>] [fit=<mode>] [map=<map>]`  
+  Pick a random cell of the map, of a rectangle or of a zone; `free` only cells where a unit (or `for=`'s whole body, as `fit=` asks) can stand.
+- `!map raycast <x1> <y1> <x2> <y2> [for=<eid>] [map=<map>] | !map raycast <<eid> <other_eid> | <eid> <x2> <y2> | <x1> <y1> <other_eid>> [for=<eid>] [map=<map>]`  
+  Follow a sight line between two cells or units and say where it is stopped, and by what. `for=<eid>` judges the blockers for that unit.
+- `!map remove <map>`  
+  Delete a map; its units have to leave first.
+- `!map rename <map> <new_map> [templates=yes]`  
+  Rename a map; the formulas and links naming it follow.
+- `!map resize <w> <h> [anchor] [map=<map>]`  
+  Change the size of the map. The anchor (`top-left` unless given, `center`, `bottom-right`, ...) is the part that stays; the map_resize_shrink_mode rule says what happens to units a smaller map would cut off.
+- `!map scene [full] [list | describe] [as=<team>] [hide=<layers>] [coords=on|off] [legend=on|off] [map=<map>]`  
+  Print what the image renderer would draw, as text: the layers, or with `describe` a description of the board in words.
 - `!map shape <map> <mask ...>`  
   Give a map the shape a mask draws, laid from its top-left cell: one character per cell, a space for a void, any other character a cell; cells past a short row or below the last row are void. Rows go on their own lines (in a ``` block on Discord, so the spaces stay) or, on one line, between `/`. Add `confirm` after the mask when the reshape drops something (as `!map void add`). `!map new <name> shape=<mask>` makes a map the mask's size.
-- `!map shift <dir> [<n>] [fill=<prefab>] [carry=<selector>] [map=<map>]`
-- `!map teamcolor <list | clear <team> | <team> <color> [ascii=<name>] [style=solid|dashed|dotted|double]>`
-- `!map unseen [show | blank_named | blank_unnamed | hidden | default] [map=<map>]`
-- `!map use [<map> | clear]`
-- `!map var <set <path> <value> | get <path> | unset <path> | list> [map=<map>]`
-- `!map view <reset | <x> <y>> [map=<map>]`
+- `!map shift <dir> [<n>] [fill=<prefab>] [carry=<selector>] [map=<map>]`  
+  Scroll the ground, zones and corpses of the map by n cells while the units keep their places on the screen. `fill=<prefab>` stamps the edge that comes in, `carry=<selector>` takes units along with the ground.
+- `!map teamcolor <list | clear <team> | <team> <color> [ascii=<name>] [style=solid|dashed|dotted|double]>`  
+  The colour of a team, with its text colour (`ascii=`) and the line style of its outlines (`style=`); `list` shows them, `clear` drops one.
+- `!map unseen [show | blank_named | blank_unnamed | hidden | default] [map=<map>]`  
+  What a team view shows of a map it sees nothing of: the map, a blank board with or without its name, or nothing at all.
+- `!map use [<map> | clear]`  
+  Choose the map this channel's commands act on when they name none; `clear` goes back to the usual choice.
+- `!map var <set <path> <value> | get <path> | unset <path> | list> [map=<map>]`  
+  Free-form data of a map (hosts), read in formulas as `map_var_get(path)`; `list` shows it.
+- `!map view <reset | <x> <y>> [map=<map>]`  
+  Put the top-left corner of this channel's view at a cell; `reset` goes back to the start.
 - `!map void <list | add <x> <y> | add <shape ...> | remove <x> <y> | remove <shape ...> | remove all> [confirm] [map=<map>]`  
   Void cells: cells of the map's rectangle that don't exist, so a map can take any shape. Nothing stands, moves, lies or is placed there, area and line searches leave them out, and they draw as void_glyph / void_sprite. `list` draws the shape (`.` a cell, a space a void; players read it unless void_under_fog hides voids). `add` / `remove` a cell, a `rect` or a `line`; `remove all` clears them. A unit on a cell turning void follows map_void_occupied_mode (refuse, or kill); dropping tile data, corpses or zone cells there, or a kill, needs `confirm`. Sight crosses a void unless void_blocks_sight (or the map var of that name) is on. Formulas: is_void, void_cells, void_add, void_remove.
 
@@ -633,8 +673,10 @@ Show active match summary (name/id/round number).
 
 Inspect a derived/effective stat — the active modifiers and, given a numeric base, the folded result. Modifiers are NOT edited here: they live in their sources (a status's `modifiers`, an equipped item's `modifiers`, the entity's direct `modifiers` slot, its team data, the match vars for every unit, a map's vars for the units on that map) and are set with `!ent set_var`, status data, `!team set`, `!match var set` or `!map var set`. The engine combines them via the apply_mods / list_mods formula primitives; this is the readout. Context-dependent modifiers (condition reads target/attacker/etc.) only show when their condition resolves without that context.
 
-- `!mod list <eid>`
-- `!mod show <eid> <stat> [base] [tag ...]`
+- `!mod list <eid>`  
+  Every modifier a unit has, with where it comes from.
+- `!mod show <eid> <stat> [base] [tag ...]`  
+  Work a stat out for a unit: each modifier that reaches it, and with a base the result. The tags stand for the query's own.
 
 ## !mount
 
@@ -676,16 +718,26 @@ Bot-owner tools (the owner of the bot's Discord application, or its team). `!own
 
 Body parts for locational damage. A part is a REAL entity attached to a parent (it gets hp/vars/statuses/passives/death for free) and by default rides on the parent's cell, hidden from the map roster. Damage routes via the damage_part formula primitive (HD2 'damage to main' model — see the part_damage_to_main_percent_default and part_to_main_cap_default rules + per-part damage_to_main_percent / to_main_cap / vital vars); WHERE a hit lands via hit_location. Config lives in the part's vars (set with `!ent set_var <part> ...`); destroy effects are passives on the part (`!passive add <part> <pid> on_death ...`). A 0/0 part is an indestructible passthrough zone (head/chest). `locate` gives a part its OWN cell (a turret you can flank separately) — it then renders/occupies/is-targetable; `glue` snaps it back to the parent. `segment` appends a SNAKE body segment that follows the head along the chain (see the segment\_\* rules: follow mode, self-collision, and the death/sever mode — solid / cascade / split). A glued or region part faces the way its body does when it is added and turns with it by the same amount (parts_turn_with_body; a part's `__turns_with_body` var overrides it); `!ent face <part>` aims it by itself. Subcommands: add &lt;parent> &lt;part_id> &lt;name> &lt;hp> &lt;maxhp> [k=v ...]; segment &lt;head> &lt;seg_id> &lt;name> &lt;hp> &lt;maxhp> [k=v ...]; attach &lt;parent> &lt;part_id>; detach &lt;part_id>; locate &lt;part_id> &lt;x> &lt;y>; glue &lt;part_id>; remove &lt;part_id>; list &lt;parent>; info &lt;part_id>.
 
-- `!part add <parent> <part_id> <name> <hp> [maxhp] [key=value ...]`
-- `!part attach <parent> <part_id>`
-- `!part detach <part_id>`
-- `!part glue <part_id>`
-- `!part info <part_id>`
-- `!part list <parent>`
-- `!part locate <part_id> <x> <y>`
-- `!part region <part_id> <region>`
-- `!part remove <part_id>`
-- `!part segment <head> <seg_id> <name> <hp> [maxhp] [key=value ...]`
+- `!part add <parent> <part_id> <name> <hp> [maxhp] [key=value ...]`  
+  Give a unit a body part, a unit of its own standing on the body's cell until it is located.
+- `!part attach <parent> <part_id>`  
+  Make a unit on the board a part of another.
+- `!part detach <part_id>`  
+  Make a part a unit of its own again.
+- `!part glue <part_id>`  
+  Put a located or region part back on the body's own cell.
+- `!part info <part_id>`  
+  One part: its body, its place, how its damage reaches the body.
+- `!part list <parent>`  
+  The parts of a unit.
+- `!part locate <part_id> <x> <y>`  
+  Give a part a cell of its own, where it can be targeted and flanked.
+- `!part region <part_id> <region>`  
+  Lay a part over some of the body's cells, a rectangle or list of offsets, turning with the body.
+- `!part remove <part_id>`  
+  Delete a part.
+- `!part segment <head> <seg_id> <name> <hp> [maxhp] [key=value ...]`  
+  Append a segment to a snake: it follows the head along the chain.
 
 ## !passive
 
@@ -799,11 +851,23 @@ Answer the open reaction window (#36): an action someone can react to waits unti
 - `!react skip`  
   (A host) close the open reaction window for every unit still to answer; what was picked runs.
 
+## !redo
+
+`!redo [N] [preview]`
+
+Take back the last undo (#66): the match, its autosaves and the player data are as they were before it. An undo of three commands is one step, so one `!redo` returns all three; `!redo 2` takes back two undos. A `!history restore` counts as an undo. It works until something changes the match, after a restart too (redo_steps says how many are kept; 0 = none). `preview` shows what it would change without doing it. The dice go on from where they are, as after an undo.
+
 ## !remind
 
 `!remind <n> <text ...> | !remind secret <n> <text ...> | !remind list | !remind remove <id>`
 
 A note for later: `!remind 3 the bridge collapses` prints its text (reminder_message_format) in the reply of the command that passes the 3rd turn from now. Turns count every unit's turn (turns_elapsed), so it works under ATB too. `secret` makes it a host note: it shows only in a host's reply in a channel without a team POV, waiting for the next command a host runs on the match there when the turn passes elsewhere (a player's turn, a POV-bound channel). `list` shows what is pending (players, and hosts in a POV-bound channel, see the public ones), `remove <id>` drops one. Saved with the match; an undo step.
+
+## !retry
+
+`!retry [<word>=<new> ...] [new_dice]`
+
+Take back the match's newest command and run it again with the same dice (#657), a word of it swapped: after `!action gob1 slash hero`, `!retry hero=orc` slashes the orc with the rolls the hero got. A swap replaces an argument that is exactly the word, or the value of a `key=<word>` argument, as `!again`'s does; `answer=<option>` gives a choice another answer. `new_dice` rolls fresh. Reads typed since (`!map`) don't matter. A host may retry a player's newest command, which runs again as theirs; a player retries their own only, with a host's approval as for `!undo`. When the corrected command is refused, the match is as it was before the `!retry`. It leaves one undo step: `!undo command 1` goes back to before the command. Only works typed on its own, and on commands run since the bot started.
 
 ## !reveal_fog
 
@@ -861,14 +925,20 @@ Where stored formulas use something (#203, the formula index). `<query>` is `<te
 
 Named selectors (#151): `!find` words stored under a name, used as `@<name>` wherever `!find` words go (`!find @enemies hp<5`, `!foreach @enemies ; ...`, a list target `!action hero volley @enemies`; `!@enemies` negates it, and it ANDs with the other words). `def <name> <words ...>` stores them (a word holding spaces quoted, as `!find` takes it; a selector may use another `@name`, nesting at most 8 deep, never itself); `list`, `show <name>`, `describe <name> [<text ...> | -]`, `remove <name> [confirm]` (refused while stored formulas use it), `rename <name> <new_name>` (rewrites `@name` and select('name') where it is used). A command reads one through the channel's view, as `!find` does; a formula reads `select(name, dead=False)`: every unit it matches. `!find dead @x` applies its words to corpses. Per match, serialized; a system holds its own (`!system selector`), copied into new matches.
 
-- `!selector def <name> <words ...>`
-- `!selector describe <name> [<text ...> | -]`
+- `!selector def <name> <words ...>`  
+  Store `!find` words under a name, used as `@<name>`.
+- `!selector describe <name> [<text ...> | -]`  
+  Say in words what a selector picks; `-` clears it.
 - `!selector edit <place ...>`  
   Open a stored text in an editor: `!edit selector <place ...>` (`!help edit`).
-- `!selector list`
-- `!selector remove <name> [confirm]`
-- `!selector rename <name> <new_name> [templates=yes]`
-- `!selector show <name>`
+- `!selector list`  
+  The named selectors of this match.
+- `!selector remove <name> [confirm]`  
+  Delete a selector.
+- `!selector rename <name> <new_name> [templates=yes]`  
+  Rename a selector, and `@<name>` where it is used.
+- `!selector show <name>`  
+  One selector's words.
 
 ## !server
 
@@ -929,10 +999,12 @@ Status DEFINITIONS — self-describing statuses. Define a status once (its per-t
   #412: actions the status grants. While a unit holds it they are the unit's actions (`!action ogre frenzy`), listed at `status:<name>.actions.<action>`, with `source` = the status instance (`source.charges -= 1` writes it as status_set does). A field takes the rest of the line (`body`, `prepare`, `before`, ... whole; a JSON list or object for `tags`; else one value): `!status action rage frenzy target entity`, `!status action rage frenzy body "deal_damage(target, 6)"`. Reactions count (`before` / `after`). A team view that can't see the status doesn't list its actions. Level entries add or replace actions by name (`!status level rage 3+ actions frenzy body ...`).
 - `!status action_tags <name> [<tag ...> | -]`  
   #412: tags every action the status grants carries, as a container's `action_tags` reach its actions (a status's own `tags` don't).
-- `!status apply <eid> <name> [level] [duration] [level=<n>] [duration=<n>] [rounding=<floor|ceil|round>] [source=<unit>] [stack=<refresh|add_level|extend|replace|none>]`
+- `!status apply <eid> <name> [level] [duration] [level=<n>] [duration=<n>] [rounding=<floor|ceil|round>] [source=<unit>] [stack=<refresh|add_level|extend|replace|none>]`  
+  Give a unit a status as its definition says: resistance, immunity, blocks and stacking count.
 - `!status aura <name> <zone_def|-> [radius=<n>] [metric=<m>] [los] [los=<kind>] [shape=<burst|cone>] [arc=<deg>] [toward=<front|back|left|right>]`  
   #439: every unit holding the status carries a zone of the definition anchored to it (an aura around each of its body cells, radius 0 = the body; metric square_radius, manhattan or euclidean), owned by the holder. Made when the status arrives (applied, a spawn or revive holding it), re-stamped when a level entry changes the radius, deleted when the status ends or the holder dies. `-` removes the field. A level entry may set its own (`!status level <name> <n> aura ...`); there `-` means no aura at that level, and `unset aura` removes the entry's field so the definition's applies. `shape=cone` (#446) points the aura from the holder's body toward a side of it (`toward=`, default front), `arc=` degrees wide (default 90), turning as the holder turns; `los` / `los=<kind>` (#479) keeps only the cells a line of that kind reaches from the holder's body (the line kinds of `los=`), redrawn after each command that changed the match.
-- `!status blockedby <name> <tokens ...>`
+- `!status blockedby <name> <tokens ...>`  
+  Statuses (names or `tag:<tag>`) that keep this one from landing.
 - `!status break_at_damage <name> <n|->`  
   #235: the damage its bearer takes while it holds the status adds up in the instance's `damage_counted` (a display can show `{damage_counted}`), and the status goes once that reaches n (removed_by `damage`; a charged action broken by 100 damage). Narrowed by `!status damage_filter`.
 - `!status cannot_affect_units_with_tag <name> [<filter ...>]`  
@@ -945,15 +1017,20 @@ Status DEFINITIONS — self-describing statuses. Define a status once (its per-t
   #114: a colour (`!map colors`) for its bearer on the map while it holds the status, over the unit's own `color` and its team's (in images the unit's outline). `ascii=<name>` picks the text map's colour (else the nearest text colour, W27). Of several, the highest `display_priority` shows; picked apart from the glyph. `-` clears both.
 - `!status copy <name> <new_name>`  
   Copy a status definition under a new name, to make a variant.
-- `!status counter <eid> <name> <add|set> <value> [field]`
+- `!status counter <eid> <name> <add|set> <value> [field]`  
+  Add to a number of a unit's status, or set it: its duration, or the field named.
 - `!status damage_filter <name> [<filter ...>]`  
   A tag filter on what damage counts toward removed_on_damage and break_at_damage: a component counts when its filter tags (its tags, the packet's, `pool:<var>`) match (`pool:hp`, `physical and not true_damage`). Each pool's damage taken counts by the share of its components that match. `-` or none clears it.
-- `!status data <name> <path> <value>`
-- `!status def <name> [key=value ...]`
+- `!status data <name> <path> <value>`  
+  A default value every new instance starts with.
+- `!status def <name> [key=value ...]`  
+  Define a status, or change the options of one (`when=`, `stack=`, `tick=`, ...); any other `key=value`, or `data={"dmg": 1}` for several at once, is its default data.
 - `!status describe <name> [<text ...> | -]`  
   What a status does, in your words, read by players in the description of every unit holding it (`!ent info`), in `!status list` (the first line) and `!status info`. No text shows it, `-` clears it. It is the definition's data `description`.
-- `!status dispel <eid> <token> [count]`
-- `!status display <name> [<format ...>]`
+- `!status dispel <eid> <token> [count]`  
+  Take statuses matching a name, `tag:<tag>` or a comma list off a unit, at most `count` of them.
+- `!status display <name> [<format ...>]`  
+  How the status shows in a unit's line, its fields as `{placeholders}`; without a format the rule's line again.
 - `!status display_priority <name> <n|->`  
   #114: which status's glyph / colour a unit shows when it holds several: the highest number (default 0; a tie goes to the status gained first). `-` clears.
 - `!status duration_mode <name> <manual|auto|->`  
@@ -972,14 +1049,16 @@ Status DEFINITIONS — self-describing statuses. Define a status once (its per-t
   Set the action tags of status `<name>`: its bearer can't use actions with one of them. `-` or no tags clears it. A status instance holding `forbids_actions_with_tag` replaces this list.
 - `!status forbids_actions_with_tag_unless <name> [<formula ...>]`  
   An expression that lifts `forbids_actions_with_tag` while true: self = the bearer; actor, action_name, action_tags, target and status_name bound. A formula that fails keeps the restriction and the refusal names the error. No formula clears it.
-- `!status force <eid> <name> [level] [duration] [level=<n>] [duration=<n>] [source=<unit>] [stack=<refresh|add_level|extend|replace|none>]`
+- `!status force <eid> <name> [level] [duration] [level=<n>] [duration=<n>] [source=<unit>] [stack=<refresh|add_level|extend|replace|none>]`  
+  Give a unit a status past its resistance and immunity; blocks by other statuses still count.
 - `!status glyph <name> <glyph|clear>`  
   #114: one character shown on the map in place of its bearer's own glyph while it holds the status (a stunned unit as `z`); in images it is the glyph a unit without a sprite is drawn with. Of several statuses with a glyph, the highest `display_priority` shows (a tie: the one gained first). Hidden under a disguise and from a view the status's visibility hides it from; the legend reads `orc (stunned)`. An instance key and level entries override it. `clear` clears (`-` is a glyph).
 - `!status grants_unit_tags <name> [<tag ...>]`  
   The tags a unit carries while it bears status `<name>` (a `zombified` status makes it `undead`). `-` or no tags clears it; an instance holding the key replaces the definition's list. Engine tags (corpse, part, segment, rider, vehicle, map_carrier) are refused.
 - `!status history <name> [<n>]`  
   The earlier versions of a status, newest first, each with the edit that replaced it, who made it and when; with a number, that version in full beside the definition as it stands. A command that changes or removes one keeps the version it replaced (an undo too), up to definition_history_limit.
-- `!status hook <name> <on_added|on_removed|on_changed|on_blocked|on_suppressed|on_resumed> [<formula ...> | -]`
+- `!status hook <name> <on_added|on_removed|on_changed|on_blocked|on_suppressed|on_resumed> [<formula ...> | -]`  
+  A formula for the moment the status lands, leaves, changes or is blocked, suppressed or resumed (self = the bearer).
 - `!status if_source_lost <name> <keep|remove|->`  
   #267: what the status does when the unit that applied it (its source, `status_source`) dies, is destroyed as a body part or leaves the match: `keep` leaves it, `remove` removes it (removed_by `source`; taunts, grapples, concentration). `-` goes back to the status_default_if_source_lost rule. An instance's own key and level entries override the definition's. A status records only its latest applier.
 - `!status immune_to_actions_with_name <name> [<name ...>]`  
@@ -990,17 +1069,22 @@ Status DEFINITIONS — self-describing statuses. Define a status once (its per-t
   Set the action tags of status `<name>`: actions with one of them can't target its bearer (or the bearer's parts; an entity_list target drops it). `-` or no tags clears it. A status instance holding `immune_to_actions_with_tag` replaces this list.
 - `!status immune_to_actions_with_tag_unless <name> [<formula ...>]`  
   An expression that lifts `immune_to_actions_with_tag` while true: self = the bearer; actor, action_name, action_tags, target and status_name bound. A formula that fails keeps the restriction and the refusal names the error. No formula clears it.
-- `!status info <name>`
+- `!status info <name>`  
+  One definition with every setting.
 - `!status layer <set <eid> <name> <n> [level=<n>] [duration=<n|permanent>] | remove <eid> <name> <n>>`  
   Edit one layer of a status (#625), numbered as `!status layers` lists them: `set` changes its level and / or duration, `remove` takes it away (the last one removes the status). A layered front is rebuilt, so a layer another dominates drops. Formulas: status_layer_set / status_layer_remove (0-based).
 - `!status layers <eid> <name>`  
   A status's layers, numbered (#625): under the layered stack mode highest level first, under layered_sum oldest first (the levels summed); a status without layers shows its one. Players read it through the channel's view.
 - `!status level <name> list | !status level <name> <level> remove | !status level <name> <level> unset <field> | !status level <name> <level> <field> <value ...>`  
   Per-level data (#259): an entry for an exact level (`3`) or a level and up (`3+`) holding fields that apply while an instance is at that level, read live: the definition's fields, then each matching `N+` entry by ascending N, then the exact entry, a later one's key replacing an earlier one's (a dict merges key by key, a list replaces whole: restate a list to extend it), and an instance's own key wins over all of them. Fields: tick, tick_when (or when), display, sprite, the action restriction lists and their `_unless`, grants_unit_tags, cannot_affect_units_with_tag (each edited as its `!status` subcommand does), `modifiers.<key>.<field>` (records added under the instance's own; a record the instance holds under the same key wins), and any other field as data that status_get / status_has_path and `{statuses}` placeholders read when the instance lacks it. Not stack, max_level, tags, removes, blocked_by, hooks or data: they decide how a status arrives or what kind it is. Example (a freeze that forbids sprint and rest, and dodge too from level 3): `!status level freeze 1+ forbids_actions_with_name sprint rest`, `!status level freeze 3+ forbids_actions_with_name sprint rest dodge`. `del <field>` removes a field (a dotted path), `drop` the entry, `list` shows them; status_level_data(eid, name, level=None) reads what the entries give.
-- `!status list`
-- `!status maxduration <name> <n|->`
-- `!status maxlevel <name> <n>`
-- `!status message <name> <gained|lost|changed|blocked|suppressed|resumed> [<format ...>|none|-]`
+- `!status list`  
+  The status definitions of this match.
+- `!status maxduration <name> <n|->`  
+  The longest duration it can have; `-` for no limit.
+- `!status maxlevel <name> <n>`  
+  The highest level it can reach; 0 for no limit.
+- `!status message <name> <gained|lost|changed|blocked|suppressed|resumed> [<format ...>|none|-]`  
+  The log line for one thing that happens to the status; `none` for no line, `-` for the rule's again.
 - `!status must_target_source <name> [<filter ...> | true]`  
   Taunt and fear (#497): while the bearer holds status `<name>`, its actions whose tags match the filter (`true` = every action) must target the unit that applied the status: a single unit target must be it, a list must include it. Only `entity` / `entity_list` targets are judged, a reaction's own target included; any part of the source's body counts as the source. A status with no source, or whose source died or left, restricts nothing. `-` or no filter clears it.
 - `!status must_target_source_unless <name> [<formula ...>]`  
@@ -1015,10 +1099,12 @@ Status DEFINITIONS — self-describing statuses. Define a status once (its per-t
   #624: sprite effects on the status's overlay sprite (`!status sprite`), with the same grammar as `!status effect`: a flame overlay flipped, a shield overlay at half opacity.
 - `!status passive <name> <add <passive_id> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] "<formula>" | remove <passive_id> | list | clear>`  
   #411: passives the status holds. While a unit holds the status they fire as the unit's own (self = the bearer, globals / team / own / held by priority), with `passive_source` = `status:<name>` and `passive_status` = the status bound: `!status passive thorns add spike on_damage_taken "deal_damage(attacker, 2)"`. A level entry adds or replaces passives by id (`!status level thorns 3+ passives add ...`); an instance's own `passives` key replaces the definition's. `!passive list <unit>` lists them under the status.
-- `!status remove <name> [confirm]`
+- `!status remove <name> [confirm]`  
+  Delete a status definition; units holding the status keep it without its behaviour.
 - `!status removed_on_damage <name> <on|off>`  
   #235: on = its bearer taking damage removes the status (removed_by `damage`; sleep, a shutdown). Damage is a damage packet's amount taken above 0 (deal_damage, `!ent damage`; a raw `!ent hp` doesn't count), narrowed by `!status damage_filter`. Heals never touch it.
-- `!status removes <name> <tokens ...>`
+- `!status removes <name> <tokens ...>`  
+  Statuses (names or `tag:<tag>`) this one takes off a unit when it lands.
 - `!status rename <name> <new_name> [templates=yes]`  
   Rename a status definition with its live instances (units, body parts, corpses) and the references naming it: other definitions' removes / blocked_by and status_immune / status_resist / \__status_immune / \__status_redirect anywhere in units' vars (equipped items too). No status hooks fire. Formulas and macros naming it are rewritten; what could only be guessed is listed and left. Server templates and prefabs keep the old name (listed) unless `templates=yes` rewrites them too.
 - `!status resist <eid> <name> [level] [duration=<n>] [rounding=<floor|ceil|round>]`  
@@ -1029,26 +1115,36 @@ Status DEFINITIONS — self-describing statuses. Define a status once (its per-t
   How this status's resisted level or duration rounds, over the status_resist_rounding rule (#232); an application's `rounding=` overrides it in turn. `-` goes back to the rule.
 - `!status revert <name> [<n>]`  
   Bring back an earlier version of a status (`!status history <name>` numbers them; the newest one without a number), a removed one too. The version it replaces is kept in its place; an undo step.
-- `!status sprite <name> <key|clear> [opacity=<n>] [tint=<color>] [layer=<n>]`
-- `!status stack <name> <layered|layered_sum|refresh|add_level|extend|replace|none>`
-- `!status suppressed_countdown <name> <counts|pauses|->`
-- `!status suspended_by <name> [<tokens ...>|-]`
-- `!status suspended_while <name> [<formula ...>|-]`
-- `!status tags <name> <csv ...>`
+- `!status sprite <name> <key|clear> [opacity=<n>] [tint=<color>] [layer=<n>]`  
+  A picture drawn over units that have the status, with its opacity, tint and layer.
+- `!status stack <name> <layered|layered_sum|refresh|add_level|extend|replace|none>`  
+  What a second application does: another layer, a refreshed or longer duration, a higher level, a replacement, or nothing.
+- `!status suppressed_countdown <name> <counts|pauses|->`  
+  Whether its duration goes on counting while it is suppressed.
+- `!status suspended_by <name> [<tokens ...>|-]`  
+  Statuses (names or `tag:<tag>`) that suppress this one while the bearer has them.
+- `!status suspended_while <name> [<formula ...>|-]`  
+  A condition that suppresses the status on its bearer while true: it stays, and does nothing.
+- `!status tags <name> <csv ...>`  
+  Its tags, comma-separated: what dispels, immunities and `tag:` filters match.
 - `!status team_label <name> <<text ...> | ->`  
   #344: what the team line calls the effect while the status decides the unit's team: charmed, mind-controlled, possessed, bribed (default: the status's name). The line is the team_status_line_format rule (`!ent info`, `{team_status}`).
 - `!status team_priority <name> <n|->`  
   #344: among the team statuses a unit holds, the highest decides its team (default 0); ties go to the latest application. A possession at 10 holds against a charm cast later at 0. An instance key or a level entry sets it too.
 - `!status team_while <name> <team|@source|->`  
   #344: while a unit holds the status it counts as that team (charm, possession, bribery): its team var holds the effective team, so relations, POV, fog, the turn order and team turns follow, and `home_team(eid)` reads its own. `@source` = the team its source (the applier) has when it lands. Of several team statuses the highest `team_priority` decides, ties by the latest application; a suppressed one gives no team. When the last goes, the unit returns to its home team. A direct write of the team sets the home team (`on_team_write` / the team_write_while_status rule say what it does to the status). A body part's team follows its body's, so on a part it does nothing.
-- `!status tick <name> <<formula ...> | ->`
+- `!status tick <name> <<formula ...> | ->`  
+  The formula the status runs at its `when`, self = the bearer; `-` clears it.
 - `!status tick_priority <name> <n|->`  
   The order a unit's statuses tick in when several tick at the same moment: highest first, as passives run (any number, default 0; ties keep the order the unit gained them). So regeneration at 10 ticks before poison at 0 whichever came first. A level entry or the instance can hold its own. `-` goes back to 0.
-- `!status transfer <from> <to> <name>`
+- `!status transfer <from> <to> <name>`  
+  Move a status from one unit to another, through the receiver's resistance and stacking.
 - `!status view <eid> <name>`  
   #486 (hosts): a status a unit holds, field by field as it reads now at the instance's level, each with its origin: the instance, a level entry (which one) or the definition; the engine fields still on their rule's default are named last.
-- `!status visibility <name> [<formula ...> | -]`
-- `!status when <name> <turn_end|turn_start|round_start|round_end|source_turn_start|source_turn_end|never>`
+- `!status visibility <name> [<formula ...> | -]`  
+  A condition deciding which team views see the status (pov_team bound); `-` follows the rule again.
+- `!status when <name> <turn_end|turn_start|round_start|round_end|source_turn_start|source_turn_end|never>`  
+  When it ticks: a moment of the bearer's turn, of the round, or of the turn of the unit that applied it.
 - `!status why <eid> <name>`  
   #366 (hosts): why a unit holds a status from a grant, or doesn't: the instance now (its own, held by which grants, lingering), then every zone, tile under its body and item that grants the status, each with whether it reaches the unit (the bodies rule, its grant_condition's result or error) and the level it gives, then what the application would meet (a part redirect or immunity, immunity, blocked_by, full resistance).
 
@@ -1101,11 +1197,11 @@ Manage this server's GameSystems and defaults (server/channel). Every server has
   The server-wide edits `!system undo` can take back (system rules, libraries, defaults, `!defvar` / `!defpassive` / `!gclamp`, log formats, default-system pointers), newest first, with who ran each and when. Administrators only.
 - `!system import <file> [as=<name>] [mode=replace|merge]`  
   Install the system file `!system export` wrote: each system in it is created, or one of the same name `replace`d (default: it becomes the file's) or `merge`d (the file's rules and library entries win, the server's others stay). `as=` names the file's system on this server (its ancestors keep their names). Matches on it take its rules at once; its libraries reach new matches (`!match sync all` brings them to a live one). Templates and prefabs in the file are saved, one of the same name replaced (the old version kept 24 hours). One `!system undo` step for the systems. Needs the `systems` and `files` capabilities (and `templates` / `prefabs` when the file carries them).
-- `!system info <name>`  
-  Show a GameSystem's settings.
-- `!system labels <list <system> | set <system> <var_path> <label ...> | del <system> <var_path ...> | delete <system> <var_path ...> | remove <system> <var_path ...> | rm <system> <var_path ...> | drop <system> <var_path ...>>`  
+- `!system info <name> [full]`  
+  What a GameSystem changes: the rules it and the systems it inherits from set (value, default, what the rule is about), its custom rules and its libraries. `full` adds the rules left at their defaults and every whole description, as a text file (attached on Discord, a window in the GUI).
+- `!system labels <list <system> | set <system> <var_path> <label ...> | remove <system> <var_path ...>>`  
   Player-facing var labels: `set <sys> <var_path> <label>` makes players read the label in place of the var's key. A dotted path (`stats.str`) labels that var; a bare key (`damage`) labels the key at any depth, and a path label wins over a key label. Labels show only while the var_labels_enabled rule is on, and only in player reads: the description's data section (`!ent info`) and a dict's keys printed by a placeholder of the short card or roster line; `!ent dump`, `!find show:`, formulas and selectors keep the keys. Values are shown as stored. Read live from the system (a match takes no copy); a child system inherits its parent's labels, and removing an inherited one hides it (`!system unset <sys> var_labels:<path>` brings it back).
-- `!system linekind <list <system> | set <system> <name> <spec ...> | del <system> <name ...> | delete <system> <name ...> | remove <system> <name ...> | rm <system> <name ...> | drop <system> <name ...>>`  
+- `!system linekind <list <system> | set <system> <name> <spec ...> | remove <system> <name ...>>`  
   Line kinds (#107): the line_kinds rule. `set <sys> <name> <kind>` names what stops a line of that kind: `sight` (opacity), `move` (what blocks a walk), `tag:<filter>` (a cell whose tile, or a zone covering it, has tags matching the filter) or `when:<expression>` (true = the cell stops the line; self = the caster, tile_x / tile_y / tile_map bound). `los=<name>` then picks it on the area builders, the line searches, has_los / raycast / first_opaque and in shapes: `radiation tag:lead` passes a thin wall and stops at the lead one. A child system inherits its parent's kinds entry by entry.
 - `!system lint <name>`  
   Check every formula a system and its matches store at once: formula rules, default passives, the system's tile hooks, functions and status ticks / hooks, and in each match its functions, passives (global, team, unit), unit actions, watchers, status ticks, tile and zone hooks and block / opaque conditions. Each was checked when stored, but a later edit (a deleted function, a rule changed on a parent) can leave formulas that fail at use, many of them silently. A call to a function the system's library lacks is a ⚠️ at system level (a match may define it); anything else is a ❌. Administrators only: it lists every match's units.
@@ -1113,7 +1209,7 @@ Manage this server's GameSystems and defaults (server/channel). Every server has
   List existing GameSystems.
 - `!system macro <list <system> | info <system> <name> | show <system> <name> | history <system> <name> [<n>] | revert <system> <name> [<n>] | set <system> <name> <body ...> | describe <system> <name> [<text ...> | -] | rename <system> <name> <new_name> [templates=yes] | copy <system> <name> <new_name> | remove <system> <name> [confirm] | promote <system> <name> [trust]>`  
   Manage a GameSystem's macros with the grammar of `!macro` (the system name after the action). Copied into every NEW match on the system (and the systems inheriting from it); a live match takes them with `!match sync macros`. `promote <sys> <name>` copies one from the channel's match into the system. Editing an inherited entry makes it this system's own; deleting one hides it (`!system unset <sys> macros:<name>` brings it back). A system macro has no author, so it runs as a host's: promoting a macro a player wrote needs `trust` after the name.
-- `!system modgroup <list <system> | set <system> <name> [pick=<highest|lowest|expr>] [tags=<filter>] [not_tags=<filter>] | del <system> <name ...> | delete <system> <name ...> | remove <system> <name ...> | rm <system> <name ...> | drop <system> <name ...>>`  
+- `!system modgroup <list <system> | set <system> <name> [pick=<highest|lowest|expr>] [tags=<filter>] [not_tags=<filter>] | remove <system> <name ...>>`  
   Typed modifier stacking (#640): the modifier_stack_groups rule. `set <sys> <name> pick=highest|lowest|<expr> tags=<filter> [not_tags=<filter>]` makes the modifier records whose tags match one group, of which apply_mods keeps one: the highest or lowest by the result it gives (folded with the base and the records in no group), or the one an expression returns (a record, its key or its index; `stack_candidates` holds the records, each with its `result`, `stack_base` the base). Groups pick in the order they were made; a record one leaves out is gone for the next. `!mod show <unit> <stat> <base>` lists what each group left out. A child system inherits its parent's groups entry by entry.
 - `!system new <name> [parent=<system>]`  
   Create a GameSystem, optionally inheriting from another: a child holds only its own overrides and reads everything else (rules, structured rules, aliases, tile templates, formula functions, status definitions, tables, macros) live from its parent chain.
@@ -1123,11 +1219,11 @@ Manage this server's GameSystems and defaults (server/channel). Every server has
   Delete a GameSystem (aliases: del/remove/rm). Guarded: the system must exist, at least one system must remain, it can't be the global default (reassign that first), no other system may inherit from it (`!system parent`), and no live match may still be bound to it (rebind/delete those matches first). Per-server/channel default pointers at the deleted system are scrubbed and fall back to the global default.
 - `!system rename <name> <new_name>`  
   Rename a GameSystem. Its matches, the systems inheriting from it and the server / channel defaults follow; undo snapshots that still name the old system restore onto the renamed one.
-- `!system rule <new <system> <name> <type> default=<value> [min=<n>] [max=<n>] [choices=<a,b>] [params=<params>] [desc=<text>] | edit <system> <name> <option=value ...> | list <system> | show <system> <name> | rename <system> <name> <new_name> [templates=yes] | del <system> <name> [confirm] | delete <system> <name> [confirm] | remove <system> <name> [confirm] | rm <system> <name> [confirm] | drop <system> <name> [confirm]>`  
+- `!system rule <new <system> <name> <type> default=<value> [min=<n>] [max=<n>] [choices=<a,b>] [params=<params>] [desc=<text>] | edit <system> <name> <option=value ...> | list <system> | show <system> <name> | rename <system> <name> <new_name> [templates=yes] | remove <system> <name> [confirm]>`  
   Custom gamerules (#715), declared by the system itself: `new <sys> <name> <int|float|bool|text|formula> default=<value>` with `min=` / `max=` for a number, `choices=a,b` for a text, `params=target,bonus=0` for a formula and `desc=`. From then on `!system set <sys> <name> <value>`, `!system unset`, `!help rule`, `!help find`, `!system rules` / `info` / `diff`, a child system and an export treat it like an engine rule, and every reply names it as a custom rule of its system. Formulas read it with `rule_get('<name>')`, a formula rule runs with `rule_eval('<name>', target=...)`; the engine itself does nothing with it. Read live: an edit reaches every match on the system at once. `rename` rewrites the formulas naming it on the system and its matches; `remove` refuses while some still do. An engine rule's name can't be taken. To set or read any rule: `!system set`, `!help rule <rule>`.
-- `!system rules [<system>]`  
-  List every rule with its default, type and description: the custom rules of the system (else the channel's) under their own heading, then the engine's.
-- `!system schema <list <system> | set <system> <var_path> <type> [choices=<a,b>] [min=<n|path>] [max=<n|path>] | del <system> <var_path ...> | delete <system> <var_path ...> | remove <system> <var_path ...> | rm <system> <var_path ...> | drop <system> <var_path ...>>`  
+- `!system rules [<system>] [full]`  
+  The rules the system (else the channel's) changes from the engine's defaults, and its custom rules. `full` gives every rule with its description, type and default as a text file (attached on Discord, a window in the GUI).
+- `!system schema <list <system> | set <system> <var_path> <type> [choices=<a,b>] [min=<n|path>] [max=<n|path>] | remove <system> <var_path ...>>`  
   Optional var schemas (#192): `set <sys> <var_path> <type>` says what a unit var holds when it exists. Types: `number`, `int` (5.0 is stored as 5), `text` (with `choices=a,b,c`), `bool`, `list`, `dict`, `unit` (text naming a unit or corpse when written), `any`; `min=` / `max=` bound a number (a number or a var path read from the unit: `max=max_mana`). A path is dotted, `*` standing for one segment (`inventory.*.amount`), or `*.<key>` for that key at any depth. Checked on every unit, body part and corpse var write, on spawn, summon and transform, and on template and prefab saves and imports, per the var_schema_mode rule (refuse / warn / off). A missing var is fine. Engine vars (hp, team, footprint, ...) take no schema. A schema over existing data changes nothing: the reply and `!system lint` name the units it breaks. Read live from the system (a match takes no copy); a child system inherits its parent's schemas, and removing an inherited one hides it (`!system unset <sys> var_schemas:<path>` brings it back). Team, match, map, zone and tile data aren't covered.
 - `!system selector <list <system> | info <system> <name> | show <system> <name> | def <system> <name> <words ...> | describe <system> <name> [<text ...> | -] | rename <system> <name> <new_name> [templates=yes] | copy <system> <name> <new_name> | remove <system> <name> [confirm] | promote <system> <name>>`  
   Manage a GameSystem's named selectors with the grammar of `!selector` (the system name after the action). Copied into every NEW match on the system (and the systems inheriting from it); a live match takes them with `!match sync selectors`. `promote <sys> <name>` copies one from the channel's match into the system. Editing an inherited entry makes it this system's own; deleting one hides it (`!system unset <sys> selectors:<name>` brings it back).
@@ -1137,7 +1233,7 @@ Manage this server's GameSystems and defaults (server/channel). Every server has
   Manage a GameSystem's status definitions with the grammar of `!status` (every definition subcommand, the system name after the action). Copied into every NEW match on the system (and the systems inheriting from it); a live match takes them with `!match sync statuses`. `promote <sys> <name>` copies a definition from the channel's match into the system. Editing an inherited definition makes it this system's own; deleting one hides it (`!system unset <sys> status_definitions:<name>` brings it back). A tick or hook calling a function the system doesn't define is stored with a ⚠️.
 - `!system table <list <system> | info <system> <name> | show <system> <name> | history <system> <name> [<n>] | revert <system> <name> [<n>] | def <system> <name> <spec ...> | describe <system> <name> [<text ...> | -] | rename <system> <name> <new_name> [templates=yes] | copy <system> <name> <new_name> | remove <system> <name> [confirm] | promote <system> <name> | rank <system> <name> [<entries> | -]>`  
   Manage a GameSystem's named dice tables with the grammar of `!table` (the system name after the action). Copied into every NEW match on the system (and the systems inheriting from it); a live match takes them with `!match sync tables`. `promote <sys> <name>` copies one from the channel's match into the system. Editing an inherited entry makes it this system's own; deleting one hides it (`!system unset <sys> tables:<name>` brings it back).
-- `!system tags <list <system> | add <system> <tag> [<description ...>] | del <system> <tag ...> | delete <system> <tag ...> | remove <system> <tag ...> | rm <system> <tag ...> | drop <system> <tag ...>>`  
+- `!system tags <list <system> | add <system> <tag> [<description ...>] | remove <system> <tag ...>>`  
   A GameSystem's tag vocabulary: the tags its game uses, each with a description (`add <sys> <tag> [description]`; adding a declared tag again replaces its description). It explains and warns, never refuses: `!help tag <tag>` and Tab completion show the declared tags, `!system lint` lists tags its matches store that it doesn't declare, and with the tag_vocabulary_mode rule at `warn` a command storing an undeclared tag ends with a ⚠️. Read live from the system (a match takes no copy); a child system inherits its parent's entries, and removing an inherited one hides it (`!system unset <sys> tag_vocabulary:<tag>` brings it back). Engine tags (corpse, part, segment, rider, vehicle, map_carrier) are declared by the engine.
 - `!system tile <list <system> | info <system> <name> | history <system> <name> [<n>] | revert <system> <name> [<n>] | new <system> <name> | data <system> <name> <path> <value> | glyph <system> <name> <char|-> [<facing>] | sprite <system> <name> <key|-> [<facing>] | color <system> <name> <color|-> [ascii=<name>] | legend <system> <name> <text ...> | layer <system> <name> <n|-> | block <system> <name> <<formula ...> | -> | opaque <system> <name> <<formula ...> | -> | describe <system> <name> [<text ...> | -] | unset_data <system> <name> <path> | hook <system> <name> <when> <formula ...> | remove_hook <system> <name> <when> | tags <system> <name> <tag ...> | face <system> <name> <dir|-> | grant <system> <name> <status> [level=<n>] [linger=<n>] [<key>=<value> ...] | ungrant <system> <name> <status> | grant_condition <system> <name> [<formula ...> | -] | grant_bodies <system> <name> <root|all|-> | rename <system> <name> <new_name> [templates=yes] | copy <system> <name> <new_name> | remove <system> <name> [confirm] | promote <system> <name>>`  
   Manage a GameSystem's tile template library with the grammar of `!tile def` (data fields and hook formulas). Like aliases, the library is copied into every NEW match on the system (and the systems inheriting from it); a live match takes it with `!match sync tiles`. `promote <sys> <name>` copies a template from the channel's match into the system. Editing an inherited template makes it this system's own; deleting one hides it (`!system unset <sys> tile_templates:<name>` brings it back). A hook calling a function the system doesn't define is stored with a ⚠️.
@@ -1158,22 +1254,30 @@ Manage this server's GameSystems and defaults (server/channel). Every server has
 
 Named random tables (Match.tables): store a weighted table once and roll it by name. `def <name> <key:weight,...>` defines a table (the spec is the same `key:weight` CSV as roll_table; weight optional, default 1). An entry `@<table>` rolls that table when picked, and `{2d6}` inside an entry's text becomes a roll of the dice (`{2d6} gold`); a table can't name itself, and a longer loop stops at table_nesting_limit. `roll <name> [n]` rolls it n times on the match RNG; `remove=none:2` / `add=crit:1` change entries' weights for that roll, and `best=<n>` / `worst=<n>` roll n times and keep the best / worst by the table's rank. `rank <name> <a,b,...>` stores that order, best first (entries it leaves out follow in the order written; `-` clears it; with no rank the order written is the order), also written as ` rank=a,b` at the end of a `def`. `odds <name> [...]` lists each entry's chance, a sub-table's entries under it with their overall chance. `list` / `show <name>` / `remove <name>` / `rename`. Formulas: `table_roll(name, ...)`. The named companion to inline `roll_table(...)`; per-match, serialized.
 
-- `!table def <name> <spec ...>`
-- `!table describe <name> [<text ...> | -]`
+- `!table def <name> <spec ...>`  
+  Define a table, or replace one: entries with weights (`gold:3, @gems, {2d6} silver`).
+- `!table describe <name> [<text ...> | -]`  
+  Say in words what a table is for; `-` clears it.
 - `!table edit <place ...>`  
   Open a stored text in an editor: `!edit table <place ...>` (`!help edit`).
 - `!table history <name> [<n>]`  
   The earlier versions of a table, newest first, each with the edit that replaced it, who made it and when; with a number, that version in full beside the definition as it stands. A command that changes or removes one keeps the version it replaced (an undo too), up to definition_history_limit.
-- `!table list`
-- `!table odds <name> [remove=<entry:n,...>] [add=<entry:n,...>] [best=<n> | worst=<n>]`
-- `!table rank <name> [<entries> | -]`
-- `!table remove <name> [confirm]`
+- `!table list`  
+  The tables of this match.
+- `!table odds <name> [remove=<entry:n,...>] [add=<entry:n,...>] [best=<n> | worst=<n>]`  
+  The chance of each entry, those of tables inside it included.
+- `!table rank <name> [<entries> | -]`  
+  The order `best=` / `worst=` judge by, best entry first; `-` goes back to the order written.
+- `!table remove <name> [confirm]`  
+  Delete a table.
 - `!table rename <name> <new_name> [templates=yes]`  
   Rename a named table. Formulas (`table_roll('old')`), macros and other tables naming it are rewritten; what could only be guessed is listed and left. `templates=yes` rewrites the server's templates and prefabs too.
 - `!table revert <name> [<n>]`  
   Bring back an earlier version of a table (`!table history <name>` numbers them; the newest one without a number), a removed one too. The version it replaces is kept in its place; an undo step.
-- `!table roll <name> [n] [remove=<entry:n,...>] [add=<entry:n,...>] [best=<n> | worst=<n>]`
-- `!table show <name>`
+- `!table roll <name> [n] [remove=<entry:n,...>] [add=<entry:n,...>] [best=<n> | worst=<n>]`  
+  Roll on a table, n times if asked; `remove=` / `add=` change weights for this roll, `best=` / `worst=` keep one of several by its rank.
+- `!table show <name>`  
+  One table's entries.
 
 ## !team
 
@@ -1181,12 +1285,18 @@ Named random tables (Match.tables): store a weighted table once and roll it by n
 
 Team-level shared state. `set <team> <path> <value>` / `get <team> <path>` / `add <team> <path> <delta>` manage a team's resource pool (command points, morale, ...) — read in formulas via team_get / team_set / team_add. A `modifiers` bundle in a team's data auto-applies to every member (set with `!team set <team> modifiers.<name>.<field> ...`). `passive add <team> <pid> <when> <formula>` adds a team-scoped passive that fires for any member (self = the member). Also: list [team] / clear &lt;team> [path] / passive list|remove. Serialized.
 
-- `!team add <team> <path> <delta>`
-- `!team clear <team> [path]`
-- `!team get <team> [<path>]`
-- `!team list [team]`
-- `!team passive <add <team> <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] <formula ...> | remove <team> <pid> | list <team> | priority <team> <pid> <n> | extra_turns <team> <pid> <on|off|default> | joiners <team> <pid> <on|off|default> | group_turns <team> <pid> <on|off|default> | condition <team> <pid> [<expr ...> | -] | data <team> <pid> [<path> [<value ...> | -]] | enable <team> <pid|all> | disable <team> <pid|all> | effect <team> <pid> <add <name> <effect> [<field>=<value> ...] | remove <name> | list | clear>>`
-- `!team set <team> <path> <value>`
+- `!team add <team> <path> <delta>`  
+  Add to a number in a team's data.
+- `!team clear <team> [path]`  
+  Drop a team's data, or one value of it.
+- `!team get <team> [<path>]`  
+  Read a team's data, or one value of it.
+- `!team list [team]`  
+  The teams that have data, or one team's.
+- `!team passive <add <team> <pid> <when> [target=PATH] [scope=exact|children|deep] [priority=<n>] [extra_turns=on|off] [joiners=on|off] [group_turns=on|off] [condition=<expr>] <formula ...> | remove <team> <pid> | list <team> | priority <team> <pid> <n> | extra_turns <team> <pid> <on|off|default> | joiners <team> <pid> <on|off|default> | group_turns <team> <pid> <on|off|default> | condition <team> <pid> [<expr ...> | -] | data <team> <pid> [<path> [<value ...> | -]] | enable <team> <pid|all> | disable <team> <pid|all> | effect <team> <pid> <add <name> <effect> [<field>=<value> ...] | remove <name> | list | clear>>`  
+  Passives every member of a team has (self = the member): add, remove, list, and their settings.
+- `!team set <team> <path> <value>`  
+  Set a value in a team's data (command points, morale).
 
 ## !template
 
@@ -1271,14 +1381,15 @@ The ground of each cell. A tile is that cell's own free-form data dict: set nest
 - `!tile copy <x1> <y1> <x2> <y2> [move] [map=<map>]`  
   Copy one cell's tile data — template link, glyph, block / opaque, hooks, every field — onto another cell, replacing what was there. `move` also clears the source.
 - `!tile def new <name> [key=value ...] | !tile def data <name> <path> <value> | !tile def glyph <name> <char|-> [<facing>] | !tile def sprite <name> <key|-> [<facing>] | !tile def color <name> <color|-> [ascii=<name>] | !tile def legend <name> <text ...> | !tile def layer <name> <n|-> | !tile def block <name> <<formula ...> | -> | !tile def opaque <name> <<formula ...> | -> | !tile def describe <name> [<text ...> | -] | !tile def unset_data <name> <path> | !tile def hook <name> <when> <formula> | !tile def remove_hook <name> <when> | !tile def remove <name> [confirm] | !tile def list | !tile def info <name> | !tile def copy <name> <new_name> | !tile def rename <name> <new_name> [templates=yes] | !tile def history <name> [<n>] | !tile def revert <name> [<n>] | !tile def tags <name> <tag ...> | !tile def looks <name> [<json> | -] | !tile def variants <name> [<sprite ...> | -] | !tile def effect <name> add <name> <effect> [<field>=<value> ...] | !tile def effect <name> remove <name> | !tile def effect <name> list | !tile def effect <name> clear | !tile def face <name> <dir|-> | !tile def reapply <name> [reset] [map=<map>] | !tile def grant <name> <status> [level=<n>] [linger=<n>] [<key>=<value> ...] | !tile def ungrant <name> <status> | !tile def grant_condition <name> [<formula ...> | -] | !tile def grant_bodies <name> <root|all|->`  
-  Manage reusable tile templates. A template defines a kind of ground (e.g. `lava`, `mud`, `stone_floor`) with default data fields and hook formulas. `glyph`, `color`, `sprite`, `legend`, `layer`, `block` (true, or a formula) and `opaque` set those fields of its data: `!tile def block wall true`. Place instances at coordinates with `!tile place`. Template data is deep-copied into each instance at placement (per-instance edits don't propagate), while template hooks are looked up live at fire time (template hook edits propagate to all placed instances); so are its `tags` (`tags <name> <tag ...>`, `-` clears), which a placed tile carries with its own `tags` data (tile_has_tag, tiles_with_tag). `face` sets the template's facing, copied into the tiles placed from it like its data (#257). `reapply` pushes the template's data to its placed tiles on every map (or map=): its keys overwrite theirs, their other keys stay; `reset` makes each tile's data a copy of the template's again. `rename` takes the placed tiles along. Deleting a template that still has placed instances requires the trailing `confirm` token and detaches them: they keep their data, lose the template's hooks, look and tags, and stop naming it (`!undo command` brings it back). Ground or object? See `!help tile`.
+  Manage reusable tile templates. A template defines a kind of ground (e.g. `lava`, `mud`, `stone_floor`) with default data fields and hook formulas. `glyph`, `color`, `sprite`, `legend`, `layer`, `block` (true, or a formula) and `opaque` set those fields of its data: `!tile def block wall true`; `new` takes them, and any other data, as `key=value` or `data={"cost": 2}`. Place instances at coordinates with `!tile place`. Template data is deep-copied into each instance at placement (per-instance edits don't propagate), while template hooks are looked up live at fire time (template hook edits propagate to all placed instances); so are its `tags` (`tags <name> <tag ...>`, `-` clears), which a placed tile carries with its own `tags` data (tile_has_tag, tiles_with_tag). `face` sets the template's facing, copied into the tiles placed from it like its data (#257). `reapply` pushes the template's data to its placed tiles on every map (or map=): its keys overwrite theirs, their other keys stay; `reset` makes each tile's data a copy of the template's again. `rename` takes the placed tiles along. Deleting a template that still has placed instances requires the trailing `confirm` token and detaches them: they keep their data, lose the template's hooks, look and tags, and stop naming it (`!undo command` brings it back). Ground or object? See `!help tile`.
 - `!tile effect <x> <y> add <name> <effect> [<field>=<value> ...] | !tile effect <x> <y> remove <name> | !tile effect <x> <y> hide <name> | !tile effect <x> <y> list | !tile effect <x> <y> clear [map=<map>]`  
   #624: the tile's own sprite effects in images (`!help effects`), merged with its template's by name: a record of the same name replaces the template's, `hide <name>` takes one of the template's away on this tile. `!tile def effect <template> ...` gives every tile of a template its effects. A condition reads with tile_x / tile_y bound and the tile's data as `data` (`data.lit`).
 - `!tile face <x> <y> <dir|cw|ccw|-> [map=<map>]`  
   Turn the tile at (x, y) to a direction, or one step with cw / ccw (diagonals need allow_diagonal_facing): its `facing` data. `-` drops it, so the tile faces up. A tile placed from a template copies the template's facing with its data. Most tiles never need one; it is for directional terrain (a conveyor, an arrow trap, a one-way door): tile_facing reads it, `glyphs.<facing>` / `sprites.<facing>` data draws it, block conditions compare it with move_dir, a rotated prefab stamp turns it.
 - `!tile face_area <x1> <y1> <x2> <y2> <dir|cw|ccw|-> [map=<map>]`  
   `!tile face` on every cell of a rectangle (a conveyor belt); cw / ccw turn each tile from its own facing, `-` drops their facings.
-- `!tile fill <<x> <y> | <x1> <y1> <x2> <y2> | <shape ...>> <path> <value> [map=<map>]`
+- `!tile fill <<x> <y> | <x1> <y1> <x2> <y2> | <shape ...>> <path> <value> [map=<map>]`  
+  Set one tile value on every cell of a cell, a rectangle or another shape.
 - `!tile fill_pattern <x> <y> <legend> <row> [<row> ...] [map=<map>]`  
   Paint a multi-row ASCII stencil with the top-left at (x, y). `legend` maps single characters to templates, comma-separated: `"#=wall,~=water"`. Each following row string places one template per character at (x + column, y + row). Characters NOT in the legend are skipped (left untouched) — conventionally '.' is used to punch holes. Example: `!tile fill_pattern 2 2 "#=wall,~=water" "##~" "#.~" "~~~"` paints a 3x3 block. All-or-nothing: every legend template must exist and every non-skip cell must be in-bounds before any tile is placed.
 - `!tile find <template> [map=<map>]`  
@@ -1293,7 +1404,8 @@ The ground of each cell. A tile is that cell's own free-form data dict: set nest
   Per-tile ad-hoc hook formulas (#598: `!tile hook <x> <y> <when> <formula>` sets one without `add`, `!tile hook <x> <y>` lists). The same `when` values as tile templates (on_enter / on_exit / on_stop, the time hooks, and on_expire when the tile's `expires_in` runs out, #117) — see `!tile def` for the firing-time semantics. Ad-hoc hooks override the template's hook for that one `when` if the tile was placed from a template; on instances without a template they ARE the only behavior. Reach for templates first when the same behavior recurs at multiple coordinates; reach for !tile hook when a single tile needs unique behavior.
 - `!tile info <x> <y> [full] [map=<map>]`  
   #526: describe one tile as players read it: tile_description_format over its name, description, tags and data (its template's, or the map's ground's, name and description under its own; the private paths and tile_description_hidden_data left out). `full` (hosts) shows its raw data as JSON.
-- `!tile line <x1> <y1> <x2> <y2> <path> <value> [map=<map>]`
+- `!tile line <x1> <y1> <x2> <y2> <path> <value> [map=<map>]`  
+  Set one tile value on every cell of a line.
 - `!tile list [map=<map>]`  
   List every tile that has data, one per line, with its top-level feature names. For the full nested data dump, use !tile info on a specific coordinate.
 - `!tile looks <x> <y> [<json> | -] [map=<map>]`  
@@ -1342,9 +1454,9 @@ See/advance/set/etc. turns
 
 ## !undo
 
-`!undo turn [N] [confirm|preview] [bindings=<keep|revert>] | !undo round [N] [confirm|preview] [bindings=<keep|revert>] | !undo command [N] [confirm|preview] [bindings=<keep|revert>] | !undo to round <X> [confirm|preview] [bindings=<keep|revert>]`
+`!undo turn [N] [confirm|preview] [bindings=<keep|revert>] [unit=<eid>] [here] | !undo round [N] [confirm|preview] [bindings=<keep|revert>] [unit=<eid>] [here] | !undo command [N] [confirm|preview] [bindings=<keep|revert>] [unit=<eid>] [here] | !undo to round <X> [confirm|preview] [bindings=<keep|revert>] [unit=<eid>] [here]`
 
-Shortcut for `!history undo ...`. Forwards every arg to the history undo subcommand — same scopes (turn/round/command/to round), same confirmation thresholds, same outputs; `preview` shows what the undo would change without doing it. Exists because `!history undo` is the most common destructive operation and typing it out four times in a row gets old. A bare `!undo` (#584) asks whether to undo the last command, naming it (Discord: Yes / No buttons; the CLI and GUI ask inline; elsewhere it names `!undo command 1`): there is no redo.
+Shortcut for `!history undo ...`. Forwards every arg to the history undo subcommand — same scopes (turn/round/command/to round), same confirmation thresholds, same outputs; `preview` shows what the undo would change without doing it. Exists because `!history undo` is the most common destructive operation and typing it out four times in a row gets old. A bare `!undo` (#584) asks whether to undo the last command, naming it (Discord: Yes / No buttons; the CLI and GUI ask inline; elsewhere it names `!undo command 1`). `!redo` takes an undo back. `unit=<eid>` (#413) brings back one unit as it was then and leaves the rest of the match as it is: its vars, statuses, passives and body parts, on the cell it had (the nearest free one with a ⚠️), or with `here` where it is now. No hooks fire. A unit that died since lives again, in its old groups. Its riders, zones, auras and schedules stay as they are. It is an undo step of its own: `!undo command 3 unit=gob`.
 
 ## !var
 
@@ -1358,21 +1470,30 @@ Shortcut for `!history undo ...`. Forwards every arg to the history undo subcomm
 
 Condition-watchers: edge-triggered triggers re-checked after every command. `add <name> "<condition>" "<effect>" [once | once_each] [each] [tag=<filter>]` — when the condition FORMULA goes false->true, the effect FORMULA runs (this = the acting unit). `each` reads it once per living unit (body parts too) with self = that unit and an edge per unit, so `"entity[self].hp < 10"` fires for each unit dropping below 10; `tag=` narrows the units (`tag="not part"`); a unit read for the first time is recorded without firing. `once` removes the watcher after it fires (for `each`, on the first unit); `once_each` lets each unit fire once. Units HOLD watchers too: a `watchers` dict (name -> {condition, effect, once}) in the unit's own vars, in an item under its watcher_sources roots, in a status it holds or in its team's data, read with self = the holder and `watcher_source` naming where it came from (`held <eid>` lists them). Systems hold watchers for new matches (`!system watch`). Also: remove &lt;name> / list / show &lt;name> / check (poll now). `disable <name|all>` keeps a watcher but stops reading it; `enable` arms it again from the condition's value then (one already true fires only after it turns false and true again); a held watcher takes `enabled: false` in its record (#55; formula watcher_enable). Per-match, serialized.
 
-- `!watch add <name> <condition> <effect> [once | once_each] [each] [tag=<filter>]`
-- `!watch check`
-- `!watch describe <name> [<text ...> | -]`
-- `!watch disable <name|all>`
+- `!watch add <name> <condition> <effect> [once | once_each] [each] [tag=<filter>]`  
+  Run an effect each time a condition turns true. `each` reads it once per unit, `once` stops after the first time, `once_each` after the first time for each unit.
+- `!watch check`  
+  Read the watchers now, as the end of every command does.
+- `!watch describe <name> [<text ...> | -]`  
+  Say in words what a watcher does; `-` clears it.
+- `!watch disable <name|all>`  
+  Keep a watcher without reading it.
 - `!watch edit <place ...>`  
   Open a stored text in an editor: `!edit watcher <place ...>` (`!help edit`).
-- `!watch enable <name|all>`
-- `!watch held <eid>`
+- `!watch enable <name|all>`  
+  Read a watcher again; a condition true by then waits until it has been false.
+- `!watch held <eid>`  
+  The watchers a unit carries: its own, its items', its statuses', its team's and groups'.
 - `!watch history <name> [<n>]`  
   The earlier versions of a watcher, newest first, each with the edit that replaced it, who made it and when; with a number, that version in full beside the definition as it stands. A command that changes or removes one keeps the version it replaced (an undo too), up to definition_history_limit.
-- `!watch list`
-- `!watch remove <name> [confirm]`
+- `!watch list`  
+  The watchers of this match.
+- `!watch remove <name> [confirm]`  
+  Delete a watcher.
 - `!watch revert <name> [<n>]`  
   Bring back an earlier version of a watcher (`!watch history <name>` numbers them; the newest one without a number), a removed one too. The version it replaces is kept in its place; an undo step.
-- `!watch show <name>`
+- `!watch show <name>`  
+  One watcher's condition and effect.
 
 ## !whoami
 
@@ -1390,7 +1511,7 @@ Named things on the map. A zone is a SET of cells plus a free-form data dict, op
 - `!zone action <name> list | !zone action <name> remove <action> | !zone action <name> reach <n|-> | !zone action <name> tags <<tag ...> | -> | !zone action <name> <action> <field> <value ...>`  
   #338: actions a zone grants the units in reach, as a seat grants its rider's (`!action <unit> <action>`): the zone's own here, its definition's (`!zone def action`) read live, the zone's own winning by name. `reach` is how many cells from the zone a unit may stand (Chebyshev from any body cell, 0 = inside it; default 1), an action's own `reach` field winning; `tags` reach every action it grants. In the body `source` is the zone's data (written through the zone store, its clamps applying), `source_zone` its name, and a `zone` target defaults to the zone. Each zone keeps the data its actions write (cooldowns, this_action) in its own data under `action_data.<action>`; a cooldown counts on the turns of the unit that used it. Two zones in reach offering one name: pick with `zone=<name>`. A unit is offered a zone's actions only while its team's view sees the zone. Formula fields (body, condition, ...) are taken whole.
 - `!zone add <name> <<x> <y> | <x1> <y1> <x2> <y2> | <shape ...>> [map=<map>]`  
-  Add a single cell to a zone, creating the zone if it doesn't exist yet. Off-grid coordinates are rejected. No-op (reported) if the cell is already in the zone. A shape (#594) adds its cells: A shape (#594) is `rect <x1> <y1> <x2> <y2>`, `burst <x> <y>|<eid> <r> [metric]` (or `burst from=<eid> <r>`: from the whole body), `cone <x> <y>|<eid> <dir> <length> [half_angle]`, `line <x1> <y1> <x2> <y2> [width=<n>]`, `connected <x> <y>|<eid>` (every cell reached from there through cells of the same tile template, or by `same=tag:<filter>` / `same=data:<path>`, or through what `los=<kind>` lets pass; `edge=yes` adds the cells around that stopped it), `spread <x> <y>|<eid> <n> [steps=<n>]` (the n nearest cells reached through open ground, `los=move` unless given) or `cells:` words, alone or put together from left to right: `burst 5 5 3 minus burst 5 5 1` (a ring), `<shape> plus <shape>`, `<shape> and <shape>` (what both cover); options `los` / `los=<kind>` (keep the cells a line of that kind reaches: sight, move, tag:&lt;filter>, when:&lt;expression> or a line_kinds name), `min_cover=<n|any>` (the cells the shape covers at least that much, area_cover_unit), `metric=`, `end=` / `origin=` (a cone).
+  Add a single cell to a zone, creating the zone if it doesn't exist yet. Off-grid coordinates are rejected. No-op (reported) if the cell is already in the zone. A shape (#594) adds its cells: A shape (#594) is `rect <x1> <y1> <x2> <y2>`, `burst <x> <y>|<eid> <r> [metric]` (or `burst from=<eid> <r>`: from the whole body), `cone <x> <y>|<eid> <dir> <length> [half_angle]`, `line <x1> <y1> <x2> <y2> [width=<n>]`, `bounce <x> <y>|<eid> <tx> <ty>|<eid> <length>` (a line that turns off what has `reflects: true`, `bounces=<n>` times (1); `edges=yes` the map's edge too, `bounce_all=yes` whatever stops it), `connected <x> <y>|<eid>` (every cell reached from there through cells of the same tile template, or by `same=tag:<filter>` / `same=data:<path>`, or through what `los=<kind>` lets pass; `edge=yes` adds the cells around that stopped it), `spread <x> <y>|<eid> <n> [steps=<n>]` (the n nearest cells reached through open ground, `los=move` unless given) or `cells:` words, alone or put together from left to right: `burst 5 5 3 minus burst 5 5 1` (a ring), `<shape> plus <shape>`, `<shape> and <shape>` (what both cover); options `los` / `los=<kind>` (keep the cells a line of that kind reaches: sight, move, tag:&lt;filter>, when:&lt;expression> or a line_kinds name), `min_cover=<n|any>` (the cells the shape covers at least that much, area_cover_unit), `metric=`, `end=` / `origin=` (a cone).
 - `!zone anchor <name> <eid> [radius] [metric] [los] [los=<kind>] [shape=<burst|cone>] [arc=<deg>] [toward=<front|back|left|right>]`  
   Bind the zone to a unit as an AURA: its cells become every cell within [radius] (default 0 = the body) of any cell the unit covers, by [metric] (square_radius, manhattan or euclidean), and follow the unit as it moves. `shape=cone` (#446) draws it as a cone from the unit's body toward `toward=` (front, back, left or right of its facing; default front), `arc=` degrees wide (default 90) with a round end at the radius, turning as the unit turns. `los` (sight) or `los=<kind>` (#479: move, tag:&lt;filter>, when:&lt;expression> or a line_kinds name) keeps only the cells a line of that kind reaches from the unit's body, redrawn when it moves or turns and after each command that changed the match (a door closed), up to the owner limit aura_line_checks. Redrawing fires no enter / exit hooks. Anchor loss follows the anchored_zone_on_anchor_loss rule.
 - `!zone cell <add <name> <x> <y> [map=<map>] | add <name> <shape ...> [map=<map>] | remove <name> <x> <y> | remove <name> <shape ...>>`  
@@ -1404,7 +1525,7 @@ Named things on the map. A zone is a SET of cells plus a free-form data dict, op
 - `!zone copy <name> [<new_name>] [<dx> <dy>] [map=<map>]`  
   Copy a zone with everything it holds: its cells (moved by (dx, dy), cells off the map dropped), data, hooks, look, tags, grants and its definition link. `map=` puts the copy on another map. Without a new name one is minted (`lava` -> `lava2`). An aura's copy is a plain zone on the cells it covers now: the anchor stays with the original.
 - `!zone def new <name> [key=value ...] | !zone def data <name> <path> <value> | !zone def describe <name> [<text ...> | -] | !zone def unset_data <name> <path> | !zone def hook <name> <when> <formula ...> | !zone def remove_hook <name> <when> | !zone def glyph <name> <char|-> [<facing>] | !zone def color <name> <color|-> [ascii=<name>] | !zone def sprite <name> <key|-> [<facing>] | !zone def face <name> <dir|-> | !zone def reapply <name> [reset] | !zone def shape <name> [<offsets-json> | <w>x<h> | -] | !zone def layer <name> <n|-> | !zone def block <name> <<formula ...> | -> | !zone def opaque <name> <<formula ...> | -> | !zone def looks <name> [<json> | -] | !zone def variants <name> [<sprite ...> | -] | !zone def draw <name> [fill | outline | -] | !zone def legend <name> <text ...> | !zone def tags <name> <tag ...> | !zone def clamp <name> <path> [max=N|varpath] [min=N|varpath] [mode=soft|hard] | !zone def clamp <name> remove <path> | !zone def clamp <name> list | !zone def action <name> list | !zone def action <name> remove <action> | !zone def action <name> reach <n|-> | !zone def action <name> tags <<tag ...> | -> | !zone def action <name> <action> <field> <value ...> | !zone def grant <name> <status> [level=<n>] [linger=<n>] [<key>=<value> ...] | !zone def ungrant <name> <status> | !zone def grant_condition <name> [<formula ...>] | !zone def grant_bodies <name> <root|all|-> | !zone def rename <name> <new_name> [templates=yes] | !zone def history <name> [<n>] | !zone def revert <name> [<n>] | !zone def copy <name> <new_name> | !zone def remove <name> [confirm] | !zone def list | !zone def info <name> | !zone def effect <name> add <name> <effect> [<field>=<value> ...] | !zone def effect <name> remove <name> | !zone def effect <name> list | !zone def effect <name> clear`  
-  Zone DEFINITIONS describe a kind of zone once (`poison_cloud`, `landmine`), the way a tile template describes a kind of ground. A zone placed with `!zone place <definition> <x> <y>` or made with `!zone new [<name>] def=<definition>` (or given one with `!zone setdef`) names its definition: the definition's hooks, glyph, colour, sprite, legend and tags apply LIVE (editing the definition changes every zone of it) wherever the zone doesn't set its own; its data is COPIED into the zone when the zone is made (a later data edit reaches only zones made afterwards), and its `block` / `opaque` data is read when the zone's data lacks them. Checks that care about the kind of zone read the tags or zone_def_of(zone); only "which zone" needs its name. `face` gives NEW zones of it a facing, copied like its data (and `glyph` / `sprite` take a facing for a per-facing look); `reapply` pushes its data and facing to its zones (its keys overwrite theirs, their other keys stay; `reset` makes their data a copy of it and their facing its). Deleting a definition zones use needs `confirm` and detaches them (they keep their own data and settings and stop naming it; `!undo command` brings it back). `rename` takes its zones along. A system holds definitions too (`!system zone`), copied into new matches; `!match sync zones` brings a live match up to date. `grant` / `ungrant` / `grant_condition` / `grant_bodies` give every zone of it status grants (`!help zone grant`), read live: a zone's own grant of a status replaces the definition's, its own condition and bodies setting win. `effect` gives every zone of it sprite effects (#624, `!help effects`), merged with a zone's own by name. Ground or object? See `!help tile`.
+  Zone DEFINITIONS describe a kind of zone once (`poison_cloud`, `landmine`), the way a tile template describes a kind of ground. `new` takes its fields and data as `key=value`, data also as `data={"dmg": 2}`. A zone placed with `!zone place <definition> <x> <y>` or made with `!zone new [<name>] def=<definition>` (or given one with `!zone setdef`) names its definition: the definition's hooks, glyph, colour, sprite, legend and tags apply LIVE (editing the definition changes every zone of it) wherever the zone doesn't set its own; its data is COPIED into the zone when the zone is made (a later data edit reaches only zones made afterwards), and its `block` / `opaque` data is read when the zone's data lacks them. Checks that care about the kind of zone read the tags or zone_def_of(zone); only "which zone" needs its name. `face` gives NEW zones of it a facing, copied like its data (and `glyph` / `sprite` take a facing for a per-facing look); `reapply` pushes its data and facing to its zones (its keys overwrite theirs, their other keys stay; `reset` makes their data a copy of it and their facing its). Deleting a definition zones use needs `confirm` and detaches them (they keep their own data and settings and stop naming it; `!undo command` brings it back). `rename` takes its zones along. A system holds definitions too (`!system zone`), copied into new matches; `!match sync zones` brings a live match up to date. `grant` / `ungrant` / `grant_condition` / `grant_bodies` give every zone of it status grants (`!help zone grant`), read live: a zone's own grant of a status replaces the definition's, its own condition and bodies setting win. `effect` gives every zone of it sprite effects (#624, `!help effects`), merged with a zone's own by name. Ground or object? See `!help tile`.
 - `!zone draw <name> [fill | outline | -]`  
   How the zone draws (#335): `fill` (default) shows it on every cell; `outline` only on its edge cells (those with a side neighbour outside the zone), so a large aura stays readable over the units inside. Images draw an outline's edge as a line in the zone's colour (width from zone_outline_width); the text map shows its glyph and colour on the edge cells. `!zone def draw` sets it for a definition's zones; `-` goes back to the definition's / fill.
 - `!zone effect <name> add <name> <effect> [<field>=<value> ...] | !zone effect <name> remove <name> | !zone effect <name> hide <name> | !zone effect <name> list | !zone effect <name> clear`  
@@ -1412,7 +1533,7 @@ Named things on the map. A zone is a SET of cells plus a free-form data dict, op
 - `!zone face <name> <dir|cw|ccw|->`  
   Turn a zone to a direction, or one step with cw / ccw (diagonals need allow_diagonal_facing); `-` drops its facing, so it faces up. A zone made from a definition copies the definition's facing. Read with zone_facing; picks the zone's per-facing glyph / sprite; turned by a rotated prefab stamp.
 - `!zone fill <name> <<x> <y> | <x1> <y1> <x2> <y2> | <shape ...>> [map=<map>]`  
-  Add every in-bounds cell of the rectangle spanned by the two corners (in any order) to a zone, creating it if needed, or a shape's cells (#594): A shape (#594) is `rect <x1> <y1> <x2> <y2>`, `burst <x> <y>|<eid> <r> [metric]` (or `burst from=<eid> <r>`: from the whole body), `cone <x> <y>|<eid> <dir> <length> [half_angle]`, `line <x1> <y1> <x2> <y2> [width=<n>]`, `connected <x> <y>|<eid>` (every cell reached from there through cells of the same tile template, or by `same=tag:<filter>` / `same=data:<path>`, or through what `los=<kind>` lets pass; `edge=yes` adds the cells around that stopped it), `spread <x> <y>|<eid> <n> [steps=<n>]` (the n nearest cells reached through open ground, `los=move` unless given) or `cells:` words, alone or put together from left to right: `burst 5 5 3 minus burst 5 5 1` (a ring), `<shape> plus <shape>`, `<shape> and <shape>` (what both cover); options `los` / `los=<kind>` (keep the cells a line of that kind reaches: sight, move, tag:&lt;filter>, when:&lt;expression> or a line_kinds name), `min_cover=<n|any>` (the cells the shape covers at least that much, area_cover_unit), `metric=`, `end=` / `origin=` (a cone). Combine with `!zone cell remove` to carve out holes.
+  Add every in-bounds cell of the rectangle spanned by the two corners (in any order) to a zone, creating it if needed, or a shape's cells (#594): A shape (#594) is `rect <x1> <y1> <x2> <y2>`, `burst <x> <y>|<eid> <r> [metric]` (or `burst from=<eid> <r>`: from the whole body), `cone <x> <y>|<eid> <dir> <length> [half_angle]`, `line <x1> <y1> <x2> <y2> [width=<n>]`, `bounce <x> <y>|<eid> <tx> <ty>|<eid> <length>` (a line that turns off what has `reflects: true`, `bounces=<n>` times (1); `edges=yes` the map's edge too, `bounce_all=yes` whatever stops it), `connected <x> <y>|<eid>` (every cell reached from there through cells of the same tile template, or by `same=tag:<filter>` / `same=data:<path>`, or through what `los=<kind>` lets pass; `edge=yes` adds the cells around that stopped it), `spread <x> <y>|<eid> <n> [steps=<n>]` (the n nearest cells reached through open ground, `los=move` unless given) or `cells:` words, alone or put together from left to right: `burst 5 5 3 minus burst 5 5 1` (a ring), `<shape> plus <shape>`, `<shape> and <shape>` (what both cover); options `los` / `los=<kind>` (keep the cells a line of that kind reaches: sight, move, tag:&lt;filter>, when:&lt;expression> or a line_kinds name), `min_cover=<n|any>` (the cells the shape covers at least that much, area_cover_unit), `metric=`, `end=` / `origin=` (a cone). Combine with `!zone cell remove` to carve out holes.
 - `!zone glyph <name> <char|-> [<facing>]`  
   Set the zone's single-character map glyph (shown in !map on every zone cell that has no tile glyph or entity on top), or pass `-` / `none` to clear it. Zones draw under tiles unless `!zone layer` puts them higher. With a facing, the glyph shown while the zone faces that way (`glyphs.<facing>`, before the plain glyph).
 - `!zone grant <name> <status> [level=<n>] [linger=<n>] [<key>=<value> ...]`  

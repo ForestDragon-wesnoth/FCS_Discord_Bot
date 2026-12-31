@@ -1,7 +1,7 @@
 <!-- Written by tools/make_reference.py from the bot's own help texts. Edit those, then run the script. -->
 # Gamerules
 
-480 rules, as `!help rule <rule>` describes them. `!system set <system> <rule> <value>` changes one for a game system.
+481 rules, as `!help rule <rule>` describes them. `!system set <system> <rule> <value>` changes one for a game system.
 
 ### action_actor_gone_message_format
 
@@ -1067,9 +1067,9 @@ A child system merges its entries over its parent's.
 ### event_log_retention
 
 Allowed: int, 0 or more (-1 = unlimited)  
-Default: `200`
+Default: `2000`
 
-Cap on the number of event-log entries kept. When the log exceeds this, the oldest entries are dropped. Default 200. -1 = unlimited (memory grows with the match); 0 = nothing new is recorded. A lowered cap drops the older entries when the next one is recorded.
+Cap on the number of event-log entries kept. When the log exceeds this, the oldest entries are dropped. Default 2000. -1 = unlimited (memory grows with the match); 0 = nothing new is recorded. A lowered cap drops the older entries when the next one is recorded. A formula asking events() or event_count() for a time the log no longer reaches gets a ⚠️.
 
 ### event_recursion_limit
 
@@ -2270,6 +2270,13 @@ Allowed: enum: affected, all, none
 Default: `'all'`
 
 What a unit is offered while the acting unit's side (its body team) can't see it (fog, a visibility condition, a hidden seat): a reaction answers in the open, so offering one can give the unit away. all (default): every reaction it would be offered in plain sight. affected: only reactions to actions that directly affect it (its bystander, `reacts_on: any`, reactions wait until it is seen). none: no reaction while unseen. A unit's own `__reactions_while_hidden` var overrides it (`!react set <unit> hidden=<mode>`). A teamless actor sees every unit here.
+
+### redo_steps
+
+Allowed: int, 0-100  
+Default: `10`
+
+How many undos (and `!history restore`s) in a row `!redo` can take back; 0 = none. Each keeps the match as it was before it with the autosaves it dropped, on disk too, until something changes the match (or a storage limit needs the room).
 
 ### reminder_message_format
 

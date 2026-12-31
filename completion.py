@@ -115,6 +115,8 @@ def _bare(word: str, in_group: bool) -> tuple:
                      or word in _KIND_SLOTS
                      or not re.fullmatch(r"[A-Za-z_][\w:-]*", word)):
         return ("slot", word)          # `=n`, `+n`: a value, not a word
+    if word == "N":
+        return ("slot", "n")            # `[N]`: how many
     if ":" in word:
         # `group:NAME`: the literal part, continued by the name.
         return ("lit", word.split(":", 1)[0].lower() + ":")
@@ -181,6 +183,8 @@ def _parse_seq(text: str, in_group: bool) -> tuple:
 # matched (an action like `promote`, a kind like `tiles`); no placeholder is
 # named this.
 _LAST_LIT = " lit"
+# The binding of a form whose repeated slot (`<text ...>`) got no word yet.
+_NO_WORDS = " empty"
 
 
 def _lead(node: tuple) -> tuple:
@@ -245,7 +249,7 @@ class _Walk:
             k(i, binds)
             self.visit(node[1], i, binds, k)
         elif kind == "star":
-            k(i, binds)
+            k(i, binds if i < n else {**binds, _NO_WORDS: ""})
             self.visit(node[1], i, binds,
                        lambda e, b2: e > i and self.visit(node, e, b2, k))
         elif kind == "keys":
@@ -763,9 +767,9 @@ def _slot_names(slot: str, root: str, sub: Optional[str],
             return by_name(mgr.system_library(s, "tag_vocabulary")) if s else []
         return _declared_tags(mgr, ctx)
     if slot == "function":
-        from formula import function_reference
         own = (set(m.formula_functions) if m is not None else set())
-        return by_name(set(function_reference()) | own)
+        return by_name(set(formula.function_reference()) | own
+                       | set(formula.DATA_FORMS))
     if slot == "team":
         return _teams(mgr, ctx)
     if slot == "player":
@@ -947,7 +951,7 @@ def _named_slot(slot: str, root: str, sub: Optional[str],
         return by_name(m.zone_definitions) if m is not None else []
     if slot == "shape":
         # #594: the shape words; a shape's own numbers are free
-        return ["burst", "cells:", "cone", "connected", "line", "rect",
+        return ["bounce", "burst", "cells:", "cone", "connected", "line", "rect",
                 "spread"]
     if slot in ("holder", "dest_eid"):
         return _entity_ids(mgr, ctx)
@@ -1107,6 +1111,7 @@ _SHAPE_OPTIONS_OF = {
              "min_cover="),
     "line": ("width=", "los", "los=", "min_cover="),
     "rect": ("min_cover=",),
+    "bounce": ("bounces=", "edges=", "bounce_all=", "los", "los="),
     "connected": ("same=", "edge=", "los", "los="),
     "spread": ("same=", "steps=", "los", "los="),
 }
@@ -1127,21 +1132,31 @@ def _shape_words(args: List[str], word: str) -> Optional[List[str]]:
         _SHAPE_OPTIONS_OF.get(args[at].lower(), ("cells:",)))
     if word.lower().startswith("same="):
         out += ["same=template", "same=tag:", "same=data:"]
-    elif word.lower().startswith("edge="):
-        out += ["edge=yes"]
+    elif word.lower().startswith(("edge=", "edges=", "bounce_all=")):
+        out += [word.lower().split("=", 1)[0] + "=yes"]
     return out
 
 
-def slots_after(root: str, words: List[str]) -> Set[str]:
-    """The placeholders of `root`'s usage forms that the next word after
-    `words` may fill."""
+def slots_after(root: str, words: List[str]
+                ) -> Tuple[Set[str], Set[str], bool]:
+    """What may follow `words` in `root`'s usage forms: (the placeholders
+    that go on with the words they have, `<text ...>` after `the gate`; the
+    ones the next word would begin; whether a form is complete as it
+    stands). The value of a `<field> <value ...>` (settings, no sentence) is
+    named `field value`."""
     gram = _grammar(root)
     if gram is None:
-        return set()
+        return set(), set(), False
     walk = _Walk(_alias_words(root, [w for w in words
                                      if not _OPTION_WORD.match(w)]))
-    walk.visit(gram, 0, {}, lambda i, b: None)
-    return {node[1] for node, _binds in walk.expect if node[0] == "slot"}
+    ends: List[bool] = []
+    walk.visit(gram, 0, {}, lambda i, b: ends.append(
+        i == len(walk.words) and _NO_WORDS not in b))
+    slots = [(node[1], binds) for node, binds in walk.expect
+             if node[0] == "slot"]
+    return ({"field value" if s == "value" and "field" in b else s
+             for s, b in slots if s in b},
+            {s for s, b in slots if s not in b}, any(ends))
 
 
 def _inner_words(root: str, words: List[str]) -> Optional[List[str]]:
@@ -1259,10 +1274,25 @@ def _command_candidates(words: List[str], word: str, mgr, ctx) -> List[str]:
     else:
         # An option whose values are fixed words (`follow=team|off|default`,
         # `save_entities_inside=<on|off>`): the words its usage names.
+        # One that names a unit (`from=<eid>`): the units, and the dead ones
+        # an undo can bring back.
         key = word.split("=", 1)[0].lower()
         if key in walk.keys:
             out |= {f"{key}={v}" for v in _option_words(root, key)}
+            if _option_names_unit(root, sub, key):
+                out |= {f"{key}={v}" for v in _entity_ids(mgr, ctx) + (
+                    _corpse_ids(mgr, ctx) if root in ("undo", "history")
+                    else [])}
     return by_name(out)
+
+
+def _option_names_unit(root: str, sub: Optional[str], key: str) -> bool:
+    """Whether a `key=<eid>` / `key=<unit>` option of the command (its
+    subcommand's usage, else the root's) takes a unit."""
+    meta = registry._help.get(root) or {}
+    text = ((meta.get("subs") or {}).get(sub or "") or meta).get("usage") or ""
+    return re.search(r"(?<![\w.])" + re.escape(key) + r"=<(eid|unit)>",
+                     text) is not None
 
 
 def _option_words(root: str, key: str) -> List[str]:
@@ -1346,7 +1376,9 @@ def _complete(text: str, mgr, ctx) -> Tuple[int, List[str]]:
         logic.CURRENT_WORKSPACE.reset(t2)
         logic.VAR_READER.reset(t1)
     low = word.lower()
-    return start, [c for c in cands if c.lower().startswith(low)]
+    # A name of several words (a player's, a save's) is typed in quotes.
+    return start, [f'"{c}"' if " " in c and c[:1] != '"' else c
+                   for c in cands if c.lower().startswith(low)]
 
 
 # ---- formulas (#194) --------------------------------------------------------
@@ -1355,7 +1387,8 @@ def _complete(text: str, mgr, ctx) -> Tuple[int, List[str]]:
 # `until=` / `tally=` option, a formula rule's value) and inside an
 # unclosed `$(` anywhere, Tab completes the formula under the cursor:
 # built-in functions and the match's `!func`s, unit ids after `entity[`,
-# that unit's vars after `entity[x].`, match vars after `match.`, keyword
+# that unit's vars after `entity[x].`, match vars after `match.`, the
+# names and paths of `zone[...]`, `team[...]`, ... (#373, #488), keyword
 # names inside a call's parentheses, and the names the slot's hook binds.
 _FORMULA_SLOTS = frozenset({"formula", "expr", "expression", "body",
                             "condition", "effect"})
@@ -1562,6 +1595,77 @@ def _call_keywords(fname: str) -> List[str]:
                   and n not in ("cover_default", "body", "body_rect"))
 
 
+_STORE_OPEN = re.compile(r"(?<![\w.\]])({})\[\s*([\w-]*)$".format(
+    "|".join(formula.STORE_FORMS)))
+_STORE_PATH = re.compile(
+    r"(?<![\w.\]])({})\[\s*([\w-]+)\s*\]\.([\w.]*)$".format(
+        "|".join(formula.STORE_FORMS)))
+_RULE_PATH = re.compile(r"(?<![\w.\]])rule\.(\w*)$")
+
+
+def _status_paths(m, eid: Optional[str], ctx, frag: str) -> List[str]:
+    """`status[<unit>].` paths: the statuses the view sees on the unit and
+    the defined ones, then a status's fields."""
+    tree: Dict[str, Any] = {}
+    for name, d in m.status_definitions.items():
+        data = d.get("data") if isinstance(d, dict) else None
+        tree[name] = {"level": 1, "duration": 1,
+                      **(data if isinstance(data, dict) else {})}
+    if eid is not None:
+        held = m.presented_statuses(m.entities[eid], _view(m, ctx))
+        for name, inst in held.items():
+            tree[name] = {**tree.get(name, {}),
+                          **(inst if isinstance(inst, dict) else {})}
+    return _var_paths(tree, frag)
+
+
+def _store_candidates(code: str, m, mgr, ctx
+                      ) -> Optional[Tuple[int, List[str]]]:
+    """Completion inside `zone[`, after `zone[lava].` and after `rule.`:
+    the names and paths the caller may read, as `!ent var_add` and
+    `!status` complete them. None elsewhere."""
+    mt = _RULE_PATH.search(code)
+    if mt:
+        frag = mt.group(1)
+        s = mgr.systems.get(m.system_name) if m is not None else None
+        return len(frag), [r for r in _rule_names(mgr, s)
+                           if r.startswith(frag)]
+    mt = _STORE_OPEN.search(code)
+    if mt:
+        kind, frag = mt.groups()
+        if m is None:
+            return len(frag), []
+        names = {"zone": lambda: _zones(m, ctx),
+                 "team": lambda: ["self"] + _teams(mgr, ctx),
+                 "map": lambda: ["self"] + _map_names(m, ctx),
+                 "group": lambda: _group_names(m, ctx),
+                 "player": lambda: _players(mgr, m, ctx),
+                 "status": lambda: ["self"] + _entity_ids(mgr, ctx),
+                 "tile": lambda: ["self"] + _entity_ids(mgr, ctx),
+                 "corpse": lambda: _corpse_ids(mgr, ctx)}[kind]()
+        return len(frag), [f"{n if n.isidentifier() else repr(n)}]."
+                           for n in names if n.startswith(frag)]
+    mt = _STORE_PATH.search(code)
+    if mt is None:
+        return None
+    kind, name, frag = mt.groups()
+    if m is None:
+        return len(frag), []
+    from vtt_commands import _var_reader
+    reader = _var_reader(ctx, mgr, mgr.active_by_channel.get(
+        getattr(ctx, "channel_key", None)))
+    if kind == "status":
+        paths = _status_paths(m, name if name in _entity_ids(mgr, ctx)
+                              else None, ctx, frag)
+    elif kind == "corpse":
+        paths = _var_paths(_corpse_vars(mgr, ctx, name), frag)
+    elif kind == "tile":
+        paths = []
+    else:
+        paths = _store_paths(m, ctx, (kind, name), reader, frag)
+    return len(frag), [p for p in paths if p.startswith(frag)]
+
+
 def _formula_candidates(ftext: str, mgr, ctx, hooks: Set[str],
                         params: List[str], safe_only: bool
                         ) -> Tuple[int, List[str]]:
@@ -1595,6 +1699,9 @@ def _formula_candidates(ftext: str, mgr, ctx, hooks: Set[str],
             return len(frag), []
         return len(frag), [p for p in _var_paths(m.vars, frag)
                            if p.startswith(frag)]
+    got = _store_candidates(code, m, mgr, ctx)
+    if got is not None:
+        return got
     mt = _FORMULA_IDENT.search(code)
     frag = mt.group(0) if mt else ""
     if frag and code[:len(code) - len(frag)].endswith("."):
@@ -1606,6 +1713,7 @@ def _formula_candidates(ftext: str, mgr, ctx, hooks: Set[str],
         funcs |= set(m.formula_functions)
     names |= {f"{f}(" for f in funcs}
     names |= {"entity[", "match."} if not safe_only else {"entity["}
+    names |= {f"{k}[" for k in formula.STORE_FORMS} | {"rule."}
     names |= set(formula._ENTITY_TOKEN_NAMES) | set(formula.ALWAYS_BOUND)
     names |= {"true", "false", "none"} | set(params)
     for kind in hooks:
@@ -1628,6 +1736,10 @@ def _formula_complete(text: str, body: str, mgr, ctx
             n, cands = _formula_candidates(inside[d:], mgr, ctx, set(), [],
                                            True)
             return len(text) - n, cands
+        root, _sp, tail = body.partition(" ")
+        bare = _formula_tail(root.lower(), tail)
+        if bare is not None and not re.match(r"\w+=[\"']", bare[1]):
+            return len(text), []         # a text inside an unquoted formula
         slot = _formula_slot(body[:q - 1], mgr, ctx)
         if slot is not None:
             mode, hooks, params = slot

@@ -18,7 +18,8 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 import vtt_commands                                         # noqa: E402
-from formula import function_reference                      # noqa: E402
+from formula import (                                       # noqa: E402
+    DATA_FORMS, data_form_note, function_reference)
 from logic import DEFAULT_SYSTEM_SETTINGS, RULES_REGISTRY   # noqa: E402
 
 PAGES_DIR = os.path.join(ROOT, "docs", "help")
@@ -104,7 +105,13 @@ def functions_page() -> str:
     ref = function_reference()
     out = [MADE_BY, "# Formula functions", "",
            f"{len(ref)} functions, as `!help function <name>` describes "
-           f"them.", ""]
+           f"them.", "",
+           "## Reading and writing data", "",
+           "These need no function (`!help function zone` shows one).", "",
+           _md(data_form_note("zone")), ""]
+    for form, text in DATA_FORMS.values():
+        out += [f"### {_code(form)}", "", _md(text), ""]
+    out += ["## Functions", ""]
     for name in sorted(ref, key=str.lower):
         out += [f"### {name}", "", _code(ref[name]["signature"]), "",
                 f"*{_plain(vtt_commands.function_notes(ref[name]))}.*  "

@@ -151,7 +151,9 @@ channel), `data/errors.json`
   of failing every commit; `commit_all` saves each server on its own.
 - **A disk that refuses or a stop halfway** (pass 61): a commit that fails
   partway marks the files it was writing (`Storage._unsure`), which the
-  next commit writes again even when their text looks unchanged; a file
+  next commit writes again even when their text looks unchanged (one
+  nothing needs any more goes: a first `players.json` or
+  `definitions.json`, pass 77); a file
   that can't be deleted is tried again (`_undeleted`, `_retry_removals`),
   since a removed match's file would bring the match back; a journal
   append cut short makes its segment be written anew before anything is

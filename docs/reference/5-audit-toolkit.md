@@ -277,6 +277,19 @@ descriptions (pass numbers point at `docs/audit_history.md`):
 - **Twice, and in the other order** (76): each setter typed a second time
   (nothing may change), and each neighbouring pair of a definition command
   and another swapped: differences left are what is copied when it is placed.
+- **One change to every line** (77): the suite with ` # why` typed behind
+  each command, its words in capitals, its options moved, each reply compared
+  with the plain run (a reason stored as part of 830 values).
+- **Lint at every scenario's end** (77): `!system lint` over every system the
+  scenario leaves; a ❌ on a formula the scenario ran without trouble is a
+  false finding.
+- **Random menus, answered three ways** (77): random `ChoiceNeeded`s of many
+  and split; the example must be a valid answer, and a pick written as text,
+  as JSON and read back must be the same.
+- **What the last PRs added and no scenario runs** (77): the coverage of the
+  next entry cut to the lines `git diff -U0 <base>` calls new, grouped by
+  function, each driven by hand (Tab over player data had never run). Take
+  it again after an edit: it compares line numbers.
 - **What no scenario runs** (63; 73 with Python 3.12's `sys.monitoring`,
   which costs little): the code blocks the suite never enters
   (`sys.settrace` per line, grouped by function), read and then driven with

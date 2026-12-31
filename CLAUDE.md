@@ -676,7 +676,8 @@ back, load the schema with `ToolSearch` before calling
   `auto_approve`, `post_scene_image`, `show_scene_view`, `set_autoupdate`,
   `set_roster_autoupdate`, `offer_resume`, `offer_confirm`, `prompt_choice`,
   `offer_choice` / `offer_actions` (#633), `offer_editor` (`!edit`, #735),
-  `post_picture` (`!sprite show`, #698),
+  `post_picture` (`!sprite show`, #698), `post_text_file` (a long text asked
+  for whole, `!system info <system> full`, §7.15),
   `retire_server_boards`, `post_to_channel` (a post to another channel of
   the server: a reaction window, §7.23), `send_approval` (a request with
   its buttons, `channel_key=` in the GM channel, §7.14), `in_channel` (this
@@ -712,7 +713,7 @@ back, load the schema with `ToolSearch` before calling
 - **`docs/help/`**: the reference pages `tools/make_reference.py` writes
   (§2); never edited by hand.
 - **`docs/reference/`**: how each subsystem works, one file per section (§7).
-- **`docs/audit_history.md`**: the narratives of audit passes 2-76 — what was
+- **`docs/audit_history.md`**: the narratives of audit passes 2-77 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
   an area again.
 - **`docs/multi_map_design.md`**: the agreed design for multiple maps per

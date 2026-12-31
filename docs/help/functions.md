@@ -1,7 +1,59 @@
 <!-- Written by tools/make_reference.py from the bot's own help texts. Edit those, then run the script. -->
 # Formula functions
 
-500 functions, as `!help function <name>` describes them.
+505 functions, as `!help function <name>` describes them.
+
+## Reading and writing data
+
+These need no function (`!help function zone` shows one).
+
+Reads and writes (a write isn't allowed in `$()`). A plain word in the brackets is the name itself, unless a local of the formula has that name; a name with other characters goes in quotes. A formula with a local called `zone` keeps its local.
+
+### `entity[<unit>].<path>`
+
+a unit's var: `entity[self].hp -= 3`, `entity[orc].bag[0].name`. In the brackets a unit's id, a token (`self`, `this`, `target`, ...) or a local holding an id; `x`, `y`, `name` and `map` read where it stands and what it is called. With a default: `var_get(eid, 'path', 0)`.
+
+### `match.<path>`
+
+a match var (`!match var`): `match.weather = 'rain'`. With a default: `match_var_get('path', 0)`.
+
+### `zone[<zone>].<path>`
+
+a zone's data: `zone[lava].heat -= 1`, `zone[zone_name].armed = False`. With a default: `zone_get('lava', 'heat', 0)`.
+
+### `team[<team>].<path>`
+
+a team's data: `team[red].gold += 5`; `team[self].gold` is that of the unit's team. With a default: `team_get('red', 'gold', 0)`.
+
+### `map[<map>].<path>`
+
+a map's vars: `map[deck].alarm = True`; `map[self].alarm` are those of the map the unit stands on. With a default: `map_var_get('alarm', 0, map='deck')`.
+
+### `tile[<x>, <y>].<path>`
+
+a cell's tile data: `tile[3, 4].oil = True`, `tile[3, 4, deck].oil` on another map, `tile[target].oil` for a cell held in a local or an action's target, `tile[self].oil` for the cell a unit stands on. With a default: `tile_get(3, 4, 'oil', 0)`.
+
+### `group[<group>].<path>`
+
+a unit group's data: `group[wolves].morale -= 1`. With a default: `var_get('group:wolves', 'morale', 0)`.
+
+### `player[<name>].<path>`
+
+a player's data (`!player`): `player[ana].luck += 1`. With a default: `var_get('player:ana', 'luck', 0)`.
+
+### `status[<unit>].<status>.<field>`
+
+a field of a status the unit has: `status[self].burn.level -= 1`; `status[self].burn` reads the whole status. status_apply and status_remove give and take one. With a default: `status_get(self, 'burn', 'level', 0)`.
+
+### `corpse[<id>].<path>`
+
+a var of a dead unit's corpse: `corpse[gob].gold = 0`. With a default: `corpse_var('gob', 'gold', 0)`.
+
+### `rule.<name>`
+
+a gamerule or a rule of your own (`!system rule`), read only: `rule.crit_range`. With its name in a local: `rule_get(name)`.
+
+## Functions
 
 ### abs
 
@@ -269,6 +321,13 @@ the cell n steps from (x, y) in a direction (up, down, left, right, up_left, up_
 *reads the match; usable in $(); loopable (`for x in ...`).*  
 every cell that can be reached from (x, y) going from a cell to the four beside it (#690), nearest first: a lake, a room, a patch. same='template' (the default without los=) goes on through cells of the same tile template, same='tag:&lt;filter>' through cells whose tile has the tags, same='data:&lt;path>' through cells whose tile data is the same there. los= (as in cells_in_burst: 'sight', 'move', 'tag:...', 'when:...', a line_kinds name) goes through what a line of that kind crosses, for caster=; edge=True adds the cells around it that stopped it (a room's walls). x may be a unit's id (y left out): from its whole body. Loopable.
 
+### cells_in_bounce
+
+`cells_in_bounce(x, y, tx, ty, length, bounces=1, los='sight', edges=False, bounce_all=False, caster=None, map=None)`
+
+*reads the match; usable in $(); loopable (`for x in ...`).*  
+the cells of a line from (x, y) towards (tx, ty) that goes on for `length` cells and turns off mirrors (#665), in order, its start first: a laser, a ricochet. What has `reflects: true` turns it like a mirror, up to `bounces` times: a tile or its template, a zone or its definition, a living unit; edges=True adds the map's edge, bounce_all=True everything that stops the line. Any other cell that stops a line of kind los= (as in cells_in_burst) ends it. The mirrors it meets and the cell that ends it are listed too, and a cell it crosses twice twice (`unique(...)`). What stands on the start cell, and the unit caster= names, never turns it. The units it meets: `entities_in_cells(cells_in_bounce(...))`. Loopable.
+
 ### cells_in_burst
 
 `cells_in_burst(x, y, r, mode=None, map=None)`
@@ -310,6 +369,13 @@ the cells of a found in every other list, in a's order, each once (a blast clipp
 
 *a pure helper (no match needed); usable in $(); loopable (`for x in ...`).*  
 the cells of a found in none of the others, in a's order, each once. A minimum-range weapon is cells_minus( cells_in_burst(x, y, 5), cells_in_burst(x, y, 1)).
+
+### cells_moved
+
+`cells_moved(eid, kinds=None)`
+
+*reads the match; usable in $().*  
+how many cells unit `eid` walked since its own latest turn began (#397), a diagonal step one cell: every step it took, so a way around a corner counts whole. `kinds` names other ways to move (one, or a list): `walk` (the default), `push`, `pull`, `carried` (on a mount or a vehicle), and the jumps `tp`, `swap`, `mount`, `dismount`, which count the distance (default_distance_metric), and `map` (one); `all` counts every kind. A driver's own walk moves its vehicle: the vehicle walked, the driver was `carried`. A body part reads its body's. "+1 damage per cell charged": `damage += min(5, cells_moved(self))`.
 
 ### cells_spread
 
@@ -642,10 +708,10 @@ disembark a rider to (x,y) or the nearest free cell, off its vehicle or off the 
 
 ### distance
 
-`distance(x1, y1, x2, y2, mode="square_radius_distance")`
+`distance(a, b, mode="square_radius_distance") / distance(x1, y1, x2, y2, mode="square_radius_distance")`
 
-*a pure helper (no match needed); usable in $().*  
-how far apart two map cells are under the chosen distance metric. Modes: square_radius_distance Chebyshev / "king's move" distance — max(|dx|, |dy|). Diagonal counts as one step, matching how !ent move treats diagonal directions when they're enabled. Returns int. (Default — most common in tile-based RPGs for spell range etc.) manhattan_distance Taxicab — |dx| + |dy|. Diagonals cost 2 steps. Use this for systems that forbid diagonal movement entirely. Returns int. euclidean_distance Straight-line — sqrt(dx^2 + dy^2), assuming each cell is 1x1. Returns float. alternating 5-10-5 (#641): every second diagonal step costs 2, max + min // 2. Returns int. Alias "5-10-5". Short aliases: "square_radius", "manhattan", "euclidean". Without a mode, the default_distance_metric rule. Entity collisions are NOT considered — this is geometric distance between two points, not pathfinding cost. A wall, another entity, or off-map blockers between (x1,y1) and (x2,y2) don't change the result. For "shortest traversable path" you'd want a separate pathfind function (not in this engine yet). Coordinates may be ints or floats; the four args must be numeric. For entity-to-entity distance just pass entity[A].x, entity[A].y, entity[B].x, entity[B].y.
+*reads the match; usable in $().*  
+how far apart two ends are. An end is a unit or a cell ([x, y], a location target). To a unit it is the way to its nearest cell, as entity_distance measures: 0 for overlapping bodies, 1 for adjacent ones whatever their size, none for ends on different maps. Between four numbers (`entity[a].x, entity[a].y, ...`) it is the way between those two cells. Modes: square_radius_distance Chebyshev / "king's move" distance — max(|dx|, |dy|). Diagonal counts as one step, matching how !ent move treats diagonal directions when they're enabled. Returns int. (Default — most common in tile-based RPGs for spell range etc.) manhattan_distance Taxicab — |dx| + |dy|. Diagonals cost 2 steps. Use this for systems that forbid diagonal movement entirely. Returns int. euclidean_distance Straight-line — sqrt(dx^2 + dy^2), assuming each cell is 1x1. Returns float. alternating 5-10-5 (#641): every second diagonal step costs 2, max + min // 2. Returns int. Alias "5-10-5". Short aliases: "square_radius", "manhattan", "euclidean". Without a mode, the default_distance_metric rule. Walls and units in between don't count: `find_path` is the way a unit can walk.
 
 ### drop
 
@@ -815,6 +881,13 @@ zone names the entity currently stands in (sorted; loopable); tag= / definition=
 *changes the match (not allowed in $() arguments).*  
 run a formula kept in data and return its value. Formulas stand in a container's `formulas` dict; the path leaves that word out: eval_at('hero', 'equipped.sword.to_hit', target='gob') runs hero.equipped.sword.formulas.to_hit. `owner` is a unit, a store (`zone:<name>`, `team:<t>`, `group:<name>`, `map:<name>`, `player:<name>`, `match`), or `source` / `this_action` in an action; 'status:burn.tick_damage' names a status the unit holds. Inside it `self` is that unit (the caller's for a store or a source), `source` the container, and each named argument its value. An entry is a text, which takes any argument, or {"params": "target, bonus=0", "body": "..."}. With default=, a missing formula gives that value.
 
+### event_count
+
+`event_count(type=None, since='round', unit=None, team=None, by=None, by_team=None)`
+
+*reads the match; usable in $().*  
+how many events the event log recorded (#663), narrowed as events() is. A death counts from its own on_death hooks on, so first blood is `event_count('death', 'ever') == 1` there; "an ally died this round" is `event_count('death', 'round', team=entity[self].team) > 0`, a kill streak `event_count('death', 'own_turn', by=self)`.
+
 ### event_get
 
 `event_get(key, default=None)`
@@ -828,6 +901,13 @@ a value from the payload of the event currently being handled (the innermost emi
 
 *reads the match; usable in $().*  
 True iff the current event's payload has `key`. False outside any event.
+
+### events
+
+`events(type=None, since='round', unit=None, team=None, by=None, by_team=None)`
+
+*reads the match; usable in $(); loopable (`for x in ...`).*  
+what the event log (`!log`) recorded (#663), oldest first, as a list of dicts: type, round, turn (turns_elapsed), unit, name, team (who it happened to), by, by_name, by_team (who did it: the attacker, the giver, the killer, an action's user, a status's source), player (who typed the command) and the type's own fields: amount, source, taken, lost and surplus of a damage or healing entry, cause, x and y of a death, status, var / old / new / change, from_x .. to_y of a move, action, action_path and target, message. `type` is one event type, a list, or None for all; `since` is `own_turn` (since the latest turn of `self` began), `turn`, `round` (refused under ATB), `ever`, or a turn number. `unit`, `team`, `by` and `by_team` narrow it, each one or a list; a team is the one the unit was on at that moment, `''` for none. Damage blue dealt this turn: `sum(map_with(events('damage', 'turn', by_team='blue'), lambda e: e['amount']))`. It knows what the rules event_log_enabled, event_log_events and event_log_retention keep: a type switched off is an error, and a log that no longer reaches back that far gives a ⚠️.
 
 ### exists
 
@@ -2049,10 +2129,10 @@ the match's current round number (1-based; starts at 1, increments each time tur
 
 ### rule_eval
 
-`rule_eval(name, **args)`
+`rule_eval(name, *values, **args)`
 
 *changes the match (not allowed in $() arguments).*  
-run a custom rule of type `formula` (`!system rule new <system> <name> formula params=...`) and return its value: rule_eval('storm_damage', target='gob'). `self` stays the caller's; each named argument is its value inside.
+run a custom rule of type `formula` (`!system rule new <system> <name> formula params=...`) and return its value: rule_eval('storm_damage', target='gob'), or the values in the order of the rule's params: rule_eval('storm_damage', 'gob'). `self` stays the caller's; each argument is its value inside.
 
 ### rule_get
 
@@ -2963,6 +3043,13 @@ the 0-based position of the acting entity within the current round's turn order 
 
 *changes the match (not allowed in $() arguments).*  
 end the battle's turns, as `!turn reset` (#632): the turn under way ends (its turn-end effects unless quiet=True), who acted this round, queued extra turns, the side state and an end_turn() request are cleared, and the match idles (no turn current, every unit may act) until the next `!turn next` opens a new round; the round number keeps counting. Fires the `turns_reset` event. Refused while a reaction window is open. Returns True.
+
+### turn_start_cell
+
+`turn_start_cell(eid)`
+
+*reads the match; usable in $().*  
+the cell [x, y] unit `eid` stood on as its own latest turn began (#397; before its first turn: where it came onto the board), [x, y, map] when it is on another map now, None when that map is gone. A body part reads its body's. The straight way it came: `distance(turn_start_cell(self), self)`, 0 when it ends where it began.
 
 ### turns_elapsed
 

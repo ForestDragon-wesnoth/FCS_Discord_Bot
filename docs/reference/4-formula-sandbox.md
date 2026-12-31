@@ -43,6 +43,27 @@ the core forms; the engine's helper names are `_ENGINE_HELPER_NAMES`):
   `this_action` reads the held value (`__stored(source)`, marked by
   `_read_stored`), without what an effect on the action changes there
   (#702, §7.6).
+- **Brackets for the other stores** (#373, #488, user design,
+  1870-1874): `zone[lava].heat`, `team[red].gold`, `map[deck].alarm`,
+  `tile[3, 4].oil` (`tile[3, 4, deck]`), `group[wolves].morale`,
+  `player[ana].luck`, `status[ox].burn.level`, `corpse[gob].gold`, read
+  and written like `entity[x].path` (`op=`, an index after the path), and
+  `rule.<name>` to read. `STORE_FORMS` lists them, `DATA_FORMS` is their
+  help entry (`!help function zone`, the functions page). `mark_stores`
+  sets `node.fcs_store` on the brackets before the sugar runs, unless the
+  formula has a local, a parameter or a loop variable of that word (it
+  wins, user call; every compile path hands `_refuse_engine_names` its
+  bound names, so an `eval_at` argument wins too). A bare word in the
+  brackets is the name, unless it is such a local. `visit_Attribute` /
+  `visit_Assign` compile them to `__store_read` / `__store_write` /
+  `__rule`, which call the store's own functions (`zone_get`, `team_set`,
+  `status_set`, ...), so clamps, privacy, warnings, hooks and undo are
+  theirs. A read of something missing is refused (user call), with the read
+  that takes a default (`_store_error`, `_missing_store_hint`). A write to a
+  zone, group or corpse that isn't there is refused (`zone_set` makes the
+  zone). A unit token in `team[...]` / `map[...]` is its team, its map; a
+  unit in `tile[...]` is the cell it is anchored on. A function or binding
+  can't take one of the words (`_check_func_refs`, at import).
 - f"..." (#352) becomes `__fstr(...)` with `__fval(value, spec)` per
   field: the spec is fmt()'s `_FMT_SPEC` (alignment, sign, width up to 3
   digits, precision up to 2, a type; user call: number and alignment
@@ -102,7 +123,8 @@ an inline `else`; `_TYPED_SIGNS`: `≥`, `×`, `−`, `²`), in a program's
 assignments too, and a call with the wrong arguments names its call form
 (`_runtime_msg` / `_call_form`; 1623-1624), as does the refusal of an
 argument of the wrong kind (`_BAD_ARG_RE`: its `name(...)` becomes the
-form). Two units given to a cell function (`_UNITS_FORM`) and an empty id
+form). A store read as a unit (`entity[team:red]`, a bare `team:red`) is
+answered with its bracket form (1842). Two units given to a cell function (`_UNITS_FORM`) and an empty id
 used as a unit (`_no_unit_hint`: cell_entity() gives '' when nobody is
 there) name the fix (1690). A function that doesn't exist is answered from
 `_FUNC_REFS` (the names people try, `apply_status`, `neighbors`, `random`,

@@ -42,11 +42,17 @@ def words_of(where: str) -> List[str]:
 def _names(piece: str, words: List[str]) -> bool:
     """Whether the typed `piece` names one of a label's words: the word
     itself, or the last steps of its path; a piece of several steps may
-    name several words (`hero.slash`)."""
+    name several words (`hero.slash`), as the warnings write a var's place
+    (`hero.actions.slash.body`, an action's label naming no `body`)."""
     if any(w == piece or w.endswith("." + piece) for w in words):
         return True
+    head, dot, last = piece.rpartition(".")
+    if dot and last == "body" and "action" in words and _names(head, words):
+        return True
     steps = piece.split(".")
-    return len(steps) > 1 and all(s and _names(s, words) for s in steps)
+    return any(_names(".".join(steps[:i]), words)
+               and _names(".".join(steps[i:]), words)
+               for i in range(1, len(steps))) if all(steps) else False
 
 
 def _kind_first(typed: List[str]) -> List[str]:

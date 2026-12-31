@@ -277,11 +277,16 @@ class DiscordCtxWrapper:
     def _cut_file(self, text: str, name: str):
         """(a discord.File of `text`, "") for a cut reply or command
         (cut_output_attachment, W14), else (None, why not: "" when the
-        rule is off). The file lives on Discord only; it is counted against
-        the server's storage limit when posted, and must fit the upload
-        size Discord allows in this server."""
+        rule is off)."""
         if not bool(self._rule_value("cut_output_attachment", True)):
             return None, ""
+        return self._text_file(text, name)
+
+    def _text_file(self, text: str, name: str):
+        """(a discord.File of `text`, "") or (None, why not). The file lives
+        on Discord only; it is counted against the server's storage limit
+        when posted, and must fit the upload size Discord allows in this
+        server."""
         import io
         from storage import storage_of, fmt_bytes
         data = re.sub(r"\x1b\[[0-9;]*m", "", text).encode("utf-8")
@@ -547,6 +552,19 @@ class DiscordCtxWrapper:
         self._output.append(text)
         await self._post(text, file=discord.File(
             buf, filename=f"{name}.png", description=f"Picture {name}"))
+
+    async def post_text_file(self, head: str, name: str, text: str) -> None:
+        """`!system info <system> full`: a long text as an attached file,
+        one message of command_message_cap's."""
+        file, why = self._text_file(text, name)
+        if file is None:
+            return await self.send(vtt_commands.Refusal(f"❌{why}"))
+        self._output.append(f"{head}\n{text}")
+        if self._sent >= self._reply_cap("command_message_cap", 20):
+            self._dropped += 1
+            return
+        self._sent += 1
+        await self._post(f"{head}.", file=file)
 
     def in_channel(self, channel_key: str):
         """This caller's adapter on another channel of the server (#708: an

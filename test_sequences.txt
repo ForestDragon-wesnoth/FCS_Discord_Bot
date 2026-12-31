@@ -17813,7 +17813,7 @@ SCENARIO 655 — !system set refuses out-of-range numbers for bounded rules
 ?? ❌ Setting 'event_log_retention' must be at least 0 (or -1 for unlimited), got -2.
 !system set default summon_event_limit 0
 ?? summon_event_limit = 0
-!system rules
+!system rules full
 ?? (type: int, 0-100; default: 60)
 ?? (type: int, 1-1000; default: 500)
 !system set default max_grid_dimension 500
@@ -17828,7 +17828,7 @@ to stall the bot for every server (formula_cell_limit, max_grid_dimension,
 the macro and recursion limits, ...) have a ceiling the bot owner sets with
 `!owner ceiling`; `max_grid_dimension` no longer takes -1. An opacity
 outside 0-100 is refused at set time. A limit whose 0 has a meaning
-(summon_event_limit 0 = no summons) still takes 0. `!system rules` shows
+(summon_event_limit 0 = no summons) still takes 0. `!system rules full` shows
 each bounded rule's range.
 
 
@@ -21384,7 +21384,7 @@ SCENARIO 743 — Var-name rules: only plain var names; undo preview after a rena
 !undo command 2 confirm
 !assert "entity[a].health == 20 and not var_has('a', 'hp')"
 !help status maxlevel
-?? From `!help status`: Status DEFINITIONS
+?? The highest level it can reach
 !help ent transfer
 ?? the unit LEAVES this match
 
@@ -21397,9 +21397,7 @@ dotted hp_var killed the unit on its next hit. After hp_var becomes
 `health`, the undo preview compares against the state the restore will
 really make: the restored snapshot moves to the current names, so the
 preview shows only the hp change (19 -> 20), not a `health` / `hp` swap.
-A subcommand registered without its own description shows its command's
-text in `!help <cmd> <sub>`; `!ent copy` / `transfer` and `!match win` /
-`outcome` have their own.
+Every subcommand has a description of its own in `!help <cmd> <sub>`.
 
 SCENARIO 744 — Dice tables and bands refuse what they can't read
 ----------------------------------------------------------------------
@@ -67688,7 +67686,7 @@ HARNESS-ALLOWS-ERRORS
 !eval "has_los('hero', 'ogre')"
 ?? `has_los_corners(a, b)`
 !eval "distance('hero', 'ogre')"
-?? `entity_distance(a, b)`
+?? `3`
 !eval "entity[cell_entity(9, 9)].hp"
 ?? 💡 The value is empty
 !eval "status_counter_add('ogre', 'burn', 'duration', -1)"
@@ -71631,6 +71629,8 @@ SCENARIO 1795 — Custom gamerules: a system's own rules, checked like the engin
 !system rule edit default storm_strength max=10
 ?? sets `storm_strength` to `12`, which the rule wouldn't take any more
 !system rules default
+?? the rules it changes >> Custom rules of `default` >> `storm_strength`
+!system rules default full
 ?? Custom rules of `default` >> `storm_strength` >> The engine's rules
 !system unset default storm_strength
 !assert "rule_get('storm_strength') == 5"
@@ -73930,3 +73930,1379 @@ them, a wipe of everything takes them and its undo brings them back. Clamps
 and stored formulas belong to matches and systems, so player data refuses
 both. A file the start can't read is set aside, and its dated copies stay for
 the bot owner to put back.
+
+SCENARIO 1842 — Player data in a renamed var's formulas, and stores read as units
+--------------------------------------------------------------------------------
+!match new f1842 Stores 8 6
+!match use f1842
+!player new Bram
+!player set Bram luck 2
+!ent add ox Ox 10 2 2 3 team=red footprint_w=2 footprint_h=2
+!ent set_var ox luck 1
+!team set red luck 9
+!func def cheer who "var_add('player:Bram', 'luck', 1) + var_get('team:red', 'luck') + entity[who].luck"
+!var rename luck fortune
+!func info cheer
+?? var_add('player:Bram', 'luck', 1) >> var_get('team:red', 'luck') >> entity[who].fortune
+!eval cheer('ox')
+?? = `13`
+!eval entity[team:red].luck
+?? `team:red` is a store: `team[red].<path>` reads it
+!eval entity['team:red'].luck
+?? `team:red` is a store
+!eval team:red
+?? `team:red` is a store
+
+Expected: HARNESS-ALLOWS-ERRORS. `!var rename` renames a var on the units: a
+path read from a team's or a player's data keeps its name (a player's was
+rewritten too, and the formula then counted somewhere else). A store written
+where a unit belongs is refused with the form that reads it.
+
+
+SCENARIO 1843 — Answers to choose_many / choose_split: every written form
+-------------------------------------------------------------------------
+!match new f1843 Answers 10 8
+!match use f1843
+!ent add drake Drake 30 2 2 3 footprint_w=2 footprint_h=2
+!ent add ox Ox 20 5 5 3
+!ent add imp Imp 20 7 5 3
+!ent set_var drake actions.breath {"target":"none","body":"for u in choose_many('Who burns?', ['ox', 'imp', 'drake'], 2):\n    deal_damage(u, 3)"}
+!ent set_var drake actions.volley {"target":"none","body":"shots = choose_split('Five bolts', ['ox', 'imp'], 5)\nfor u in each(shots):\n    deal_damage(u, get(shots, u, 0))"}
+!ent set_var drake actions.brew {"target":"none","body":"say(len(choose_many('Brew', ['fire', 'ice'], 3, repeat=true)))"}
+!action drake breath
+?? pick 2
+?choose cancel
+!action drake breath answer=["ox","imp"]
+!assert "entity[ox].hp == 17 and entity[imp].hp == 17"
+!action drake volley answer={"ox":4,"imp":1}
+!assert "entity[ox].hp == 13 and entity[imp].hp == 16"
+!action drake volley answer=ox:2,imp:3,
+!assert "entity[ox].hp == 11 and entity[imp].hp == 13"
+!action drake brew answer=fire:2,ice
+?? 3
+!action drake breath ox imp
+?? answer=
+!assert "entity[ox].hp == 11 and entity[imp].hp == 13"
+
+Expected: HARNESS-ALLOWS-ERRORS. A `for` loop runs straight over what
+choose_many() and choose_split() return. An answer to several picks may be a
+list with commas, a JSON list or object, and `fire:2` where a pick may repeat;
+a comma left at the end changes nothing. Picks typed as targets are refused
+with `answer=` named, and nothing happens.
+
+
+SCENARIO 1844 — A name nothing sets in an action's formula is warned about
+-------------------------------------------------------------------------
+!match new f1844 Typos 10 8
+!match use f1844
+!ent add ox Ox 20 2 2 3 footprint_w=2 footprint_h=2
+!ent set_var ox actions.gore {"target":"entity","body":"deal_damage(targt, 3)"}
+?? reads `targt`, a name nothing sets >> 'target'
+!ent set_var ox actions.gore.body "deal_damage(target, 3)"
+?! a name nothing sets
+!ent set_var ox actions.charge {"target":"none","prepare":"far = 2\nhit = far * 2","body":"say(far, hit)"}
+?! a name nothing sets
+!zone new pool
+!zone action pool drink body "heal(slf, 3)"
+?? reads `slf`, a name nothing sets
+!status def drunk
+!status action drunk sing body "say(sng)"
+?? reads `sng`, a name nothing sets
+!ent set_var ox actions.pick {"target":"none","body":"say(choose_many('Which', ['a','b'], coun=1))"}
+?? coun
+!match new f1844b Clean 6 6
+!match use f1844b
+!ent add ox Ox 20 2 2 3
+!ent set_var ox actions.charge {"target":"none"}
+!ent set_var ox actions.charge.prepare "base = 2\nfar = base * 2"
+!ent set_var ox actions.charge.body "say(base, far)"
+!system lint
+?! base
+?! far
+
+Expected: HARNESS-ALLOWS-ERRORS. A body or condition reading a name that
+neither the engine nor the action's prepare sets fails when it runs, so the
+write says so, for a unit's, a zone's and a status's action. A `prepare` of
+two lines typed in chat counts as one: the lint took its names for unknown.
+
+
+SCENARIO 1845 — The words people type for removing and making, deeper in a command
+---------------------------------------------------------------------------------
+!match new f1845 Words 12 8
+!match use f1845
+!ent add ox Ox 20 2 2 3 footprint_w=2 footprint_h=2
+!part add ox horn Horn 5
+!ent group new pack
+!ent group add pack ox
+!ent group del pack
+?? Deleted group `pack`
+!zone new pool
+!zone action pool add drink body "say('gulp')"
+!zone action pool list
+?? `drink`
+?! `add`
+!zone action pool del drink
+?? no longer grants `drink`
+!zone action pool drop body "say('splash')"
+!zone action pool list
+?? `drop`
+!map void add 12 8
+!map void del 12 8
+?? made cells again
+!defvar map add fog_level 2
+!defvar map delete fog_level
+?? Removed default map var `fog_level`
+!status def burn
+!status passive burn add p on_turn_start "say('hot')"
+!status passive burn rm p
+?? Removed passive `p`
+!team passive add red p on_turn_start "say('red')"
+!team passive drop red p
+?? Removed team passive `p`
+!template save ox bull
+!template arg bull add lvl default=1
+!template arg bull del lvl
+?? removed arg `lvl`
+!ent set_var ox actions.hop {"target":"none","body":"say(choose('Where', ['left', 'right']))"}
+!action answer=right ox hop
+?? right
+!ent add imp Imp 20 6 6 3
+!ent damage from=ox imp 3
+!assert "entity[imp].hp == 17"
+!undo to 7
+?? round 7
+
+Expected: HARNESS-ALLOWS-ERRORS. `del` / `delete` / `drop` / `rm` remove a
+thing at every depth of a command, and `add` / `new` before an action's name
+makes that action (it made one called `add`). An action may still be called
+`drop`: with a field behind it the word is the name. Options typed before the
+unit move behind it, and `!undo to <n>` names a round.
+
+SCENARIO 1846 — Reasons after whole values, on table rolls and on notes
+-----------------------------------------------------------------------
+!match new f1846 Why 10 8
+!match use f1846
+!team set red gold 5 # the mill paid
+?? red`.gold = 5
+?! mill
+!assert "var_get('team:red', 'gold') == 5"
+!zone new pool
+!zone set pool depth 3 # rain
+!assert "zone_get('pool', 'depth') == 3"
+!table def loot "gold|gem"
+!roll loot # what the chest holds
+?? what the chest holds
+!match win red # they held the bridge
+?? they held the bridge
+?! # they
+!match win clear
+!team set red motto "one # two"
+!assert "var_get('team:red', 'motto') == 'one # two'"
+!as restart
+!assert "var_get('team:red', 'gold') == 5"
+
+Expected: HARNESS-ALLOWS-ERRORS. ` # ` after a whole value (a number, one
+word, a quoted text, a JSON value) starts the reason; it was stored as a part
+of the value. `#` inside quotes stays text. A table roll and a win print the
+reason.
+
+
+SCENARIO 1847 — Units named in a scroll, a selector and a share; tag: in filters
+--------------------------------------------------------------------------------
+!match new f1847 Names 14 8
+!match use f1847
+!ent add drake Drake 30 2 2 3 team=red footprint_w=2 footprint_h=2
+!part add drake jaw Jaw 6
+!ent add ox Ox 20 6 4 3 team=red
+!ent add imp Imp 20 9 6 3 team=blue
+!ent group new pack
+!ent group add pack ox drake
+!map shift right 1 carry=group:pack
+?? Carried along >> `drake` >> `ox`
+!assert "entity[drake].x == 3 and entity[ox].x == 7 and entity[imp].x == 9"
+!map shift left 1 carry=group:pack,imp
+!assert "entity[drake].x == 2 and entity[imp].x == 8"
+!map shift left 1 carry=ox,ghost
+?? 'ghost' not found
+!assert "entity[ox].x == 6"
+!find team:red
+?? A var is compared: `team=red`
+!find staus:burn
+?? Did you mean `status:burn`
+!ent set_var drake mana 7
+!ent share drake ox mana
+?? The var comes first: `!ent share mana drake ox`
+!ent share mana drake ox
+!assert "entity[ox].mana == 7"
+!ent set_var ox actions.stab {"target":"none","tags":["melee"],"body":"say('stab')"}
+!passive add ox cheer on_action_used "say('well struck')" condition="tags_match(action_tags, 'tag:melee')"
+!action ox stab
+?? well struck
+
+Expected: HARNESS-ALLOWS-ERRORS. `carry=` takes units and groups with commas
+or a selector (a group was refused); a 2x2 body goes with its group, part and
+all. A selector written `team:red` names the form that works. `tag:melee`, the
+selectors' spelling, matches the tag `melee` in every tag filter.
+
+
+SCENARIO 1848 — Custom rules: mistyped options, finding them, values by position
+--------------------------------------------------------------------------------
+!match new f1848 Rules 8 6
+!match use f1848
+!system rule new default heat int default=3 mni=0
+?? `mni=0` isn't an option of a rule
+!system rule new default heat int default=3 desc=how hot the day is
+!system rule new default scorch formula params=target,bonus=0 default="entity[target].hp - bonus"
+!ent add ox Ox 20 2 2 3 footprint_w=2 footprint_h=2
+!eval rule_eval('scorch', 'ox', 4)
+?? 16
+!eval rule_eval('heat')
+?? its type is int: read it with rule_get('heat')
+!help heat
+?? custom rule of `default`
+!help find hot
+?? **Gamerules** >> `heat` >> `autosave_command_retention_max`
+!system set default heta 5
+?? heat
+!system set default heat 5
+!system rule remove default heat
+?? The value set for it went too: `5` on `default`
+!help entity_distance
+?? entity_distance(
+!help on_death
+?? a hook >> `killer`
+!system data set default armor.plate {"slash": 5, "stab": 2}
+!system data show default
+?? `armor.plate.slash` = `5`
+
+Expected: HARNESS-ALLOWS-ERRORS. A mistyped option of a number rule is named
+(it read as part of the default). `!help find` lists words that begin with
+what was typed before the ones that hold it further in ("hot" in "snapshot").
+`!help <name>` finds a rule or a function without the word before it, and a
+deleted rule's reply says which set values went with it.
+
+
+SCENARIO 1849 — Tab inside a formula's texts, player data and names of two words
+--------------------------------------------------------------------------------
+!match new f1849 Tabs 10 8
+!match use f1849
+!player new Bram
+!player set Bram bag.gold 3
+!player set Bram luck 2
+!player new Ana Lee
+!ent add ox Ox 20 2 2 3 footprint_w=2 footprint_h=2 team=red
+!ent group new pack
+!ent group set pack ammo 6
+?tab "!player get Bram "
+?? bag. >> luck
+?tab "!player get Bram bag."
+?? bag.gold
+?tab "!player get An"
+?? "Ana Lee"
+?tab "!player list b"
+?? bag.
+?tab "!ent group get pack "
+?? ammo
+?tab "!eval var_get('group:pack', 'a"
+?? (none)
+?tab "!eval var_get('group:pack', 'ammo') + entity[ox].h"
+?? hp
+?tab "!system rule "
+?? edit >> list >> new >> remove >> rename >> show
+?! del
+
+Expected: Tab completes player data, a group's data and definitions' names; a
+name of two words is offered in its quotes. Inside a text of a formula typed
+without quotes nothing is offered (function names were). The five spellings of
+`remove` stand once in a usage.
+
+
+SCENARIO 1850 — A part's hp typed twice, and a teleport to another map
+----------------------------------------------------------------------
+!match new f1850 Parts 10 8
+!match use f1850
+!ent add drake Drake 30 2 2 3 footprint_w=2 footprint_h=2
+!part add drake jaw Jaw 10 hp=7
+?? `hp` is given twice
+!assert "not exists('jaw')"
+!part add drake jaw Jaw 10 max_hp=12
+?? (10/12 hp)
+!map new cave 8 6
+!ent tp drake 3 3 map=cave
+!assert "map_of('drake') == 'cave' and entity[drake].x == 3"
+!macro set two "say one" "say two"
+!macro run two
+?? one >> two
+!roll odds
+?! 💥
+
+Expected: HARNESS-ALLOWS-ERRORS. A part's hp written both as the number in its
+place and as `hp=` is refused; the reply shows the hp the part has. `!ent tp`
+takes `map=` as its help says. Quoted lines side by side are a macro's lines.
+
+
+SCENARIO 1851 — distance() between units measures their bodies, to a cell and by keyword too
+--------------------------------------------------------------------------------------------
+!match new db Db 12 10
+!match use db
+!ent add hero Hero 20 2 2 5 team=red
+!ent add ogre Ogre 20 5 4 4 team=blue footprint_w=2 footprint_h=2
+!ent add cart Cart 20 9 8 3 team=blue
+!part add cart wheel Wheel 5 dx=1 dy=0
+!eval "distance('hero', 'ogre')"
+?? `3`
+!assert "distance('hero', 'ogre') == entity_distance('hero', 'ogre') and distance(2, 2, 5, 4) == 3"
+!assert "distance('ogre', 'hero', 'manhattan') == entity_distance('ogre', 'hero', 'manhattan')"
+!assert "distance('ogre', 'hero', mode='manhattan') == 5 and distance(a='ogre', b='hero') == 3"
+!assert "distance('hero', [6, 5]) == 4 and distance('ogre', [7, 5]) == 1 and distance([7, 5], 'ogre') == 1"
+!assert "distance('ogre', 8, 5) == 2 and distance(8, 5, 'ogre') == 2 and distance('ogre', [6, 5]) == 0"
+!assert "distance('hero', 'wheel') == entity_distance('hero', 'wheel') and distance('ogre', 'cart') == 3"
+!map new cellar 5 5
+!ent add rat Rat 3 1 1 1 map=cellar
+!assert "distance('hero', 'rat') == None and entity_distance('hero', 'rat') == None"
+!eval "distance('hero', 'nobody')"
+?? nobody
+!eval "distance('hero', 3)"
+?? ❌
+!eval "distance('hero')"
+?? ❌
+!eval "distance('hero', 'ogre', 'manhatan')"
+?? manhatan
+!eval "distance('hero', 'ogre', 'manhattan', 4)"
+?? distance(a, b, mode)
+!help function distance
+?? distance(a, b, mode= >> An end is a unit or a cell
+
+Expected: a unit's distance is from its nearest cell, as entity_distance gives
+it: the ogre covers (5,4)-(6,5), so (7,5) is 1 away. Units on two maps have no
+distance (None).
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1852 — An action's range written with distance(self, target)
+---------------------------------------------------------------------
+!match new dr Dr 12 10
+!match use dr
+!ent add hero Hero 20 2 2 5 team=red
+!ent add wyrm Wyrm 30 5 2 4 team=blue footprint_w=3 footprint_h=2
+!ent add imp Imp 6 9 2 3 team=blue
+!ent set_var hero actions.spear {"target":"entity","target_condition":"distance(self, target) <= 3","body":"deal_damage(target, 4)"}
+!action hero spear wyrm
+!assert "entity[wyrm].hp == 26"
+!action hero spear imp
+?? ❌
+!assert "entity[imp].hp == 6"
+!passive add imp wary on_turn_start "entity[self].safe = distance(self, 'hero')" condition="distance(self, 'hero') > 3"
+!turn set imp
+!turn next
+!turn next
+!turn next
+!assert "entity[imp].safe == 7"
+!ent tp wyrm 6 2
+!action hero spear wyrm
+?? ❌
+
+Expected: the reach is measured to the wyrm's nearest cell, 3 away at (5,2)
+and 4 away once it stands at (6,2).
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1853 — !system info and !system rules: what a system changes, or every rule with full
+----------------------------------------------------------------------------------------------
+!system rules
+?? **default** — the rules it changes >> (none) >> engine rules read their defaults >> `!system rules default full`
+?! fog_opacity
+!system new night parent=default
+!system set default fog_opacity 80
+!system set night fog_los true
+!system rule new night heat int default=5 max=9 desc=how hot it is
+!system status def night burn data={"dmg":1}
+!system rules night
+?? Rules set by this system >> `fog_los` = True (default: False) — Whether the auto-fog >> Rules inherited from `default` >> `fog_opacity` = 80 (default: 60) >> Custom rules of `night` >> `heat` = `5`
+?! hp_var
+!system info night
+?? what it changes >> Inherits from: `default` >> `fog_los` = True >> **Libraries:** >> status_definitions: 1 (1 set here) >> `!system info night full`
+?! Engine defaults
+!system info night full
+?? System `night`, every rule with its description >> `fog_opacity` = 80 >> **Engine defaults:** >> `hp_var` = 'hp' >> (type: str; default: 'hp')
+!system rules night full
+?? `fog_opacity` >> (type: int, 0-100; default: 60) — set to 80 by `default` >> `hp_var`
+!system rules full
+?? Every rule, as system `default` reads it >> default: 60) — set to 80 here
+?! `heat`
+!system rules night all
+?? ❌ Unexpected `all` — usage: `!system rules [<system>] [full]`
+!system info night fulll
+?? ❌ Unexpected `fulll`
+!system rules nosuch
+?? ❌ GameSystem 'nosuch' not found
+!system unset default fog_opacity
+!system rules night
+?! fog_opacity
+?tab "!system info night "
+?? full
+?tab "!system rules "
+?? full >> night
+!system remove night
+
+Expected: without `full` a reply holds only what the system, or a system it
+inherits from, changes. `full` is one text file on Discord and a window in the
+GUI; a surface without either prints it.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1854 — A status made with data={...}: the object is its default data
+-----------------------------------------------------------------------------
+!match new sd Sd 8 6
+!match use sd
+!ent add bob Bob 20 2 2 2 footprint_w=2
+!status def burn data={"dmg":3,"code":"5","from":["fire","oil"]} duration_mode=auto stack=refresh rank=2
+?? default data.dmg = 3 >> default data.code = '5' >> default data.from = ['fire', 'oil'] >> default data.rank = 2
+!status tick burn "deal_damage(self, status_get(self, 'burn', 'dmg'))"
+!status apply bob burn 2
+!assert "status_get('bob', 'burn', 'dmg') == 3 and status_get('bob', 'burn', 'code') == '5' and status_get('bob', 'burn', 'rank') == 2"
+!turn next
+!turn next
+!assert "entity[bob].hp == 17"
+!status def chill data.dmg=1 data.on.hit="a b"
+?? default data.dmg = 1 >> default data.on.hit = 'a b'
+!status def plain data={}
+?? Defined status `plain`
+?! default data
+!status def roll data={"dmg":"$(1 + 2)"}
+?? default data.dmg = 3
+!status def bad data=5
+?? ❌ `data=` takes the definition's data whole, as a JSON object >> Not `5`
+!status def bad data={dmg:1}
+?? ❌ That is no valid JSON >> typed as it is: `{"dmg": 1}`
+!status def bad data={"dmg":1,"":2}
+?? ❌ >> None of the pairs were written
+!status info bad
+?? ❌
+!status data chill data {"inner":1}
+?? `chill` default data.data = {'inner': 1}
+!undo command 1
+!batch status def one data={"a":1} ; status def two data={"b":"2"}
+?? `one` default data.a = 1 >> `two` default data.b = '2'
+
+Expected: each entry is the status's own data, with the type it has in the
+JSON; the path `data` written out by `!status data` stays a path.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1855 — data={...} on a tile template, a zone definition and a system's definitions
+-------------------------------------------------------------------------------------------
+!match new td Td 8 6
+!match use td
+!ent add ox Ox 10 1 2 2 footprint_w=2 footprint_h=2
+!tile def new bog data={"cost":2,"glyph":"b","block":false} color=green
+?? template `bog`.cost = 2 >> template `bog`.glyph = 'b' >> color = `green`
+!tile place bog 3 3
+!assert "tile_get(3, 3, 'cost') == 2 and tile_get(3, 3, 'data', None) == None"
+!tile def new odd data={"facing":"nowhere","cost":1}
+?? ❌ `facing` must be a direction >> None of the pairs were written
+!tile def info odd
+?? ❌ template `odd` not found
+!zone def new fog data={"dmg":2,"kinds":{"wet":true}} glyph=~
+?? zone definition `fog`.dmg = 2 >> zone definition `fog`.kinds = {'wet': True}
+!zone place fog 2 2
+!assert "zone_get(zones_at(2, 2)[0], 'dmg') == 2 and zone_get(zones_at(2, 2)[0], 'kinds.wet')"
+!system status def default burn data={"dmg":4}
+?? `burn` default data.dmg = 4
+!system tile new default lava data={"heat":9}
+?? tile template `lava`.heat = 9
+!system zone new default smoke data={"thick":1}
+?? zone definition `smoke`.thick = 1
+!match new td2 Td2 8 6
+!match use td2
+!ent add bob Bob 9 1 1 1
+!status apply bob burn 2
+!tile place lava 2 2
+!assert "status_get('bob', 'burn', 'dmg') == 4 and tile_get(2, 2, 'heat') == 9"
+
+Expected: the four commands that make a definition read `data={...}` alike.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1856 — !redo takes an undo back, until something changes the match (#66)
+---------------------------------------------------------------------------------
+!match new rd Rd 8 6
+!match use rd
+!redo
+?? ❌ Nothing to redo: `!redo` takes back an undo (or a `!history restore`)
+!ent add gob Goblin 20 2 2 5
+!ent add ox Ox 30 5 2 4 footprint_w=2 footprint_h=2
+!part add ox horn Horn 6 6
+!ent damage gob 3
+!ent tp ox 5 4
+!ent damage horn 2
+!undo command 3
+!assert "entity[gob].hp == 20 and entity[ox].y == 2 and entity[horn].hp == 6 and entity[horn].y == 2"
+!history list
+?? - Redo: 1 undo(s) `!redo` can take back
+!redo preview
+?? 🔍 **Redo preview** >> `gob`: >> vars.hp: 20 -> 17 >> position: (5,2) -> (5,4)
+!assert "entity[gob].hp == 20"
+!redo
+?? Took back the undo of 3 command(s): the match is as it was before
+!assert "entity[gob].hp == 17 and entity[ox].y == 4 and entity[horn].hp == 4 and entity[horn].y == 4"
+!redo
+?? ❌ Nothing to redo
+!undo command 1
+!undo command 1
+!as restart
+!redo 3
+?? ❌ Cannot redo 3 undo(s): 2 can be taken back.
+!redo
+?? Took back the undo of 1 command(s) >> `!redo` takes back 1 more.
+!assert "entity[ox].y == 4 and entity[horn].hp == 6"
+!redo
+!assert "entity[horn].hp == 4"
+!undo command 1
+!ent damage gob 1
+!redo
+?? ❌ Nothing to redo: `!redo` takes back an undo (or a `!history restore`) as long as nothing has changed the match since.
+!assert "entity[gob].hp == 16 and entity[horn].hp == 6"
+
+Expected: an undo of three commands is one step of `!redo`, two undos of
+one command are two. Undone steps survive a restart. A command that
+changes the match ends them; a preview, a listing or a refused command
+doesn't.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1857 — !redo puts player data forward again, and takes back a restore (#66)
+------------------------------------------------------------------------------------
+!match new rp Rp 8 6
+!match use rp
+!player new ann
+!ent add gob Goblin 20 2 2 5
+!history save start
+!eval "var_set('player:ann', 'xp', 5)"
+!eval "var_add('player:ann', 'xp', 3)"
+!undo command 1
+?? Player data taken back: `ann`.xp.
+!assert "var_get('player:ann', 'xp') == 5"
+!redo preview
+?? `ann` xp 5 -> 8
+!redo
+?? Player data changed again: `ann`.xp.
+!assert "var_get('player:ann', 'xp') == 8"
+!ent damage gob 4
+!history restore start confirm
+!assert "entity[gob].hp == 20"
+!redo
+?? Took back the restore of `start`
+!assert "entity[gob].hp == 16 and var_get('player:ann', 'xp') == 8"
+!undo command 1
+!match pause
+!redo
+!match resume
+!assert "entity[gob].hp == 16"
+!as player ann
+!undo command 1
+?? needs host approval
+!redo
+?? ❌ Nothing to redo
+!as host
+!approve r1
+!as player ann
+!redo
+?? `!redo` (takes back the undo of 1 command(s)) needs host approval
+!as host
+!approve r2
+?? Took back the undo of 1 command(s)
+!system set default redo_steps 0
+!undo command 1
+!redo
+?? ❌ This match keeps no undone steps for `!redo` (redo_steps is 0).
+
+Expected: `!redo` gives player data back with the match, and takes back a
+`!history restore` as it does an undo. A player's `!redo` waits for a host
+as `!undo` does. redo_steps says how many undos are kept (0 = none).
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1858 — !retry runs the newest command again with the same dice (#657)
+------------------------------------------------------------------------------
+!match new rt Rt 8 6
+!match use rt
+!match rng set abc 0
+!ent add gob Goblin 20 2 2 5
+!ent add hero Hero 40 3 2 4
+!ent add ogre Ogre 40 5 2 3 footprint_w=2 footprint_h=2
+!ent set_var gob actions.slash.target entity
+!ent set_var gob actions.slash.body "d = roll('2d6')\nentity[self].rolled = d\nentity[self].total = var_get(self, 'total', 0) + d\ndeal_damage(target, d)"
+!retry
+?? ↩️ Took back `!ent set_var gob actions.slash.body
+!action gob slash hero
+!eval "entity[gob].rolled"
+!assert "entity[hero].hp == 40 - entity[gob].rolled and entity[gob].rolled == 9"
+!map
+!retry hero=ogre
+?? ↩️ Took back `!action gob slash hero`, running `!action gob slash ogre`:
+!assert "entity[hero].hp == 40 and entity[ogre].hp == 31 and entity[gob].total == 9"
+!retry ogre=nobody
+?? ❌ Nothing changed: `!action gob slash ogre` stands as it was before the `!retry`.
+!assert "entity[ogre].hp == 31 and entity[gob].total == 9"
+!retry hero=gob
+?? ❌ `hero` isn't one of the arguments of the command `!retry` repeats
+!retry new_dice
+?? with new dice:
+!assert "entity[gob].total == entity[gob].rolled and entity[ogre].hp == 40 - entity[gob].rolled"
+!undo command 1
+!assert "entity[ogre].hp == 40 and entity[hero].hp == 40"
+!batch !ent damage hero 1 ;; !retry
+?? ❌
+!ent set_var gob actions.pick.body "entity[self].got = choose('which', ['a', 'b'])"
+!action gob pick answer=a
+!retry answer=b
+!assert "entity[gob].got == 'b'"
+!retry b=a
+!assert "entity[gob].got == 'a'"
+
+Expected: the corrected slash hits the ogre with the 9 the hero got, and
+the undo history holds one slash. A corrected command that is refused
+leaves the match as it was before the `!retry`. `new_dice` rolls fresh;
+`answer=` gives a choice another answer.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1859 — !retry of a player's command, by the host and by the player (#657)
+----------------------------------------------------------------------------------
+!match new ro Ro 8 6
+!match use ro
+!ent add gob Goblin 20 2 2 5
+!ent add orc Orc 20 3 2 4
+!as player bob
+!ent damage gob 3
+!as host
+!approve r1
+!ent info gob
+!retry gob=orc
+?? ↩️ Took back `!ent damage gob 3` by bob (approved by cli), running `!ent damage orc 3`:
+!assert "entity[gob].hp == 20 and entity[orc].hp == 17"
+!history list commands
+?? before '!ent damage orc 3' >> by bob (approved by cli)
+!as player ann
+!retry orc=gob
+?? ❌ The match's newest command isn't yours: `!ent damage orc 3`, by bob
+!as player bob
+!retry orc=gob
+?? (runs `!ent damage orc 3` again) needs host approval
+!as host
+!ent damage orc 1
+!approve r2
+?? ❌ >> was asked before another command
+!assert "entity[gob].hp == 20 and entity[orc].hp == 16"
+!as player bob
+!retry
+?? ❌ The match's newest command isn't yours
+!as host
+!match new other Other 8 8
+!match use ro
+!ent transfer orc other
+!retry
+?? ❌ `!ent transfer orc other` reached another match too
+!as restart
+!match use ro
+!ent damage gob 1
+!as restart
+!match use ro
+!retry
+?? which `!retry` can't run again
+!undo command 1
+!system set default autosave_command_retention_turns 0
+!ent damage gob 2
+!retry
+?? ❌ This match keeps no command autosaves
+!assert "entity[gob].hp == 18"
+
+Expected: a host's `!retry` of a player's command runs it again as that
+player. A player retries their own newest command, with a host's approval;
+a request asked before another command is refused when approved.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1860 — unit= brings one unit back and leaves the rest of the match (#413)
+----------------------------------------------------------------------------------
+!match new u1 U1 8 6
+!match use u1
+!ent add gob Goblin 20 3 3 5
+!ent add hero Hero 40 5 5 9
+!ent add orc Orc 20 1 1 4
+!ent group add raiders gob
+!status def burn
+!passive add gob seen on_var_changed "var_add('hero', 'hooks', 1)"
+!passive add gob back on_revive "entity[hero].hooks = 100"
+!passive add gob made on_entity_spawned "entity[hero].hooks = 100"
+!status apply gob burn 2 3
+!turn next
+!history save start
+!ent damage gob 4
+!ent status gob remove burn
+!ent damage hero 5
+!ent tp gob 4 4
+!undo command 4 unit=gob preview
+?? 🔍 **Undo preview** — `gob` back before `!ent damage gob 4` would make these changes >> position: (4,4) -> (3,3) >> vars.hp: 16 -> 20
+!undo command 4 unit=gob
+?? ↩️ `gob` is back as it was before `!ent damage gob 4`: at (3,3).
+!assert "entity[gob].hp == 20 and status_get('gob', 'burn', 'level') == 2 and entity[hero].hp == 35 and entity[hero].hooks == 1"
+!undo command 1
+!assert "entity[gob].hp == 16 and entity[gob].x == 4 and not status_has('gob', 'burn')"
+!undo command 4 unit=gob here
+?? ↩️ `gob` is back as it was before `!ent damage gob 4`: at (4,4).
+!assert "entity[gob].hp == 20 and entity[gob].x == 4 and entity[gob].y == 4"
+!ent kill gob
+!ent tp orc 3 3
+!assert "not exists('gob') and entity[hero].hooks == 2"
+!history restore start unit=gob
+?? ↩️ `gob` is back as it was in `start` (round 1): at (3,2). >> ⚠️ `gob` had (3,3), which has no room for it now: it stands at (3,2).
+!assert "exists('gob') and is_alive('gob') and entity[gob].hp == 20 and entity[hero].hooks == 2 and len(all_corpses()) == 0 and entity_groups('gob') == ['raiders']"
+!history restore start unit=gob
+?? `gob` is as it was in `start` (round 1) already.
+!undo command 1
+!assert "not exists('gob')"
+!redo
+!assert "exists('gob')"
+!undo command 1 unit=nobody
+?? ❌ That state holds no unit `nobody`.
+!undo command 1 here
+?? ❌ `here` goes with `unit=<eid>`
+!undo command 1 unit=gob bindings=keep
+?? ❌ `bindings=` doesn't go with `unit=`
+!ent remove gob
+!history restore start unit=gob here
+?? ❌ `here` is where the unit is now, and `gob` is gone
+!undo to round 1 unit=gob
+?? ↩️ `gob` is back as it was at the start of round 1
+
+Expected: the goblin's hp, status and cell come back while the hero keeps
+its damage, and none of the goblin's passives fire (hooks counts its two
+real changes of hp only). Its corpse goes when it lives again, into its
+group and the turn order. It is one undo step.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1861 — unit= with a big body: its parts come back with it (#413)
+-------------------------------------------------------------------------
+!match new u2 U2 14 12
+!match use u2
+!ent add drake Drake 40 4 4 8 team=red footprint_w=2 footprint_h=2
+!part add drake head Head 8 8
+!part add drake tail Tail 9 9
+!part locate tail 4 7
+!part add drake wing Wing 6 6
+!ent add imp Imp 5 10 10 2 team=red
+!ent add hero Hero 20 8 8 9
+!zone create heat
+!zone anchor heat drake 1
+!history save s0
+!ent damage tail 3
+!ent damage wing 9
+!ent tp drake 9 3
+!part add drake horn Horn 3 3
+!part attach drake imp
+!history restore s0 unit=drake
+?? at (4,4). >> `imp` wasn't part of `drake` then: it is a unit of its own again. >> `horn`, a part added since, is gone.
+!assert "entity[drake].x == 4 and entity[drake].y == 4 and entity[tail].hp == 9 and entity[tail].x == 4 and entity[tail].y == 7 and entity[wing].hp == 6 and is_alive('wing') and entity[wing].x == 4 and not exists('horn') and exists('imp') and part_of('imp') == ''"
+!assert "len(zone_cells('heat')) == 16 and [3, 3] in zone_cells('heat')"
+!undo command 1
+!assert "entity[drake].x == 9 and part_of('imp') == 'drake' and exists('horn') and entity[tail].hp == 6"
+!ent kill drake
+!ent tp hero 4 4
+!history restore s0 unit=tail
+?? ❌ `tail` was a part of `drake`, which isn't on the board: restore `drake`, its parts come along.
+!history restore s0 unit=drake
+?? ⚠️ `drake` had (4,4), which has no room for it now
+!assert "is_alive('drake') and part_of('head') == 'drake' and part_of('wing') == 'drake' and entity[tail].x - entity[drake].x == 0 and entity[tail].y - entity[drake].y == 3"
+!ent hp head 1
+!history restore s0 unit=head
+?? ↩️ `head` is back as it was in `s0`
+!assert "entity[head].hp == 8 and entity[head].x == entity[drake].x and entity[head].y == entity[drake].y"
+
+Expected: the drake's four cells, its glued head and wing, and the tail
+that stands on a cell of its own come back together; the zone around it
+follows. A part it got since goes, a unit joined to it since stands beside
+it again. A part alone needs its body on the board.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1862 — unit= with a vehicle, a snake and a carried map (#413)
+----------------------------------------------------------------------
+!match new u3 U3 14 12
+!match use u3
+!map new yard 8 8
+!map new hold 4 4
+!ent add car Car 30 4 4 3 map=main
+!ent set_vars car footprint_w=2 slots.driver.capacity=1 slots.driver.controls_movement=true slots.back.capacity=2 slots.back.region=left
+!ent add gob Goblin 10 1 1 5 map=main
+!ent add hero Hero 20 8 8 9 map=main
+!ent add rat Rat 3 1 1 2 map=hold
+!map attach hold car
+!mount gob car driver
+!history save s0
+!mount hero car back
+!ent damage car 5
+!ent damage gob 4
+!ent tp car 6 6 map=yard
+!history restore s0 unit=gob
+?? ↩️ `gob` is back as it was in `s0` (round 1): at (6,6) on `yard`, in seat `driver` of `car`.
+!assert "entity[gob].hp == 10 and mount_of('gob') == 'car' and entity[car].hp == 25"
+!history restore s0 unit=car
+?? at (4,4) on `main`.
+!assert "entity[car].hp == 30 and map_of('car') == 'main' and map_of('hero') == 'main' and mount_of('hero') == 'car' and map_of('rat') == 'hold'"
+!ent kill car
+!history restore s0 unit=gob
+?? ⚠️ `gob` isn't back in seat `driver` of `car`: `car` isn't on the board.
+!history restore s0 unit=car
+?? ⚠️ Map `hold`, which `car` carried, is gone and stays gone.
+!assert "exists('car') and mount_of('gob') == ''"
+!ent add worm Worm 30 6 10 1 map=main
+!part segment worm w1 W1 5 5
+!part segment worm w2 W2 5 5
+!part segment worm w3 W3 5 5
+!ent move worm 2 right
+!history save s1
+!ent move worm 2 down
+!ent damage w2 3
+!part remove w1
+!history restore s1 unit=w1
+?? ❌ `w1` was a segment of `worm`: restore `worm`, its segments come along.
+!history restore s1 unit=w2
+!assert "entity[w2].hp == 5"
+!history restore s1 unit=worm
+!ent move worm 1 up
+!assert "entity[worm].x == 8 and entity[worm].y == 9 and entity[w1].x == 8 and entity[w1].y == 10 and entity[w2].x == 7 and entity[w3].x == 6"
+
+Expected: a rider back in its seat sits where the vehicle is now; a
+vehicle back on another map takes its riders along. The snake's body lies
+behind its head as it did, and follows it on.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1863 — unit= in a side's turn, in a fogged channel and for a player (#413)
+-----------------------------------------------------------------------------------
+!match new u4 U4 10 8
+!match use u4
+!system set default turn_mode team
+!system set default side_joiner_turn_start true
+!ent add ann Ann 20 1 1 5 team=red
+!ent add bob Bob 20 2 1 4 team=red
+!ent add spy Spy 20 9 7 3 team=blue
+!passive add bob start on_turn_start "entity[self].starts = var_get(self, 'starts', 0) + 1"
+!turn next
+!assert "entity[bob].starts == 1"
+!ent damage bob 3
+!ent kill bob
+!undo command 1 unit=bob
+!assert "entity[bob].hp == 17 and entity[bob].starts == 1 and 'bob' in side_units()"
+!system set default turn_mode unit
+!match fog on
+!match bind pov=red
+!ent damage spy 5
+!undo command 1 unit=spy
+?? ↩️ `spy` is back as it was before `!ent damage spy 5`.
+?! (9,7)
+!match bind pov=omniscient
+!assert "entity[spy].hp == 20"
+!ent damage ann 4
+!as player bo
+!undo command 1 unit=ann
+?? (`ann` as it was before `!ent damage ann 4`) needs host approval
+!as host
+!approve r1
+?? ↩️ `ann` is back as it was before `!ent damage ann 4`: at (1,1).
+!assert "entity[ann].hp == 20"
+!status def charm
+!status team_while charm @source
+!status if_source_lost charm remove
+!zone new fire
+!zone fill fire 1 1 2 2
+!status def chill
+!zone grant fire chill
+!status apply ann charm 1 5 source=spy
+!history save s
+!ent tp ann 5 5
+!ent status ann remove charm
+!assert "entity[ann].team == 'red' and not status_has('ann', 'chill')"
+!history restore s unit=ann
+!assert "entity[ann].team == 'blue' and home_team('ann') == 'red' and status_has('ann', 'chill')"
+!ent tp ann 5 5
+!ent status ann remove charm
+!ent remove spy
+!history restore s unit=ann
+?? `ann`'s `charm` is left out: `spy`, who applied it, is gone.
+!assert "entity[ann].team == 'red'"
+?tab "!undo command 1 unit=a"
+?? unit=ann
+
+Expected: bob, back in the turn it died in, takes part in it again without
+its turn start running twice. The reply leaves out where a hidden unit
+stands. A charm comes back with its team only while its source is here;
+what a zone holds follows where the unit stands.
+HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1864 — What a unit walked this turn (#397): a 2x2 horse's charge deals more per cell, a push and a teleport stay apart, its rider was carried, undo and a restart keep the count, a wrong kind is refused
+--------------------------------------------------------------------------------
+!match new sc1864 Charge 20 10
+!match use sc1864
+!ent add horse Horse 30 2 4 9 footprint_w=2 footprint_h=2 team=blue
+!ent set_var horse slots.saddle {"capacity": 1, "region": "front"}
+!ent add ann Ann 10 1 1 5 team=blue
+!mount ann horse saddle
+!ent add orc Orc 40 10 4 1 team=red
+!ent set_var horse actions.charge.target entity
+!ent set_var horse actions.charge.body "deal_damage(target, 5 + min(5, cells_moved(self)))"
+!turn next
+!assert "cells_moved('horse') == 0 and turn_start_cell('horse') == [2, 4]"
+!ent move horse 4 right
+!assert "cells_moved('horse') == 4 and distance(turn_start_cell('horse'), 'horse') == 4"
+!action horse charge orc
+?? takes 9 damage
+!ent push horse left 1
+!assert "cells_moved('horse') == 4 and cells_moved('horse', 'push') == 1 and cells_moved('horse', 'all') == 5"
+!assert "cells_moved('ann') == 0 and cells_moved('ann', 'carried') == 5 and cells_moved('ann', ['walk', 'carried']) == 5"
+!ent tp horse 2 4
+!assert "cells_moved('horse', 'tp') == 3 and distance(turn_start_cell('horse'), 'horse') == 0"
+!undo command 2
+!assert "cells_moved('horse') == 4 and cells_moved('horse', 'all') == 4"
+!as restart
+!assert "cells_moved('horse') == 4 and turn_start_cell('horse') == [2, 4]"
+!eval cells_moved('horse', 'jump')
+?? 'jump' is no move kind; they are walk, push, pull, tp, swap, map, mount, dismount, carried, or all
+!ent set_var orc note $(cells_moved('horse'))
+!assert "entity[orc].note == 4"
+!turn next
+!assert "cells_moved('horse') == 4"
+!turn next
+!turn next
+!turn next
+
+Expected: `cells_moved(eid)` counts the cells a unit walked since its own
+latest turn began, `turn_start_cell(eid)` is where it stood then. A push,
+a teleport and riding count only when `kinds=` names them.
+
+SCENARIO 1865 — A unit moved to another map: its hooks read move_kind `map` and the count starts there; riders in a howdah on the beast's back meet the zones it walks into
+--------------------------------------------------------------------------------
+!match new sc1865 Beast 16 8
+!match use sc1865
+!ent add beast Beast 60 2 3 9 footprint_w=3 footprint_h=3
+!part add beast howdah Howdah 10 10
+!ent set_var howdah slots.seat {"capacity": 1, "region": [0, 0, 1, 1]}
+!ent add bob Bob 10 1 1 1
+!mount bob howdah seat
+!zone new fire rect 7 1 16 8
+!zone hook fire on_enter "say(self + ' enters by ' + move_kind)"
+!zone hook fire on_stop "say(self + ' stops')"
+!turn next
+!ent move beast 5 right
+?? beast enters by walk
+?? bob enters by carried
+?? bob stops
+!assert "cells_moved('bob', 'carried') == 5 and cells_moved('howdah') == 5"
+!passive add beast told on_entity_moved "say('moved by ' + move_kind)"
+!map add cave 10 8
+!ent tp beast 2 2 map=cave
+?? moved by map
+!assert "cells_moved('beast', 'map') == 1 and cells_moved('beast', 'tp') == 0"
+!assert "turn_start_cell('beast') == [2, 3, 'main']"
+
+Expected: a rider seated on a body part stands on the ground the body
+walks over and gets its zones' hooks, as a rider in the body's own seat
+does.
+
+SCENARIO 1866 — The event log in formulas (#663): first blood and a kill count read in the hooks of the death itself, teams at that moment, damage summed, a list of types and units, a body part's own events
+--------------------------------------------------------------------------------
+!match new sc1866 Ledger 14 8
+!match use sc1866
+!system set default event_log_events "death,damage,healing,hp_change,action_used,part_destroyed,status_added,spawn"
+!ent add hero Hero 40 1 1 9 team=blue
+!ent add orc Orc 10 5 5 5 team=red
+!ent add imp Imp 6 6 5 4 team=red
+!ent add ogre Ogre 40 8 3 3 team=red footprint_w=2 footprint_h=2
+!part add ogre arm Arm 6 6
+!gpassive add blood on_death "if event_count('death', 'ever') == 1: say(fmt('First blood: {v}', v=self))"
+!passive add hero streak on_kill "say(fmt('{n} kills this turn', n=event_count('death', 'own_turn', by=self)))"
+!ent set_var hero actions.sweep.target none
+!ent set_var hero actions.sweep.body "for t in each(['orc', 'imp']):\n    deal_damage(t, 8)"
+!turn next
+!action hero sweep
+?? Imp** (`imp`) died (Hero's sweep)
+?? First blood: imp
+?? 1 kills this turn
+!eval "deal_damage('orc', 8, attacker='hero')"
+?! First blood
+?? 2 kills this turn
+!log 1
+?? Orc (`orc`) died at (5,5), killed by Hero.
+!assert "event_count('death', 'round', team='red') == 2 and event_count('death', 'round', team='blue') == 0 and event_count('death', by_team='blue') == 2"
+!eval "sum(map_with(events('damage', 'turn', by='hero'), lambda e: e['amount']))"
+?? = `16`
+!assert "events('damage', 'ever', unit='imp')[0]['surplus'] == 2 and events('death', 'ever')[-1]['by_name'] == 'Hero'"
+!ent set_var ogre team blue
+!assert "event_count('spawn', 'ever', team='red') == 4 and event_count('spawn', 'ever', team='blue') == 1"
+!eval "deal_damage('arm', 6, attacker='hero')"
+!assert "event_count('part_destroyed', 'turn', unit='arm', by='hero') == 1 and event_count(['damage', 'death'], 'ever', unit=['ogre', 'arm']) == 1"
+!assert "event_count('action_used', 'own_turn', by='hero') == 1"
+!turn next
+!assert "event_count('death', 'turn') == 0 and event_count('death') == 2 and event_count('death', turns_elapsed() - 1) == 2"
+!undo command 4
+!assert "event_count('part_destroyed', 'ever') == 0"
+
+Expected: `events()` lists what the log recorded and `event_count()`
+counts it; a death is in the log before its own hooks run, with who
+killed it, and each entry keeps the teams of that moment.
+
+SCENARIO 1867 — What the event log can't answer (#663): a type the rules switched off, an unknown one, `round` under ATB, entries the cap dropped, a player's `$()` where `!log` is refused
+--------------------------------------------------------------------------------
+!match new sc1867 Gaps 8 8
+!match use sc1867
+!ent add ann Ann 20 1 1 9 team=blue
+!ent add bob Bob 20 5 5 5 team=red
+!eval event_count('deaths')
+?? 'deaths' is no event type; they are death, revive, spawn
+!eval event_count('part_destroyed')
+?? this match doesn't record `part_destroyed` events; add `part_destroyed` to the event_log_events rule
+!eval event_count('death', 'week')
+?? one of own_turn, turn, round, ever, or a turn number
+!eval event_count('death', 'own_turn')
+?? no unit is `self` here; name one with unit= or by=
+!system set default event_log_retention 3
+!ent hp ann -1
+!ent hp ann -1
+!eval event_count('hp_change', 'ever')
+?! ⚠️
+!ent hp ann -1
+!ent hp ann -1
+!eval event_count('hp_change', 'ever') + event_count('hp_change', 'ever')
+?? = `6`
+?? ⚠️ event_count(...) since `ever`: entries of that time are gone; the event log keeps the newest 3 (the event_log_retention rule).
+!log clear
+!eval event_count('hp_change', 'ever')
+?! ⚠️
+!eval round(event_count('spawn', 'ever'))
+!match owner cli
+!as player zoe
+!roll $(event_count('hp_change', 'ever'))
+?? **0**
+!as host
+!system set default private_vars gold
+!as player zoe
+!roll $(event_count('hp_change', 'ever'))
+?? reads the event log, which `!log` shows only a host
+!as host
+!roll $(event_count('hp_change', 'ever'))
+?? **0**
+!system set default event_log_enabled off
+!eval events()
+?? the event log is off on this match (the event_log_enabled rule)
+
+Expected: every way the log can't know the answer is an error naming the
+rule, and a log cut short warns once per command. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1868 — Lines that turn off mirrors (#665): a mirror wall, a 2x2 unit that reflects, the map's edge, a plain wall, a zone, the number of bounces, a laser action
+--------------------------------------------------------------------------------
+!match new sc1868 Lasers 12 8
+!match use sc1868
+!tile def new mirror opaque=true reflects=true
+!tile place_area mirror rect 9 1 9 8
+!tile set 1 8 opaque true
+!assert "cells_in_bounce(2, 2, 3, 2, 12) == [[2, 2], [3, 2], [4, 2], [5, 2], [6, 2], [7, 2], [8, 2], [9, 2], [7, 2], [6, 2], [5, 2], [4, 2], [3, 2]]"
+!assert "cells_in_bounce([4, 2], [5, 3], 20) == [[4, 2], [5, 3], [6, 4], [7, 5], [8, 6], [9, 7], [8, 7], [7, 8]]"
+!assert "cells_in_bounce([4, 2], [5, 3], 20, bounces=0)[-1] == [9, 7]"
+!assert "cells_in_bounce(6, 3, 5, 4, 20, edges=True) == [[6, 3], [5, 4], [4, 5], [3, 6], [2, 7], [1, 8]]"
+!ent add gunner Gunner 20 2 4 9 team=blue
+!ent add golem Golem 50 5 4 5 team=red footprint_w=2 footprint_h=2
+!ent add orc Orc 30 3 6 4 team=red
+!assert "cells_in_bounce(2, 4, 3, 4, 20)[-1] == [1, 4] and len(cells_in_bounce(2, 4, 3, 4, 20)) == 15"
+!ent set_var golem reflects true
+!assert "cells_in_bounce(2, 4, 3, 4, 20) == [[2, 4], [3, 4], [4, 4], [5, 4], [3, 4], [2, 4], [1, 4]]"
+!assert "cells_in_bounce(5, 4, 6, 4, 4) == [[5, 4], [6, 4], [7, 4], [8, 4], [9, 4]]"
+!ent set_var gunner actions.laser.target location
+!ent set_var gunner actions.laser.body "for t in each(entities_in_cells(cells_in_bounce(entity[self].x, entity[self].y, target.x, target.y, 12, caster=self))):\n    if t != self and not var_get(t, 'reflects', False):\n        deal_damage(t, 10)"
+!action gunner laser 4 5
+?? **Orc** (`orc`) takes 10 damage
+?! Golem
+!zone new prism rect 4 1 4 3
+!zone set prism reflects true
+!assert "cells_in_bounce(2, 2, 3, 2, 6) == [[2, 2], [3, 2], [4, 2], [2, 2], [1, 2]]"
+!assert "cells_in_bounce(4, 2, 5, 2, 3)[-1] == [7, 2]"
+!eval cells_in_bounce(2, 2, 2, 2, 6)
+?? the line needs a cell to go towards
+!eval cells_in_bounce(2, 2, 3, 2, 6, bounces=-1)
+?? bounces is a whole number, 0 or more
+
+Expected: whatever has `reflects: true` turns the line on the side it
+hit; anything else that stops sight ends it. HARNESS-ALLOWS-ERRORS
+
+SCENARIO 1869 — The `bounce` shape in the area commands (#665): preview, a zone, combined shapes, Tab, its own options only
+--------------------------------------------------------------------------------
+!match new sc1869 Beams 12 8
+!match use sc1869
+!tile fill rect 9 1 9 8 reflects true
+!ent add ann Ann 20 2 2 9 team=blue
+!map preview bounce ann 3 3 14
+?? line from (2,2) towards (3,3), 14 long (1 bounce)
+?? In area: Ann (`ann`)
+!zone new beam bounce 2 2 3 3 14 bounces=2 edges=yes
+!assert "len(zone_cells('beam')) == 7 and zone_cells('beam') == shape_cells('bounce 2 2 3 3 14 bounces=2 edges=yes')"
+!tile fill bounce 2 2 3 2 20 and rect 5 1 12 8 lit true
+!assert "tile_get(5, 2, 'lit') and tile_get(9, 2, 'lit') and not tile_has(4, 2, 'lit')"
+!map preview bounce 2 2 3 3
+?? Missing the length
+!map preview bounce 2 2 3 3 9 width=2
+?? A bounce shape takes no `width=`
+!map preview bounce 2 2 3 3 9 edges=maybe
+?? `edges=` is yes or no
+?tab "!zone fill beam bounce 2 2 3 3 9 bounces=2 ed"
+?? edges=
+?tab "!map preview bou"
+?? bounce
+
+Expected: every command that takes a shape takes `bounce <x> <y> <tx>
+<ty> <length>` with `bounces=`, `edges=` and `bounce_all=`.
+
+SCENARIO 1870 — Brackets for the other stores (#373, #488): `zone[lava].heat`, `team[red].gold`, `map[deck].alarm`, `tile[3, 4].oil`, `group[wolves].morale`, `player[me].luck`, `status[ox].burn.level`, `corpse[gob].gold`
+--------------------------------------------------------------------------------
+!match new sc1870 Brackets 12 8
+!match use sc1870
+!zone new lava rect 1 1 3 3
+!zone set lava heat 4
+!ent add hero Hero 20 5 5 9 team=red
+!ent add ox Ox 30 7 5 5 team=blue footprint_w=2 footprint_h=2
+!ent add gob Gob 1 1 8 1 team=blue gold=3
+!map add deck 5 5
+!ent group create wolves
+!eval zone[lava].heat -= 1
+?? Wrote `zone[lava].heat`
+!assert "zone[lava].heat == 3 and zone_get('lava', 'heat') == 3"
+!eval "team[red].gold = 5\nteam[red].gold += 2\nmap[deck].alarm = True\ntile[3, 4, main].oil = 1\ntile[1, 1, deck].oil = 2"
+?? Wrote `team[red].gold`, `map[deck].alarm`, `tile[3, 4, main].oil`, `tile[1, 1, deck].oil`
+!assert "team[red].gold == 7 and map[deck].alarm and tile[3, 4, main].oil == 1 and tile[1, 1, deck].oil == 2"
+!eval "group[wolves].morale = 3\nplayer[me].luck = 1"
+!assert "var_get('group:wolves', 'morale') == 3 and player[me].luck == 1"
+!status apply ox burn 2
+!eval status[ox].burn.level += 1
+?? Affected 1 entity: `ox`
+!assert "status[ox].burn.level == 3 and status[ox].burn['level'] == 3"
+!ent damage gob 5
+!eval corpse[gob].gold += 1
+!assert "corpse[gob].gold == 4 and corpse_var('gob', 'gold') == 4"
+## A unit in the brackets: its team, its map, the cell it stands on
+!eval --as ox "team[self].gold = 9\nmap[self].seen = 1\ntile[self].mud = 2"
+!assert "team[blue].gold == 9 and map[main].seen == 1 and tile[7, 5, main].mud == 2"
+## Lists, indexes, a name held in a local, a loop
+!eval "zone[lava].queue = ['a', 'b']\nzone[lava].queue[1] = 'c'\nz = 'lava'\nzone[z].n = len(zone[z].queue)"
+!assert "zone[lava].queue == ['a', 'c'] and zone[lava].n == 2"
+!eval "for z in zone_names():\n  zone[z].heat *= 10"
+!eval map_with(zone_names(), lambda z: zone[z].heat)
+?? = `[30]`
+!undo command 1
+!assert "zone[lava].heat == 3"
+!eval --trace "zone[lava].heat += team[red].gold"
+?? read zone[lava].heat = 3 >> read team[red].gold = 7 >> write zone[lava].heat: 3 → 10
+!clamp add zone:lava heat max=12
+!eval zone[lava].heat += 50
+!assert "zone[lava].heat == 12"
+
+Expected: the brackets read and write what the stores' functions do, with
+the store's clamps and one undo step; `ox` covers four cells and its
+`tile[self]` is the cell it is anchored on. `!eval` names what it wrote.
+
+
+SCENARIO 1871 — What the brackets refuse (#373, #488): something missing, a store that isn't there, a whole status, a rule; locals win. HARNESS-ALLOWS-ERRORS HARNESS-ALLOWS-SYNTAX-ERRORS
+--------------------------------------------------------------------------------
+!match new sc1871 Refusals 12 8
+!match use sc1871
+!zone new lava rect 1 1 3 3
+!ent add hero Hero 20 5 5 9 team=red
+!status apply hero burn 2
+!eval zone[lava].heat
+?? Zone `lava` has no `heat`. >> `zone_get('lava', 'heat', 0)` reads 0
+!eval zone[lva].heat = 1
+?? Zone 'lva' not found
+!assert "not zone_exists('lva')"
+!eval team[red].gold += 1
+?? Team `red` has no `gold`. >> `team_get('red', 'gold', 0)`
+!eval tile[3, 4].oil
+?? Tile (3,4) has no `oil`. >> `tile_get(3, 4, 'oil', 0)`
+!eval tile[30, 4].oil = 1
+?? (30,4) outside 12x8
+!eval team[hero].gold
+?? `hero` is a unit; its team's data is `team[entity['hero'].team].<path>`
+!eval status[hero].burn = 3
+?? is the whole status >> `status[...].burn.level = 2`
+!eval status[hero].ice.level
+?? `status_has('hero', 'ice')`
+!eval corpse[hero].hp
+?? isn't dead: `entity[hero].hp`
+!eval zone[lava]
+?? `zone[...]` needs the path after it: `zone[lava].heat`
+!eval zone.heat
+?? A zone's data is written `zone[lava].heat`
+!eval entity[team:red].gold
+?? `team[red].<path>` reads it
+## Rules read by name, never written
+!system rule new default crit int default=19
+!assert "rule.crit == 19 and rule.max_maps_per_match == rule_get('max_maps_per_match')"
+!eval rule.max_map_per_match
+?? Did you mean `rule.max_maps_per_match`
+!eval rule.crit = 3
+?? only reads: a rule is changed with `!system set
+## A local, a parameter or a loop variable of that name wins
+!eval "zone = {'x': 5}\nteam = [1, 2]\nzone['x'] + team[1]"
+?? = `7`
+!func def pick2 tile "tile[0] + tile[1]"
+!eval pick2([3, 4])
+?? = `7`
+!eval sort_by([3, 1], lambda map: map)
+?? = `[1, 3]`
+!eval "zone = 'lava'\nzone[lava].heat"
+?? `zone` is a local, a parameter or a binding here
+## Read-only places take the reads alone
+!eval "zone[lava].heat = 2"
+!roll 1d1+$(zone[lava].heat)
+?? **3**
+!roll 1d1+$(zone[lava].heat * rule.crit)
+?? **39**
+!roll 1d1+$(zone[lava].heat = 5)
+?? must be a read-only expression
+!assert "zone[lava].heat == 2"
+
+Expected: every refusal names the store and the way to read it with a
+default; nothing is created by a mistyped name; a formula that already
+used one of the words as a local reads as before.
+
+
+SCENARIO 1872 — Brackets in play: an action on a zone and a cell, a passive, a tick, a watcher, `eval_at`
+--------------------------------------------------------------------------------
+!match new sc1872 InPlay 12 8
+!match use sc1872
+!zone new trap rect 4 4 5 5
+!zone set trap armed true
+!zone set trap damage 3
+!ent add hero Hero 20 2 2 9 team=red
+!ent add ox Ox 30 7 4 5 team=blue footprint_w=2 footprint_h=2
+!ent set_var hero actions.disarm.target zone
+!ent set_var hero actions.disarm.body "if not zone[target].armed: fail('already disarmed')\nzone[target].armed = False\nteam[self].xp = team_get(self, 'xp', 0) + 1\nsay('{target} is safe, xp {team[self].xp}')"
+!ent set_var hero actions.oil.target location
+!ent set_var hero actions.oil.body "tile[target].oil = True\ntile[target.x + 1, target.y].oil = True"
+!zone hook trap on_enter "if zone[zone_name].armed: entity[self].hp -= zone[zone_name].damage"
+!passive add ox stomp on_turn_start "map[self].quake = map_var_get('quake', 0) + 1\ntile[self].cracked = True"
+!status def burn maxlevel=5
+!status tick burn "entity[self].hp -= status[self].burn.level\nstatus[self].burn.level -= 1"
+!watch add alarm "map[main].quake >= 1" "team[blue].fury = 2"
+!ent move ox 2 left
+!assert "entity[ox].hp == 27"
+!action hero disarm trap
+?? trap is safe, xp 1
+!action hero disarm trap
+?? already disarmed
+!assert "team[red].xp == 1 and not zone[trap].armed"
+!action hero oil 3 7
+!assert "tile[3, 7].oil and tile[4, 7].oil"
+!status apply ox burn 3
+!turn next
+!turn next
+!assert "map[main].quake == 1 and tile[ox].cracked and team[blue].fury == 2"
+!assert "tile[5, 4].cracked and not tile_has(6, 4, 'cracked')"
+!turn next
+!assert "status[ox].burn.level == 2 and entity[ox].hp == 24"
+!ent set_var hero formulas.hurt "status[u].burn.level * n + zone[trap].damage"
+!eval eval_at('hero', 'hurt', u='ox', n=10)
+?? = `23`
+
+Expected: the 2x2 ox walks into the armed trap (3 damage); disarming it
+twice is refused and the second try gives no xp; its passive, the watcher
+and the burn's tick write their stores.
+
+
+SCENARIO 1873 — Search, renames, lint and Tab read the brackets (§7.25)
+--------------------------------------------------------------------------------
+!match new sc1873 Names 12 8
+!match use sc1873
+!zone new lava rect 1 1 3 3
+!zone set lava heat 4
+!zone set lava depth.now 2
+!ent add hero Hero 20 5 5 9 team=red
+!map add deck 5 5
+!status def burn maxlevel=5
+!status apply hero burn 2
+!watch add w "zone[lava].heat > 9" "zone[lava].heat = 0\nmap[deck].alarm = 1\ntile[1, 1, deck].wet = 1"
+!passive add hero p on_turn_start "status[self].burn.level -= 1\nz = 'lava'\nzone[z].heat += zone['lava'].heat"
+!search name:zone:lava
+?? zone `lava` in match `sc1873`: 4 hit(s)
+!search name:status:burn
+?? passive `p` line 1
+!zone rename lava magma
+?? watcher `w` condition line 1: `zone[magma].heat > 9`
+!status rename burn fire
+?? `status[self].fire.level -= 1`
+!map rename deck hold
+?? `map[hold].alarm = 1` >> `tile[1, 1, hold].wet = 1`
+## A name the bare word can't say goes in quotes
+!zone rename magma hot-rock
+!eval zone['hot-rock'].heat
+?? = `4`
+!assert "zone['hot-rock'].heat == 4"
+!search zone['hot-rock']
+?? 3 hit(s)
+!turn next
+!assert "zone['hot-rock'].heat == 8 and status[hero].fire.level == 1"
+## After a dot there is no other spelling: the rename leaves it and says so
+!status rename fire class
+?? `.class` can't be written after a dot
+!status rename class fire
+!zone delete hot-rock
+?? hot-rock
+!system lint default
+## Tab
+!zone new pit rect 5 5 6 6 map=main
+!zone set pit depth.now 2
+?tab "!eval zone["
+?? → '!eval zone[pit].'
+?tab "!eval zone[pit].d"
+?? depth.
+?tab "!eval zone[pit].depth."
+?? depth.now
+?tab "!eval 1 + status[hero].f"
+?? fire.
+?tab "!eval rule.max_maps"
+?? rule.max_maps_per_match
+?tab "!eval zo"
+?? zone[
+## Help
+!help function zone
+?? `zone[<zone>].<path>` >> `zone_get('lava', 'heat', 0)`
+!help find corpse gold
+?? `corpse[<id>].<path>`
+!help functions
+?? `rule.<name>`
+
+Expected: the formula index sees a store's name in its brackets and a
+status's or a rule's after the dot, so a rename rewrites them; Tab offers
+the names and paths the reader may see.
+
+
+SCENARIO 1874 — A fogged player's `$()` with brackets: a hidden unit isn't confirmed, Tab offers what the view sees (§7.14)
+--------------------------------------------------------------------------------
+!match new sc1874 Fogged 30 8
+!match use sc1874
+!ent add hero Hero 20 2 2 9 team=red
+!ent add ox Ox 30 20 4 5 team=blue footprint_w=2 footprint_h=2
+!ent add gob Gob 1 24 2 5 team=blue gold=9
+!ent damage gob 5
+!zone new pit rect 20 1 22 3
+!zone new camp rect 1 1 2 2
+!zone set camp food 3
+!system set default fog_enabled_by_default true
+!system set default zone_visibility_condition "can_see('hero', tile_x, tile_y)"
+!as view red
+!as player pat
+!roll 1d1+$(zone[camp].food)
+?? **4**
+!roll 1d1+$(team[ox].gold)
+?? Team `ox` has no `gold`
+?! is a unit
+!roll 1d1+$(corpse[ox].gold)
+?? no corpse with id 'ox'
+?! isn't dead
+?tab "!roll $(zone["
+?? camp].
+?! pit
+?tab "!roll $(status["
+?? hero].
+?! ox
+?tab "!roll $(corpse["
+?! gob
+
+Expected: a hint that names a unit names only one the view sees.
