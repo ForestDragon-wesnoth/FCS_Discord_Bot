@@ -3913,6 +3913,12 @@ subcommands had no description.
 **Tab** offered function names inside a text of a formula typed without
 quotes, and a name of two words without its quotes.
 
+**A failed save's first file.** A save that stopped after writing a file for
+the first time (`players.json`, a match's `definitions.json`, the undo files
+of a match whose persist_undo_history goes off) left it behind when the next
+command took the change back, and a restart read it: undone player data came
+back. Found by run_disk.py, seed 78 (1665).
+
 **The checkers.** run_discord.py counted the messages of another match's
 board, or of a board dropped since, as chat under a board
 (board_repost_after), and took the unit a camera follows for match state a

@@ -1529,10 +1529,12 @@ class Storage:
             if text != w.get(k) or path in unsure:
                 plan[path] = text
                 after[k] = text
-        # No player data yet: no file.
+        # No player data yet: no file, unless a save that failed wrote one (it
+        # came back at the next start after a command took the data back).
         after["players"] = w.get("players")
         players = ([("players", mgr.player_data)] if mgr.player_data
-                   or w.get("players") is not None else [])
+                   or w.get("players") is not None
+                   or os.path.join(sdir, PLAYERS_FILE) in unsure else [])
         for k, d in [("workspace", self._workspace_dict(mgr)),
                      ("systems", self._systems_dict(mgr))] + players:
             text = _dump(d)
@@ -1594,14 +1596,14 @@ class Storage:
                 # Earlier versions of its definitions (#734).
                 path = self._defs_file(key, mid)
                 dtext = (h.definitions.text() if h.definitions else None)
-                if dtext != after["defs_of"].get(mid) or (
-                        path in unsure and dtext is not None):
+                if dtext != after["defs_of"].get(mid) or path in unsure:
                     plan[path] = dtext
                     if dtext is None:
                         after["defs_of"].pop(mid, None)
                     else:
                         after["defs_of"][mid] = dtext
-            elif mid in w["index"]:
+            elif mid in w["index"] or os.path.join(
+                    self._history_dir(key, mid), "index.json") in unsure:
                 # persist_undo_history was switched off: drop the files, after
                 # reading back the states they hold (a persisted snapshot
                 # keeps only its path in memory).
