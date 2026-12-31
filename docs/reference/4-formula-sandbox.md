@@ -102,7 +102,8 @@ an inline `else`; `_TYPED_SIGNS`: `≥`, `×`, `−`, `²`), in a program's
 assignments too, and a call with the wrong arguments names its call form
 (`_runtime_msg` / `_call_form`; 1623-1624), as does the refusal of an
 argument of the wrong kind (`_BAD_ARG_RE`: its `name(...)` becomes the
-form). Two units given to a cell function (`_UNITS_FORM`) and an empty id
+form). A store read as a unit (`entity[team:red]`, a bare `team:red`) is
+answered with its `var_get` (1842). Two units given to a cell function (`_UNITS_FORM`) and an empty id
 used as a unit (`_no_unit_hint`: cell_entity() gives '' when nobody is
 there) name the fix (1690). A function that doesn't exist is answered from
 `_FUNC_REFS` (the names people try, `apply_status`, `neighbors`, `random`,

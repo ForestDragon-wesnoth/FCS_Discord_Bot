@@ -21384,7 +21384,7 @@ SCENARIO 743 — Var-name rules: only plain var names; undo preview after a rena
 !undo command 2 confirm
 !assert "entity[a].health == 20 and not var_has('a', 'hp')"
 !help status maxlevel
-?? From `!help status`: Status DEFINITIONS
+?? The highest level it can reach
 !help ent transfer
 ?? the unit LEAVES this match
 
@@ -21397,9 +21397,7 @@ dotted hp_var killed the unit on its next hit. After hp_var becomes
 `health`, the undo preview compares against the state the restore will
 really make: the restored snapshot moves to the current names, so the
 preview shows only the hp change (19 -> 20), not a `health` / `hp` swap.
-A subcommand registered without its own description shows its command's
-text in `!help <cmd> <sub>`; `!ent copy` / `transfer` and `!match win` /
-`outcome` have their own.
+Every subcommand has a description of its own in `!help <cmd> <sub>`.
 
 SCENARIO 744 — Dice tables and bands refuse what they can't read
 ----------------------------------------------------------------------
@@ -73930,3 +73928,312 @@ them, a wipe of everything takes them and its undo brings them back. Clamps
 and stored formulas belong to matches and systems, so player data refuses
 both. A file the start can't read is set aside, and its dated copies stay for
 the bot owner to put back.
+
+SCENARIO 1842 — Player data in a renamed var's formulas, and stores read as units
+--------------------------------------------------------------------------------
+!match new f1842 Stores 8 6
+!match use f1842
+!player new Bram
+!player set Bram luck 2
+!ent add ox Ox 10 2 2 3 team=red footprint_w=2 footprint_h=2
+!ent set_var ox luck 1
+!team set red luck 9
+!func def cheer who "var_add('player:Bram', 'luck', 1) + var_get('team:red', 'luck') + entity[who].luck"
+!var rename luck fortune
+!func info cheer
+?? var_add('player:Bram', 'luck', 1) >> var_get('team:red', 'luck') >> entity[who].fortune
+!eval cheer('ox')
+?? = `13`
+!eval entity[team:red].luck
+?? `team:red` is a store: `var_get('team:red', '<path>')` reads it
+!eval entity['team:red'].luck
+?? `team:red` is a store
+!eval team:red
+?? `team:red` is a store
+
+Expected: HARNESS-ALLOWS-ERRORS. `!var rename` renames a var on the units: a
+path read from a team's or a player's data keeps its name (a player's was
+rewritten too, and the formula then counted somewhere else). A store written
+where a unit belongs is refused with the function that reads it.
+
+
+SCENARIO 1843 — Answers to choose_many / choose_split: every written form
+-------------------------------------------------------------------------
+!match new f1843 Answers 10 8
+!match use f1843
+!ent add drake Drake 30 2 2 3 footprint_w=2 footprint_h=2
+!ent add ox Ox 20 5 5 3
+!ent add imp Imp 20 7 5 3
+!ent set_var drake actions.breath {"target":"none","body":"for u in choose_many('Who burns?', ['ox', 'imp', 'drake'], 2):\n    deal_damage(u, 3)"}
+!ent set_var drake actions.volley {"target":"none","body":"shots = choose_split('Five bolts', ['ox', 'imp'], 5)\nfor u in each(shots):\n    deal_damage(u, get(shots, u, 0))"}
+!ent set_var drake actions.brew {"target":"none","body":"say(len(choose_many('Brew', ['fire', 'ice'], 3, repeat=true)))"}
+!action drake breath
+?? pick 2
+?choose cancel
+!action drake breath answer=["ox","imp"]
+!assert "entity[ox].hp == 17 and entity[imp].hp == 17"
+!action drake volley answer={"ox":4,"imp":1}
+!assert "entity[ox].hp == 13 and entity[imp].hp == 16"
+!action drake volley answer=ox:2,imp:3,
+!assert "entity[ox].hp == 11 and entity[imp].hp == 13"
+!action drake brew answer=fire:2,ice
+?? 3
+!action drake breath ox imp
+?? answer=
+!assert "entity[ox].hp == 11 and entity[imp].hp == 13"
+
+Expected: HARNESS-ALLOWS-ERRORS. A `for` loop runs straight over what
+choose_many() and choose_split() return. An answer to several picks may be a
+list with commas, a JSON list or object, and `fire:2` where a pick may repeat;
+a comma left at the end changes nothing. Picks typed as targets are refused
+with `answer=` named, and nothing happens.
+
+
+SCENARIO 1844 — A name nothing sets in an action's formula is warned about
+-------------------------------------------------------------------------
+!match new f1844 Typos 10 8
+!match use f1844
+!ent add ox Ox 20 2 2 3 footprint_w=2 footprint_h=2
+!ent set_var ox actions.gore {"target":"entity","body":"deal_damage(targt, 3)"}
+?? reads `targt`, a name nothing sets >> 'target'
+!ent set_var ox actions.gore.body "deal_damage(target, 3)"
+?! a name nothing sets
+!ent set_var ox actions.charge {"target":"none","prepare":"far = 2\nhit = far * 2","body":"say(far, hit)"}
+?! a name nothing sets
+!zone new pool
+!zone action pool drink body "heal(slf, 3)"
+?? reads `slf`, a name nothing sets
+!status def drunk
+!status action drunk sing body "say(sng)"
+?? reads `sng`, a name nothing sets
+!ent set_var ox actions.pick {"target":"none","body":"say(choose_many('Which', ['a','b'], coun=1))"}
+?? coun
+!match new f1844b Clean 6 6
+!match use f1844b
+!ent add ox Ox 20 2 2 3
+!ent set_var ox actions.charge {"target":"none"}
+!ent set_var ox actions.charge.prepare "base = 2\nfar = base * 2"
+!ent set_var ox actions.charge.body "say(base, far)"
+!system lint
+?! base
+?! far
+
+Expected: HARNESS-ALLOWS-ERRORS. A body or condition reading a name that
+neither the engine nor the action's prepare sets fails when it runs, so the
+write says so, for a unit's, a zone's and a status's action. A `prepare` of
+two lines typed in chat counts as one: the lint took its names for unknown.
+
+
+SCENARIO 1845 — The words people type for removing and making, deeper in a command
+---------------------------------------------------------------------------------
+!match new f1845 Words 12 8
+!match use f1845
+!ent add ox Ox 20 2 2 3 footprint_w=2 footprint_h=2
+!part add ox horn Horn 5
+!ent group new pack
+!ent group add pack ox
+!ent group del pack
+?? Deleted group `pack`
+!zone new pool
+!zone action pool add drink body "say('gulp')"
+!zone action pool list
+?? `drink`
+?! `add`
+!zone action pool del drink
+?? no longer grants `drink`
+!zone action pool drop body "say('splash')"
+!zone action pool list
+?? `drop`
+!map void add 12 8
+!map void del 12 8
+?? made cells again
+!defvar map add fog_level 2
+!defvar map delete fog_level
+?? Removed default map var `fog_level`
+!status def burn
+!status passive burn add p on_turn_start "say('hot')"
+!status passive burn rm p
+?? Removed passive `p`
+!team passive add red p on_turn_start "say('red')"
+!team passive drop red p
+?? Removed team passive `p`
+!template save ox bull
+!template arg bull add lvl default=1
+!template arg bull del lvl
+?? removed arg `lvl`
+!ent set_var ox actions.hop {"target":"none","body":"say(choose('Where', ['left', 'right']))"}
+!action answer=right ox hop
+?? right
+!ent add imp Imp 20 6 6 3
+!ent damage from=ox imp 3
+!assert "entity[imp].hp == 17"
+!undo to 7
+?? round 7
+
+Expected: HARNESS-ALLOWS-ERRORS. `del` / `delete` / `drop` / `rm` remove a
+thing at every depth of a command, and `add` / `new` before an action's name
+makes that action (it made one called `add`). An action may still be called
+`drop`: with a field behind it the word is the name. Options typed before the
+unit move behind it, and `!undo to <n>` names a round.
+
+SCENARIO 1846 — Reasons after whole values, on table rolls and on notes
+-----------------------------------------------------------------------
+!match new f1846 Why 10 8
+!match use f1846
+!team set red gold 5 # the mill paid
+?? red`.gold = 5
+?! mill
+!assert "var_get('team:red', 'gold') == 5"
+!zone new pool
+!zone set pool depth 3 # rain
+!assert "zone_get('pool', 'depth') == 3"
+!table def loot "gold|gem"
+!roll loot # what the chest holds
+?? what the chest holds
+!match win red # they held the bridge
+?? they held the bridge
+?! # they
+!match win clear
+!team set red motto "one # two"
+!assert "var_get('team:red', 'motto') == 'one # two'"
+!as restart
+!assert "var_get('team:red', 'gold') == 5"
+
+Expected: HARNESS-ALLOWS-ERRORS. ` # ` after a whole value (a number, one
+word, a quoted text, a JSON value) starts the reason; it was stored as a part
+of the value. `#` inside quotes stays text. A table roll and a win print the
+reason.
+
+
+SCENARIO 1847 — Units named in a scroll, a selector and a share; tag: in filters
+--------------------------------------------------------------------------------
+!match new f1847 Names 14 8
+!match use f1847
+!ent add drake Drake 30 2 2 3 team=red footprint_w=2 footprint_h=2
+!part add drake jaw Jaw 6
+!ent add ox Ox 20 6 4 3 team=red
+!ent add imp Imp 20 9 6 3 team=blue
+!ent group new pack
+!ent group add pack ox drake
+!map shift right 1 carry=group:pack
+?? Carried along >> `drake` >> `ox`
+!assert "entity[drake].x == 3 and entity[ox].x == 7 and entity[imp].x == 9"
+!map shift left 1 carry=group:pack,imp
+!assert "entity[drake].x == 2 and entity[imp].x == 8"
+!map shift left 1 carry=ox,ghost
+?? 'ghost' not found
+!assert "entity[ox].x == 6"
+!find team:red
+?? A var is compared: `team=red`
+!find staus:burn
+?? Did you mean `status:burn`
+!ent set_var drake mana 7
+!ent share drake ox mana
+?? The var comes first: `!ent share mana drake ox`
+!ent share mana drake ox
+!assert "entity[ox].mana == 7"
+!ent set_var ox actions.stab {"target":"none","tags":["melee"],"body":"say('stab')"}
+!passive add ox cheer on_action_used "say('well struck')" condition="tags_match(action_tags, 'tag:melee')"
+!action ox stab
+?? well struck
+
+Expected: HARNESS-ALLOWS-ERRORS. `carry=` takes units and groups with commas
+or a selector (a group was refused); a 2x2 body goes with its group, part and
+all. A selector written `team:red` names the form that works. `tag:melee`, the
+selectors' spelling, matches the tag `melee` in every tag filter.
+
+
+SCENARIO 1848 — Custom rules: mistyped options, finding them, values by position
+--------------------------------------------------------------------------------
+!match new f1848 Rules 8 6
+!match use f1848
+!system rule new default heat int default=3 mni=0
+?? `mni=0` isn't an option of a rule
+!system rule new default heat int default=3 desc=how hot the day is
+!system rule new default scorch formula params=target,bonus=0 default="entity[target].hp - bonus"
+!ent add ox Ox 20 2 2 3 footprint_w=2 footprint_h=2
+!eval rule_eval('scorch', 'ox', 4)
+?? 16
+!eval rule_eval('heat')
+?? its type is int: read it with rule_get('heat')
+!help heat
+?? custom rule of `default`
+!help find hot
+?? **Gamerules** >> `heat` >> `autosave_command_retention_max`
+!system set default heta 5
+?? heat
+!system set default heat 5
+!system rule remove default heat
+?? The value set for it went too: `5` on `default`
+!help entity_distance
+?? entity_distance(
+!help on_death
+?? a hook >> `killer`
+!system data set default armor.plate {"slash": 5, "stab": 2}
+!system data show default
+?? `armor.plate.slash` = `5`
+
+Expected: HARNESS-ALLOWS-ERRORS. A mistyped option of a number rule is named
+(it read as part of the default). `!help find` lists words that begin with
+what was typed before the ones that hold it further in ("hot" in "snapshot").
+`!help <name>` finds a rule or a function without the word before it, and a
+deleted rule's reply says which set values went with it.
+
+
+SCENARIO 1849 — Tab inside a formula's texts, player data and names of two words
+--------------------------------------------------------------------------------
+!match new f1849 Tabs 10 8
+!match use f1849
+!player new Bram
+!player set Bram bag.gold 3
+!player set Bram luck 2
+!player new Ana Lee
+!ent add ox Ox 20 2 2 3 footprint_w=2 footprint_h=2 team=red
+!ent group new pack
+!ent group set pack ammo 6
+?tab "!player get Bram "
+?? bag. >> luck
+?tab "!player get Bram bag."
+?? bag.gold
+?tab "!player get An"
+?? "Ana Lee"
+?tab "!player list b"
+?? bag.
+?tab "!ent group get pack "
+?? ammo
+?tab "!eval var_get('group:pack', 'a"
+?? (none)
+?tab "!eval var_get('group:pack', 'ammo') + entity[ox].h"
+?? hp
+?tab "!system rule "
+?? edit >> list >> new >> remove >> rename >> show
+?! del
+
+Expected: Tab completes player data, a group's data and definitions' names; a
+name of two words is offered in its quotes. Inside a text of a formula typed
+without quotes nothing is offered (function names were). The five spellings of
+`remove` stand once in a usage.
+
+
+SCENARIO 1850 — A part's hp typed twice, and a teleport to another map
+----------------------------------------------------------------------
+!match new f1850 Parts 10 8
+!match use f1850
+!ent add drake Drake 30 2 2 3 footprint_w=2 footprint_h=2
+!part add drake jaw Jaw 10 hp=7
+?? `hp` is given twice
+!assert "not exists('jaw')"
+!part add drake jaw Jaw 10 max_hp=12
+?? (10/12 hp)
+!map new cave 8 6
+!ent tp drake 3 3 map=cave
+!assert "map_of('drake') == 'cave' and entity[drake].x == 3"
+!macro set two "say one" "say two"
+!macro run two
+?? one >> two
+!roll odds
+?! 💥
+
+Expected: HARNESS-ALLOWS-ERRORS. A part's hp written both as the number in its
+place and as `hp=` is refused; the reply shows the hp the part has. `!ent tp`
+takes `map=` as its help says. Quoted lines side by side are a macro's lines.

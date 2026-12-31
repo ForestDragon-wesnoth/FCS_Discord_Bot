@@ -341,21 +341,33 @@ class ChoiceNeeded(Exception):
         """The `answer=` word's form."""
         opts = [str(o) for o in self.options or []]
         if self.kind == "many":
-            picks = (opts * max(1, self.count) if self.repeat
-                     else opts)[:max(1, min(self.count, 3))]
-            return "answer=" + ",".join(picks)
-        if self.kind == "split":
-            left, parts = self.count, []
-            for i, o in enumerate(opts[:3]):
-                top = self.each_max[i] if self.each_max else None
-                last = i == min(len(opts), 3) - 1
-                n = left if last else max(1, left // 2)
-                n = min(n, left, top if top is not None else n)
-                if n > 0:
-                    parts.append(f"{o}:{n}")
-                    left -= n
-            return "answer=" + ",".join(parts)
-        return "answer=<value>"
+            if self.repeat:
+                # One of each, the first again for what is left.
+                each = opts[:max(1, min(self.count, 3))]
+                more = 0 if self.up_to else self.count - len(each)
+                picks = [f"{o}:{more + 1}" if more and i == 0 else o
+                         for i, o in enumerate(each)]
+            else:
+                picks = opts[:max(1, min(self.count, 3) if self.up_to
+                                  else self.count)]
+            text = ",".join(picks)
+        elif self.kind == "split":
+            tops = self.each_max or [None] * len(opts)
+            left, got = self.count, [0] * len(opts)
+            for i, top in enumerate(tops[:2]):
+                n = max(1, left // 2)
+                got[i] = min(n, left, top if top is not None else n)
+                left -= got[i]
+            for i in [*range(2, len(opts)), *range(min(2, len(opts)))]:
+                top = tops[i]
+                n = left if top is None else min(left, top - got[i])
+                got[i] += n
+                left -= n
+            text = ",".join(f"{o}:{n}" for o, n in zip(opts, got) if n)
+        else:
+            return "answer=<value>"
+        # (A word with a space in it is typed in quotes.)
+        return f'"answer={text}"' if " " in text else f"answer={text}"
 
     # -- reading an answer ---------------------------------------------
 
@@ -365,13 +377,16 @@ class ChoiceNeeded(Exception):
         holding a comma or a colon reads as itself."""
         opts = [str(o) for o in self.options or []]
         order = sorted(range(len(opts)), key=lambda i: -len(opts[i]))
-        tail = (re.compile(r"\s*:\s*(\d+)\s*(?:,|$)")
-                if self.kind == "split" else re.compile(r"\s*(?:,|$)"))
+        # (`fire:2` picks an option twice where it may be picked again.)
+        tail = re.compile(
+            r"\s*:\s*(\d+)\s*(?:,|$)" if self.kind == "split" else
+            r"\s*(?::\s*(\d+)\s*)?(?:,|$)" if self.repeat else
+            r"\s*()(?:,|$)")
         out: List[Tuple[int, int]] = []
         taken: Dict[int, int] = {}
         pos = 0
         while pos < len(raw):
-            if raw[pos].isspace():
+            if raw[pos].isspace() or raw[pos] == ",":
                 pos += 1
                 continue
             hit = None
@@ -396,7 +411,7 @@ class ChoiceNeeded(Exception):
                 raise ValueError(f"`{word}` is no option")
             i, mo = hit
             taken[i] = taken.get(i, 0) + 1
-            out.append((i, int(mo.group(1)) if self.kind == "split" else 1))
+            out.append((i, int(mo.group(1)) if mo.group(1) else 1))
             pos = mo.end()
         return out
 
@@ -423,10 +438,10 @@ class ChoiceNeeded(Exception):
                 if i in seen:
                     raise ValueError(f"`{opts[i]}` is picked twice")
                 seen.add(i)
-        n = len(pairs)
+        n = sum(k for _i, k in pairs)
         if n > self.count or (n < self.count and not self.up_to):
             raise ValueError(f"{n} picked; {self.how_many()}")
-        return [opts[i] for i, _n in pairs]
+        return [opts[i] for i, k in pairs for _ in range(k)]
 
     def _read_split(self, raw: Any) -> Dict[str, int]:
         opts = self.options or []
@@ -490,6 +505,14 @@ class ChoiceNeeded(Exception):
         if isinstance(raw, str) and raw.strip().lower() in ("", "none") \
                 and _match_option(raw.strip(), self.options) is _CHOICE_MISS:
             raw = [] if self.kind == "many" else {}
+        if isinstance(raw, str) and raw.strip()[:1] == (
+                "[" if self.kind == "many" else "{") and not any(
+                raw.strip().startswith(str(o)) for o in self.options or []):
+            # A list or a dict as JSON, the way other arguments take one.
+            try:
+                raw = typed_data(raw.strip())
+            except ValueError:
+                pass
         return self._read_many(raw) if self.kind == "many" \
             else self._read_split(raw)
 

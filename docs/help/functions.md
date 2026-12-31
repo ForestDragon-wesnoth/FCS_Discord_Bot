@@ -2049,10 +2049,10 @@ the match's current round number (1-based; starts at 1, increments each time tur
 
 ### rule_eval
 
-`rule_eval(name, **args)`
+`rule_eval(name, *values, **args)`
 
 *changes the match (not allowed in $() arguments).*  
-run a custom rule of type `formula` (`!system rule new <system> <name> formula params=...`) and return its value: rule_eval('storm_damage', target='gob'). `self` stays the caller's; each named argument is its value inside.
+run a custom rule of type `formula` (`!system rule new <system> <name> formula params=...`) and return its value: rule_eval('storm_damage', target='gob'), or the values in the order of the rule's params: rule_eval('storm_damage', 'gob'). `self` stays the caller's; each argument is its value inside.
 
 ### rule_get
 

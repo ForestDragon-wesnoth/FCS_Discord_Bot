@@ -10744,7 +10744,8 @@ def near_rules(name: str, most: int = 8,
     mine = words(name)
     flat = "".join(mine)
     scored = []
-    for rule in [*RULE_SCHEMA, *(n for n in own if n not in RULE_SCHEMA)]:
+    pool = [*RULE_SCHEMA, *(n for n in own if n not in RULE_SCHEMA)]
+    for rule in pool:
         theirs = words(rule)
         whole = "".join(theirs)
         if not flat:
@@ -10762,12 +10763,12 @@ def near_rules(name: str, most: int = 8,
         scored.append((rank, len(rule), rule))
     hits = [r for _k, _n, r in sorted(scored)]
     spelt = lambda cut: _difflib.get_close_matches(
-        str(name).lower(), sorted(RULE_SCHEMA), n=3, cutoff=cut)
+        str(name).lower(), sorted(pool), n=3, cutoff=cut)
     if not hits:
         hits = spelt(0.75)
     if not hits:
         # The rules of its rarest word (`atb_enabled`, `fog_of_war`).
-        by_word = [sorted((r for r in RULE_SCHEMA if w in words(r)),
+        by_word = [sorted((r for r in pool if w in words(r)),
                           key=lambda r: (len(r), r)) for w in mine]
         by_word = [rs for rs in by_word if 0 < len(rs) <= 2 * most]
         hits = min(by_word, key=len) if by_word else spelt(0.6)
@@ -12674,6 +12675,10 @@ def passive_hooks(when: Any) -> List[str]:
         if w not in HOOK_NAMES and not is_event_hook(w):
             allowed = ", ".join(sorted(HOOK_NAMES))
             near = near_names(w, HOOK_NAMES, 70)
+            head, _colon, name = w.partition(":")
+            if head in ("on_event", "on_emit", "emit", "on") and name:
+                raise VTTError(f"Unknown passive hook '{w}'. The event "
+                               f"`{name}` is heard as `event:{name}`.")
             raise VTTError(
                 f"Unknown passive hook '{w}'. "
                 + (f"Did you mean {', '.join(f'`{n}`' for n in near)}? "
@@ -14227,7 +14232,8 @@ TILE_RESERVED_KEYS = frozenset({"_template", "hooks"})
 def normalize_tags(raw: Any) -> List[str]:
     """A tag list in its stored shape: one-word strings, each once, in the
     order given. A text value is split on commas and spaces (`!zone tags z
-    fire, poison`); anything else that isn't a list reads as no tags."""
+    fire, poison`); anything else that isn't a list reads as no tags. A tag
+    led by a selector's `tag:` reads without it."""
     if isinstance(raw, str):
         raw = raw.replace(",", " ").split()
     if not isinstance(raw, list):
@@ -14235,7 +14241,7 @@ def normalize_tags(raw: Any) -> List[str]:
     out: List[str] = []
     for t in raw:
         if isinstance(t, str):
-            t = t.strip()
+            t = _bare_tag(t.strip())
             if t and not any(c.isspace() for c in t) and "," not in t \
                     and t not in out:
                 out.append(t)
@@ -14256,6 +14262,11 @@ def check_tag(tag: Any) -> str:
     if tag.strip() in TAG_FILTER_WORDS:
         raise VTTError(f"`{tag}` can't be a tag: and / or / not join the "
                        f"words of a tag filter.")
+    if tag.strip().startswith(TAG_WORD):
+        bare = tag.strip()[len(TAG_WORD):]
+        raise VTTError(f"`{tag}` can't be a tag: `{TAG_WORD}` is how a "
+                       f"selector says that a tag follows"
+                       + (f"; the tag is `{bare}`." if bare else "."))
     return tag.strip()
 
 
@@ -14264,6 +14275,9 @@ def check_tag(tag: Any) -> str:
 # construct)`: `not` binds tightest, then `and`, then `or`). Text holding one
 # of these words or a parenthesis is an expression.
 TAG_FILTER_WORDS = ("and", "or", "not")
+# How selectors and status tokens name a tag (`tag:fire`). A filter reads the
+# word with it as the tag: `{"filter": "tag:melee"}` matched nothing.
+TAG_WORD = "tag:"
 # Tags the engine derives from a unit's state; no tags var, grant or
 # vocabulary entry can hold one.
 ENGINE_TAGS = ("corpse", "part", "segment", "rider", "vehicle", "map_carrier")
@@ -14501,7 +14515,7 @@ def _field_tag_words(value: Any, key: str) -> Set[str]:
             if w in ("(", ")") or w in TAG_FILTER_WORDS or w in ("all", "*"):
                 continue
             try:
-                out.add(check_tag(w))
+                out.add(check_tag(_bare_tag(w)))
             except VTTError:
                 pass
     return out
@@ -14599,6 +14613,12 @@ TAG_EXPRESSION_DEPTH = 32
 TAG_EXPRESSION_TOKENS = 256
 
 
+def _bare_tag(word: str) -> str:
+    """A filter's word without the `tag:` a selector would lead it with."""
+    return word[len(TAG_WORD):] if word.startswith(TAG_WORD) \
+        and len(word) > len(TAG_WORD) else word
+
+
 @functools.lru_cache(maxsize=512)
 def _parse_tag_expression(text: str) -> Tuple[Any, ...]:
     """The tree of a tag expression: ('tag', t), ('not', a), ('and', [a,
@@ -14672,10 +14692,12 @@ def _parse_tag_expression(text: str) -> Tuple[Any, ...]:
         if t in (")", "and", "or"):
             raise bad(f"`{t}` where a tag should come")
         take()
+        if t == TAG_WORD and peek() == "(":
+            return p_atom()
         if "," in t:
             raise bad("commas list tags; inside an expression join them "
                       "with `or`")
-        return ("tag", t)
+        return ("tag", _bare_tag(t))
 
     if not toks:
         raise bad("it's empty")
@@ -14719,7 +14741,7 @@ def check_tag_filter(raw: Any) -> Any:
                        f"got {raw!r}.")
     out: List[str] = []
     for t in raw:
-        t = check_tag(t)
+        t = check_tag(_bare_tag(t.strip()) if isinstance(t, str) else t)
         if t not in out:
             out.append(t)
     return out
@@ -38967,7 +38989,8 @@ class Match:
         a field at a time)."""
         from action import ALLOWED_TARGET_TYPES, REACTS_ON
         from formula import unknown_calls
-        from formula_index import ACTION_FIELD_MODES, stored_problem
+        from formula_index import (ACTION_FIELD_MODES, stored_problem,
+                                   unknown_name_note)
         leaves: List[Tuple[List[str], Any]] = []
         keys: List[str] = [k for k in path.split(".") if k.startswith("__")]
         budget = [2000]
@@ -39098,6 +39121,20 @@ class Match:
                         f"fails until `!func def` makes "
                         f"{'it' if len(lacks) == 1 else 'them'} "
                         f"(data_warnings).")
+                if FORMULAS_KEY not in segs:
+                    # A name nothing sets (`targt`), as `!system lint`
+                    # finds it: the action's fields as they stand, under
+                    # those written with it.
+                    rec: Any = e.vars
+                    for s in segs[:-1]:
+                        rec = rec.get(s) if isinstance(rec, dict) else None
+                    note = unknown_name_note(
+                        {**(rec if isinstance(rec, dict) else {}),
+                         **{s[-1]: x for s, x in leaves
+                            if s[:-1] == segs[:-1]}}, field)
+                    if note and warn_once(("names", self.id, e.id, where)):
+                        out.append(f"⚠️ `{e.id}`.{where} {note} "
+                                   f"(data_warnings)")
         tag = self.unit_tag(e.id)
         return [tag + ln for ln in out]
 
@@ -47095,9 +47132,9 @@ class Match:
         nothing binds there (the unit whose turn begins is `current`; a
         unit the body needs rides in `args`)."""
         import ast as _ast
-        from formula import parse_formula
+        from formula import normalize_body_source, parse_formula
         try:
-            tree = parse_formula(src)
+            tree = parse_formula(normalize_body_source(src))
         except SyntaxError:
             return None
         if any(isinstance(n, _ast.Name) and n.id == "self"

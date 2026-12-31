@@ -3874,3 +3874,52 @@ template's name was no form for `!ent transform`. Each does what it says.
 **Kept as it is:** a stop between systems.json and a match file leaves a var
 rename for the next start, which finishes it and says so; `run_disk.py`
 counted that line as a finding.
+
+## Pass 77 (the newest PR retyped, answered and searched; scenarios 1842-1850)
+
+The features of PR #240 (choices of several picks, reasons, `!at`, custom
+rules, rulebook data, player data, shared vars, scrolling, `!edit`), used by
+hand and driven by four new detectors: every suite line with a reason, in
+capitals or with its options moved; `!system lint` at each scenario's end;
+20,000 random choice menus; and the coverage of the lines the last PRs added.
+
+**A rename that changed a formula's meaning.** The formula index didn't know
+`player:` as a store, so `!var rename luck fortune` rewrote the path of
+`var_add('player:Bram', 'luck', 1)` and the function counted somewhere else
+from then on. Teams, zones, maps, the match and groups were known.
+
+**Reasons stored as values.** ` # why` behind a quoted text, a JSON value or
+one word in a slot that could hold a sentence stayed in the value: 830 lines
+of the suite. A table roll dropped its reason, `!match win red # why` printed
+`# why`.
+
+**Choices.** `for u in choose_many(...)` was refused, the example a refusal
+printed wasn't always an answer the question took, a JSON list was no answer
+though every other place takes one.
+
+**Formulas that can only fail.** A body reading `targt` was stored without a
+word (a wrong keyword of choose_many too). In the other direction the lint
+called a `prepare` of two lines typed in chat unreadable and its names
+unknown.
+
+**Words people type.** `del` / `rm` / `drop` worked at the first level of a
+command and not deeper (`!ent group del`, `!damage step del`, `!team passive
+del`, nine more); `!zone action pool add drink body ...` made an action named
+`add`; `carry=group:pack` was refused though `carry=` takes a selector and
+`group:` is one; `tag:melee` in a tag filter matched a tag spelled so, which
+means nothing; `!ent tp ... map=`, printed in the help, was refused; 109
+subcommands had no description.
+
+**Tab** offered function names inside a text of a formula typed without
+quotes, and a name of two words without its quotes.
+
+**The checkers.** run_discord.py counted the messages of another match's
+board, or of a board dropped since, as chat under a board
+(board_repost_after), and took the unit a camera follows for match state a
+late pan mustn't touch; both fixed. `!help on_death` found nothing: a hook
+answers now with the names its formula reads. The replay differential
+reports 1433, 1439, 1545 and 1575, the known four.
+
+**Kept as it is:** `rule_get('typo')` gives None; `!undo` puts player data
+back with the command that wrote it; a glued part gets no zone actions;
+sharers keep a shared var through a transform.

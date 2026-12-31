@@ -181,6 +181,8 @@ def _parse_seq(text: str, in_group: bool) -> tuple:
 # matched (an action like `promote`, a kind like `tiles`); no placeholder is
 # named this.
 _LAST_LIT = " lit"
+# The binding of a form whose repeated slot (`<text ...>`) got no word yet.
+_NO_WORDS = " empty"
 
 
 def _lead(node: tuple) -> tuple:
@@ -245,7 +247,7 @@ class _Walk:
             k(i, binds)
             self.visit(node[1], i, binds, k)
         elif kind == "star":
-            k(i, binds)
+            k(i, binds if i < n else {**binds, _NO_WORDS: ""})
             self.visit(node[1], i, binds,
                        lambda e, b2: e > i and self.visit(node, e, b2, k))
         elif kind == "keys":
@@ -1132,16 +1134,26 @@ def _shape_words(args: List[str], word: str) -> Optional[List[str]]:
     return out
 
 
-def slots_after(root: str, words: List[str]) -> Set[str]:
-    """The placeholders of `root`'s usage forms that the next word after
-    `words` may fill."""
+def slots_after(root: str, words: List[str]
+                ) -> Tuple[Set[str], Set[str], bool]:
+    """What may follow `words` in `root`'s usage forms: (the placeholders
+    that go on with the words they have, `<text ...>` after `the gate`; the
+    ones the next word would begin; whether a form is complete as it
+    stands). The value of a `<field> <value ...>` (settings, no sentence) is
+    named `field value`."""
     gram = _grammar(root)
     if gram is None:
-        return set()
+        return set(), set(), False
     walk = _Walk(_alias_words(root, [w for w in words
                                      if not _OPTION_WORD.match(w)]))
-    walk.visit(gram, 0, {}, lambda i, b: None)
-    return {node[1] for node, _binds in walk.expect if node[0] == "slot"}
+    ends: List[bool] = []
+    walk.visit(gram, 0, {}, lambda i, b: ends.append(
+        i == len(walk.words) and _NO_WORDS not in b))
+    slots = [(node[1], binds) for node, binds in walk.expect
+             if node[0] == "slot"]
+    return ({"field value" if s == "value" and "field" in b else s
+             for s, b in slots if s in b},
+            {s for s, b in slots if s not in b}, any(ends))
 
 
 def _inner_words(root: str, words: List[str]) -> Optional[List[str]]:
@@ -1346,7 +1358,9 @@ def _complete(text: str, mgr, ctx) -> Tuple[int, List[str]]:
         logic.CURRENT_WORKSPACE.reset(t2)
         logic.VAR_READER.reset(t1)
     low = word.lower()
-    return start, [c for c in cands if c.lower().startswith(low)]
+    # A name of several words (a player's, a save's) is typed in quotes.
+    return start, [f'"{c}"' if " " in c and c[:1] != '"' else c
+                   for c in cands if c.lower().startswith(low)]
 
 
 # ---- formulas (#194) --------------------------------------------------------
@@ -1628,6 +1642,10 @@ def _formula_complete(text: str, body: str, mgr, ctx
             n, cands = _formula_candidates(inside[d:], mgr, ctx, set(), [],
                                            True)
             return len(text) - n, cands
+        root, _sp, tail = body.partition(" ")
+        bare = _formula_tail(root.lower(), tail)
+        if bare is not None and not re.match(r"\w+=[\"']", bare[1]):
+            return len(text), []         # a text inside an unquoted formula
         slot = _formula_slot(body[:q - 1], mgr, ctx)
         if slot is not None:
             mode, hooks, params = slot

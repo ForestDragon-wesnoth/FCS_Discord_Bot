@@ -170,6 +170,9 @@ def record_problems(rec: Any) -> List[str]:
         for k in node:
             if k in keys:
                 continue
+            if k in _KEPT:
+                out.append(_KEPT[k])
+                continue
             near = near_names(str(k), list(keys), 60, 1)
             out.append(f"{what} has no field `{k}`" + (
                 f"; `{near[0]}` may be meant" if near
@@ -186,8 +189,7 @@ def record_problems(rec: Any) -> List[str]:
         if raw is not None and (
                 not isinstance(raw, (str, list)) or (raw and not tags)
                 or (isinstance(raw, list)
-                    and any(not isinstance(t, str) or t.strip() not in tags
-                            for t in raw))):
+                    and any(normalize_tags([t]) == [] for t in raw))):
             out.append(f"{key} is a list of one-word tags, got {raw!r}")
     if _priority(rec) is None:
         out.append(f"priority is a number, got {rec.get('priority')!r}")

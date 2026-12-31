@@ -630,6 +630,11 @@ def _known_unit(name: str, match: Any = None) -> bool:
 # What to write in the place of Python that formulas don't have, by the
 # node a "Disallowed syntax" refusal names.
 _DISALLOWED_RE = re.compile(r"Disallowed syntax: (\w+)")
+# A store's name where a unit or a value stands (`entity[team:red].gold`).
+_STORE_TOKEN_RE = re.compile(
+    r"(?<![\w'\"])((?:team|group|zone|map|player):[\w-]+)")
+_STORE_UNIT_RE = re.compile(
+    r"Entity '((?:team|group|zone|map|player):[^']+)' not found")
 _LIST_BUILD_HINT = ("Build it with `map_with(items, lambda x: ...)`, "
                     "`filter_with(items, lambda x: ...)` or a `for` loop.")
 _DISALLOWED_HINTS = {
@@ -1018,7 +1023,14 @@ def mistake_hints(src: str, msg: str, mode: str = "exec",
             out.append("A condition compares with `==`; `=` stores a "
                        "value.")
     dis = _DISALLOWED_RE.match(msg)
-    if dis and dis.group(1) in _DISALLOWED_HINTS:
+    store = _STORE_TOKEN_RE.search(code) if dis is not None \
+        and dis.group(1) in ("AnnAssign", "Slice") else \
+        _STORE_UNIT_RE.match(msg)
+    if store is not None:
+        # `team:red` on its own, `entity[team:red].gold`.
+        out.append(f"`{store.group(1)}` is a store: "
+                   f"`var_get('{store.group(1)}', '<path>')` reads it.")
+    elif dis and dis.group(1) in _DISALLOWED_HINTS:
         out.append(_DISALLOWED_HINTS[dis.group(1)])
     m_ = _UNKNOWN_ID_RE.search(msg)
     if m_:
@@ -3395,7 +3407,8 @@ _ARITY_RE = re.compile(
 def _call_form(name: str) -> str:
     """A built-in function's call form as `!help function` shows it, "" for
     a name that isn't one."""
-    if name not in _MATCH_FUNC_NAMES and name not in _ALLOWED_FUNCS:
+    if name not in _MATCH_FUNC_NAMES and name not in _ALLOWED_FUNCS \
+            and name not in _CHOICE_FUNCS:
         return ""
     try:
         return str(function_reference().get(name, {}).get("signature") or "")
@@ -5299,7 +5312,7 @@ def _columns(rows: Any, headers: Any = None, align: Any = None, *,
             raise FormulaError("columns(rows, headers): headers is a dict "
                                "only when the rows are dicts.")
         if headers is not None:
-            titles = _list_arg(headers, "columns")
+            titles = _list_arg(headers, "columns") or None
     n = max([len(r) for r in table] + [len(titles or ())], default=0)
     if not n:
         return ""
@@ -6598,6 +6611,8 @@ _HOF_FUNCS: "frozenset[str]" = frozenset({"map_with", "filter_with", "sort_by"})
 # (cells_in_*). The for-loop target shape must match: a single Name for
 # the id case, a 2-tuple of Names for the coord case.
 _LOOPABLE_FUNCS: "frozenset[str]" = frozenset({
+    # What a choice gave: a list, a dict's options.
+    "choose_many", "choose_split",
     "side_units", "usable_actions", "select", "shape_cells",
     "segment_cells", "cell_corners", "body_corners", "corner_lines",
     "maps", "map_var_keys", "inner_maps",
@@ -11753,7 +11768,7 @@ class FormulaEngine:
             the ids of everyone sharing it."""
             out: List[str] = []
             try:
-                for p in _share_paths(path, "var_share(path, ids)"):
+                for p in _share_paths(path, "(path, ids)"):
                     here, _v, log = match.share_vars(
                         p, _share_ids(ids, "var_share"))
                     match.surface_log(log)
@@ -19103,19 +19118,20 @@ class FormulaEngine:
                                "eval_at")
         ns["eval_at"] = _eval_at
 
-        def _rule_eval(name, **args):
-            """rule_eval(name, **args): run a custom rule of type `formula`
-            (`!system rule new <system> <name> formula params=...`) and
-            return its value: rule_eval('storm_damage', target='gob').
-            `self` stays the caller's; each named argument is its value
-            inside."""
+        def _rule_eval(name, *values, **args):
+            """rule_eval(name, *values, **args): run a custom rule of type
+            `formula` (`!system rule new <system> <name> formula
+            params=...`) and return its value:
+            rule_eval('storm_damage', target='gob'), or the values in the
+            order of the rule's params: rule_eval('storm_damage', 'gob').
+            `self` stays the caller's; each argument is its value inside."""
             spec = (match.custom_rule(name) if isinstance(name, str)
                     else None)
             if spec is None or spec["type"] != "formula":
                 raise FormulaError(
                     f"rule_eval: `{name}` is no custom formula rule of this "
                     f"match's system"
-                    + (f" (it is a {spec['type']} rule: read it with "
+                    + (f" (its type is {spec['type']}: read it with "
                        f"rule_get('{name}'))." if spec is not None else
                        " (`!system rule new <system> <name> formula "
                        "default=...` declares one)."))
@@ -19123,21 +19139,26 @@ class FormulaEngine:
             if spec.get("params"):
                 rec["params"] = spec["params"]
             return _run_stored(rec, f"rule {name}", name, None, None, args,
-                               "rule_eval")
+                               "rule_eval", values)
         ns["rule_eval"] = _rule_eval
 
-        def _run_stored(rec, label, name, src, unit, args, func):
-            """Run a stored formula record with `args`: `source` = `src`
-            (left unbound without one), `self` = `unit` when it names one."""
+        def _run_stored(rec, label, name, src, unit, args, func, values=()):
+            """Run a stored formula record with `args` (`values`: those given
+            by position): `source` = `src` (left unbound without one),
+            `self` = `unit` when it names one."""
             try:
                 params, defaults, text = stored_formula(rec)
+                if params is None and values:
+                    raise VTTError(
+                        "it declares no params, so hand each value by the "
+                        "name the formula reads it under (`x=...`).")
                 if params is None:
                     check_formula_args(args)
                     bound = dict(args)
                 else:
                     bound = _bind(FormulaFunction(name, params, text,
                                                   defaults=defaults),
-                                  (), args)
+                                  values, args)
             except FormulaError:
                 raise
             except VTTError as ex:
@@ -20118,7 +20139,7 @@ def program_locals(src: str) -> "frozenset[str]":
     """The bare-name locals program `src` binds (empty when it doesn't
     parse): an action's `prepare` locals, which its body starts with."""
     try:
-        tree = parse_formula(src or "")
+        tree = parse_formula(normalize_body_source(src or ""))
     except SyntaxError:
         return frozenset()
     return frozenset(_collect_action_locals(tree))
@@ -20330,6 +20351,14 @@ def builtin_specs() -> Dict[str, FnSpec]:
         keywords -= {"limit", "bounds"}
         out[name] = FnSpec(positional, required, keywords, varargs, varkw,
                            bool(set(positional) & _COORD_PARAM_NAMES))
+    for name in _CHOICE_FUNCS:
+        # The runner makes these per action; their documented form is the
+        # code's own.
+        form = _ACTION_BUILTIN_DOCS[name].split("):", 1)[0]
+        args = ast.parse(f"def {form}): pass").body[0].args
+        names = [a.arg for a in args.args]
+        out[name] = FnSpec(names, len(names) - len(args.defaults),
+                           set(names), False, False)
     _BUILTIN_SPECS = out
     return out
 

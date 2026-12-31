@@ -1223,7 +1223,9 @@ class MatchHistory:
         available = sorted({s.round_at_snapshot for s in self.round_saves})
         raise HistoryError(
             f"No round-start snapshot for round {round_number}. "
-            f"Available rounds: {available}"
+            + (f"The history holds round(s) "
+               f"{', '.join(map(str, available))}." if available
+               else "The history holds none yet.")
         )
 
     def get_manual(self, name: str) -> Snapshot:

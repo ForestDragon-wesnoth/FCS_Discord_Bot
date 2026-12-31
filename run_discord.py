@@ -175,6 +175,7 @@ def _picture(file) -> Optional[bytes]:
 class FakeMessage:
     """A posted message: its text, attachment and buttons."""
     count = 0
+    of_board = False        # posted by a board (boards count others only)
 
     def __init__(self, channel, content=None, view=None, file=None) -> None:
         FakeMessage.count += 1
@@ -249,6 +250,7 @@ class FakeChannel:
         except discord.HTTPException as ex:
             self.guild.report(f"a post Discord refuses: {ex.text}")
             raise
+        msg.of_board = self.key in adapter._POSTING
         self.messages.append(msg)
         if "💥 Unexpected" in (content or ""):
             self.guild.report(f"crash: {content[:200]}")
@@ -688,18 +690,19 @@ class Table:
 
     def _check_moved(self, channel: FakeChannel) -> None:
         """After a command, no board of its match in the channel has
-        board_repost_after messages under it (#688)."""
+        board_repost_after messages under it (#688). Posts of the channel's
+        boards don't count, those of another match and of a board dropped
+        since included."""
         m = self.mgr.matches.get(self.mgr.active_by_channel.get(channel.key))
         limit = int(m.rules.get("board_repost_after", 0)) if m else 0
         entries = [e for e in [adapter._boards.get(channel.key)] + [
             adapter._roster_boards.get((channel.key, k))
             for k in ("list", "state")] if e and e["match_id"] == m.id] \
             if limit else []
-        ids = {x.id for e in entries for x in adapter._entry_messages(e)}
         for entry in entries:
             last = max(x.id for x in adapter._entry_messages(entry))
             under = [x for x in channel.messages
-                     if x.id > last and x.id not in ids]
+                     if x.id > last and not x.of_board]
             if len(under) >= limit:
                 self.report(f"{len(under)} messages under a board "
                             f"(board_repost_after {limit})")
@@ -942,7 +945,8 @@ class Table:
         out = {}
         for mid, m in self.mgr.matches.items():
             state = dict(m.to_dict(include_history=False))
-            state.pop("channel_views", None)
+            for camera in ("channel_views", "channel_follow"):
+                state.pop(camera, None)
             out[mid] = state_text(state)
         return out
 

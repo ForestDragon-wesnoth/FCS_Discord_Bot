@@ -1847,7 +1847,7 @@ _MEMO: Dict[Tuple[Any, ...], Analysis] = {}
 MEMO_LIMIT = 5000
 
 _TOKENS = frozenset({"self", "this", "current", "parent"})
-_STORE_PREFIXES = ("team:", "group:", "zone:", "map:")
+_STORE_PREFIXES = ("team:", "group:", "zone:", "map:", "player:")
 
 
 class _Text:
@@ -3538,6 +3538,36 @@ def stored_problem(text: Any, mode: str, action_mode: bool = False
         _COMPILES[key] = True
         return None
     return why.rstrip(". ")      # it goes into a longer line
+
+
+def unknown_name_note(rec: Any, field: str) -> str:
+    """What to say of a name the formula in action record `rec`'s `field`
+    reads and nothing sets (a typo'd `targt`), as lint finds it: "" when
+    every name is known, or the text fails for another reason."""
+    src = rec.get(field) if isinstance(rec, dict) else None
+    if field not in ACTION_FIELD_MODES or not _str(src):
+        return ""
+    mode, am = ACTION_FIELD_MODES[field]
+    prepared = _str(rec.get("prepare")) and field in ("body", "cost")
+    try:
+        params = _formula.program_locals(rec["prepare"]) if prepared \
+            else frozenset()
+        _formula.FormulaEngine._prepare(
+            src, mode, known_params=params, action_mode=bool(am),
+            known_funcs=frozenset(_formula.unknown_calls(src)))
+    except _formula.FormulaError as ex:
+        mo = _formula._UNKNOWN_ID_RE.match(str(ex))
+        if mo is None:
+            return ""
+        rest = str(ex)[mo.end():].lstrip(". ")
+        return (f"reads `{mo.group(1)}`, a name nothing sets: it fails when "
+                f"it runs"
+                + (" unless the action's `prepare` sets it"
+                   if field in ("body", "cost") and not prepared else "")
+                + "." + (f" {rest}" if rest else ""))
+    except Exception:           # noqa: BLE001 - a prepare that can't parse
+        pass
+    return ""
 
 
 def broken_slots(slots: Iterable[Slot]) -> List[Tuple[str, str]]:

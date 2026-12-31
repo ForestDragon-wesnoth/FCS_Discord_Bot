@@ -212,6 +212,33 @@ player new Ana
 player set Ana wins 2
 player set me kit.potions 1
 player set me notes mine
+ent group set grp ammo 6
+ent group set grp modifiers.aim {"path": "atk", "value": 2}
+ent group passive add grp gpx on_damage_taken "var_add('group:grp', 'ammo', -1)"
+ent group add mob gob rat hero
+ent set_var gob actions.hit.body "deal_damage(target, 2)"
+ent set_var gob actions.hit.target entity
+ent set_var gob actions.hit.tags ["melee"]
+ent set_var gob actions.hit.cooldown 1
+ent group set mob action_changes.fire {"filter": "melee", "add_tags": ["fire"], "mul": {"cooldown": 2}}
+ent share hp gob rat
+ent set_var hero mana 4
+ent share mana hero squire
+status def oiled action_changes={"o":{"filter":"melee","set":{"cooldown":0},"add":{"range":1}}}
+status apply gob oiled
+team set red action_changes.r {"add_tags": ["red"], "set": {"note": "r"}}
+system rule new default edge int default=3 min=0 max=9
+system rule new default swing formula default="n + 1" params=n
+system rule new default motto text default=forward
+system set default edge 5
+system data set default armor.plate 7
+system data set default armor.leather 3
+system data private default armor.plate on
+ent set_var imp actions.calc.body "entity[self].t = rule_get('edge') + rule_eval('swing', n=2) + system_data('armor.leather')"
+map effect add dusk tint color=#0000ff strength=0.3 map=main
+map follow hero
+gpassive add gtell on_entity_despawned "emit('gone', {}, match='d')"
+macro set mch "let k = 2" "ent hp gob $k"
 gpassive add pts on_death "var_add('player:Ana', 'kills', 1)"
 gpassive add hits on_damage_taken "var_add('player:me', 'kit.hits', 1)"
 turn next
@@ -518,7 +545,11 @@ class Board:
             self.lines.append(f"[{self.num}] {line}\n    "
                               + text.replace("\n", "\n    "))
         for ln in text.split("\n"):
-            if "💥" in ln or "CRASHED (" in ln or _PYTHON_ERROR.search(ln):
+            if "💥" in ln or "CRASHED (" in ln or (
+                    _PYTHON_ERROR.search(ln)
+                    # (A formula's own mistake, as a tryout reports it.)
+                    and not re.search(r"Runtime error: unsupported operand",
+                                      ln)):
                 self.report(line, ln[:200])
                 break
         after = picture(self.mgr)

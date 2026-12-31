@@ -712,7 +712,7 @@ back, load the schema with `ToolSearch` before calling
 - **`docs/help/`**: the reference pages `tools/make_reference.py` writes
   (§2); never edited by hand.
 - **`docs/reference/`**: how each subsystem works, one file per section (§7).
-- **`docs/audit_history.md`**: the narratives of audit passes 2-76 — what was
+- **`docs/audit_history.md`**: the narratives of audit passes 2-77 — what was
   swept, verified clean, measured. Read the relevant passes before auditing
   an area again.
 - **`docs/multi_map_design.md`**: the agreed design for multiple maps per
